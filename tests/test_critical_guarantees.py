@@ -1,0 +1,250 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from crem_agent.config import RunConfig
+from crem_agent.crem_adapter import CReMDatabase
+from crem_agent.docking import EasyDockAdapter, dock_pending
+from crem_agent.errors import ChemistryError, ConfigurationError, StateError
+from crem_agent.schema import connect, migrate
+from crem_agent.service import AgentService
+from crem_agent.util import utcnow
+from conftest import add_candidate, add_seed
+
+
+def _fake_path(initial_smiles, steps, source_smiles):
+    product = "CCC" if len(steps) == 1 else "CCO"
+    return [{**step, "operation": step["operation"], "radius": step["radius"],
+             "fragment_id": step.get("fragment_row_id", 1), "fragment_smiles": "C[*:1]",
+             "frequency": 1, "parameters": step.get("parameters", {}),
+             "product_smiles": product, "enumerated_products": 3,
+             "site": {"replace_ids": step.get("replace_ids"), "replace_ids_2": None}}
+            for step in steps[-1:]]
+
+
+def test_submission_requires_server_token_and_replays_crem(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    applied = service.apply_path(primary_parent_id="seed-01", steps=[
+        {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+    ])
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_candidate_tokens SET final_transient_smiles='CCN' WHERE token=?",
+                     (applied["candidate_token"],))
+    with pytest.raises(StateError, match="provenance replay"):
+        service.submit_for_docking(iteration=1, hypothesis_id=None,
+                                   candidate_token=applied["candidate_token"], rationale="x",
+                                   expected_effect="y")
+
+
+def test_service_submission_consumes_token_and_persists_replayed_path(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    applied = service.apply_path(primary_parent_id="seed-01", steps=[
+        {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+    ])
+    mol_id = service.submit_for_docking(
+        iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
+        rationale="authorized", expected_effect="test",
+    )
+    item = repo.molecule(mol_id)
+    assert json.loads(item["action"]["transformation_path_json"]) == applied["path"]
+    with connect(run_db, readonly=True) as conn:
+        token = conn.execute(
+            "SELECT consumed_at,final_mol_id FROM agent_candidate_tokens WHERE token=?",
+            (applied["candidate_token"],),
+        ).fetchone()
+    assert token[0] is not None and token[1] == mol_id
+
+
+def test_service_requires_agent_selected_stereoisomer_when_ambiguous(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+
+    def chiral_path(initial_smiles, steps, source_smiles):
+        return [{**steps[-1], "operation": "grow", "radius": 3, "fragment_id": 1,
+                 "fragment_smiles": "C[*:1]", "frequency": 1, "parameters": {},
+                 "product_smiles": "CC(F)Cl", "enumerated_products": 1,
+                 "site": {"replace_ids": None, "replace_ids_2": None}}]
+
+    monkeypatch.setattr(service.crem, "apply_path", chiral_path)
+    applied = service.apply_path(primary_parent_id="seed-01", steps=[
+        {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+    ])
+    with pytest.raises(ChemistryError, match="agent-selected"):
+        service.submit_for_docking(iteration=1, hypothesis_id=None,
+                                   candidate_token=applied["candidate_token"], rationale="stereo",
+                                   expected_effect="test")
+    selected = applied["stereoisomers"]["stereoisomers"][0]
+    mol_id = service.submit_for_docking(
+        iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
+        rationale="stereo", expected_effect="test", stereoisomer_smiles=selected,
+    )
+    assert repo.molecule(mol_id)["molecule"]["smi"] == selected
+
+
+def test_service_allows_filtered_transient_and_later_token_extension(run_db, repo, monkeypatch):
+    add_seed(repo)
+    service = AgentService(run_db)
+
+    def paths(initial_smiles, steps, source_smiles):
+        product = "C" * 40 if len(steps) == 1 and initial_smiles == "CCO" else "CCN"
+        return [{**steps[-1], "operation": steps[-1]["operation"], "radius": 3,
+                 "fragment_id": 1, "fragment_smiles": "C[*:1]", "frequency": 1,
+                 "parameters": {}, "product_smiles": product, "enumerated_products": 2,
+                 "site": {"replace_ids": None, "replace_ids_2": None}}]
+
+    monkeypatch.setattr(service.crem, "apply_path", paths)
+    first = service.apply_path(primary_parent_id="seed-01", steps=[
+        {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+    ])
+    assert not first["eligible_for_docking"] and "MW" in first["filter_reasons"]
+    second = service.apply_path(candidate_token=first["candidate_token"], steps=[
+        {"operation": "mutate", "radius": 3, "fragment_row_id": 2}
+    ])
+    assert second["eligible_for_docking"] and second["final_smiles"] == "CCN"
+    assert second["executed_transformation_steps"] == 1
+
+
+def test_pre_agent_migration_backfills_scored_rows_success(tmp_path):
+    path = tmp_path / "old.db"
+    with connect(path) as conn:
+        conn.execute("""CREATE TABLE mols(
+            id TEXT PRIMARY KEY, stereo_id INTEGER DEFAULT 0, smi_input TEXT, smi TEXT UNIQUE,
+            smi_protonated TEXT, source_mol_block_input TEXT, source_mol_block TEXT,
+            source_mol_block_protonated TEXT, docking_score REAL, raw_block TEXT,
+            mol_block TEXT, dock_time REAL, time TEXT)""")
+        conn.execute("INSERT INTO mols(id,smi,docking_score) VALUES ('docked','CCO',-7.0),('new','CCN',NULL)")
+    migrate(path, utcnow())
+    with connect(path, readonly=True) as conn:
+        statuses = dict(conn.execute("SELECT id,docking_status FROM mols"))
+    assert statuses == {"docked": "SUCCESS", "new": "PENDING"}
+
+
+def test_migration_preserves_existing_failed_status(tmp_path):
+    path = tmp_path / "agent.db"
+    migrate(path, utcnow())
+    with connect(path) as conn:
+        conn.execute("INSERT INTO mols(id,smi,docking_score,docking_status) VALUES ('x','CCO',-7,'FAILED')")
+    migrate(path, utcnow())
+    with connect(path, readonly=True) as conn:
+        assert conn.execute("SELECT docking_status FROM mols WHERE id='x'").fetchone()[0] == "FAILED"
+
+
+def test_streamed_results_survive_later_interruption(repo):
+    add_seed(repo); repo.start_iteration()
+    first = add_candidate(repo, 1, "CCCO")
+    second = add_candidate(repo, 1, "CCCCO")
+
+    class InterruptingAdapter:
+        def dock(self, db_path, mol_ids, allocation):
+            yield mol_ids[0], {"docking_score": -8.0}, None, False
+            raise RuntimeError("worker pool died")
+
+    with pytest.raises(RuntimeError, match="worker pool"):
+        dock_pending(repo, 1, 8, "qvina", InterruptingAdapter())
+    assert repo.molecule(first)["molecule"]["docking_status"] == "SUCCESS"
+    assert repo.molecule(first)["molecule"]["pose_available"] == 0
+    assert repo.molecule(second)["molecule"]["docking_status"] == "PENDING"
+
+
+def test_min_freq_is_agent_controlled_without_duplicate_keyword(monkeypatch):
+    db = object.__new__(CReMDatabase)
+    db.path = Path("/tmp/unused.db")
+    db.fragment_set = "chosen"
+    captured = {}
+
+    def grow(mol, **kwargs):
+        captured.update(kwargs)
+        return iter(())
+
+    monkeypatch.setattr("crem_agent.crem_adapter.crem.grow_mol", grow)
+    list(db._generate(operation="grow", smiles="CC", radius=3, second_smiles=None,
+                      replace_ids=None, replace_ids_2=None, parameters={"min_freq": 7},
+                      filter_func=lambda *args: []))
+    assert captured["min_freq"] == 7
+    assert captured["seed"] == 0xF00D
+
+
+def test_iteration_one_requires_finished_successful_seed_docking(run_db, repo):
+    # Match the configured fixed count without invoking the real seed selector.
+    for i, smi in enumerate(("CCO", "CCN", "CCC", "CCCl", "CCBr", "CCF", "COC", "CNC", "CCS", "CCP"), 1):
+        add_seed(repo, f"seed-{i:02d}", smi, score=None)
+    service = AgentService(run_db)
+    with pytest.raises(StateError, match="seed docking must finish"):
+        service.start_iteration()
+    for i in range(1, 11):
+        repo.set_docking_result(f"seed-{i:02d}", None, "failed")
+    with pytest.raises(StateError, match="at least one seed"):
+        service.start_iteration()
+
+
+def test_seed_selection_accepts_membership_at_any_allowed_radius(run_db, monkeypatch):
+    service = AgentService(run_db)
+    smiles = ["C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "CF", "CS", "N"]
+
+    def inspect_fragment(fragment_id):
+        memberships = {"3": [], "4": [{"row_id": fragment_id, "frequency": 1}], "5": []}
+        return {"capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
+                "memberships": memberships}
+
+    monkeypatch.setattr(service.crem, "inspect_fragment", inspect_fragment)
+    selected = service.select_crem_seeds([
+        {"fragment_id": i, "rationale": "radius-4 member"} for i in range(1, 11)
+    ])
+    assert len(selected) == 10
+
+
+def test_completed_iteration_rejects_new_logs(run_db, repo):
+    add_seed(repo); repo.start_iteration()
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_iterations SET status='COMPLETE' WHERE iteration_id=1")
+    with pytest.raises(StateError):
+        repo.record_hypothesis(1, "late", "none", {})
+    with pytest.raises(StateError):
+        AgentService(run_db).record_shortlist(1, [{"candidate_smiles": "CCC", "reason": "late"}])
+
+
+def test_hypothesis_must_belong_to_candidate_iteration(run_db, repo):
+    add_seed(repo); repo.start_iteration()
+    hypothesis_id = repo.record_hypothesis(1, "first", "effect", {})
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_iterations SET status='COMPLETE' WHERE iteration_id=1")
+    repo.start_iteration()
+    with pytest.raises(StateError, match="does not belong"):
+        add_candidate(repo, 2, "CCCO", hypothesis_id=hypothesis_id)
+
+
+def test_config_rejects_impossible_scaffold_requirement(tmp_path):
+    db = tmp_path / "crem.db"
+    db.touch()
+    with pytest.raises(ConfigurationError, match="cannot exceed"):
+        RunConfig(output_db=tmp_path / "run.db", crem_db=db, top_n=10,
+                  min_top_scaffolds=11).validate()
+
+
+def test_resume_always_verifies_current_crem_hash(run_db, monkeypatch):
+    monkeypatch.setattr("crem_agent.service.file_sha256", lambda path: "changed")
+    with pytest.raises(ConfigurationError, match="CReM DB"):
+        AgentService.resume(run_db)
+
+
+def test_resume_verifies_archived_docking_inputs(run_db, tmp_path, monkeypatch):
+    config = tmp_path / "dock.yml"
+    config.write_text("changed")
+    with connect(run_db) as conn:
+        conn.execute(
+            "INSERT INTO run_input_files(role,original_path,sha256,content) VALUES ('docking_config',?,'original',X'00')",
+            (str(config),),
+        )
+
+    def hashes(path):
+        return "fixture" if Path(path).name == "v2.db" else "changed"
+
+    monkeypatch.setattr("crem_agent.service.file_sha256", hashes)
+    with pytest.raises(ConfigurationError, match="archived docking_config"):
+        AgentService.resume(run_db)

@@ -292,9 +292,9 @@ Failure to find replacements with a chosen radius is information available to th
 
 A major purpose of this tool is to allow the agent to choose **specific promising CReM fragments**, rather than relying solely on random CReM enumeration.
 
-Expose deterministic tools allowing the agent to:
+Expose validation and inspection tools allowing the agent to:
 
-* identify valid transformation sites;
+* inspect atoms, bonds, and stable atom identifiers, then propose transformation sites itself;
 * inspect CReM contexts for a site;
 * query compatible replacement fragments;
 * retrieve fragment IDs/records where available;
@@ -306,7 +306,21 @@ Expose deterministic tools allowing the agent to:
 * rank/filter/query compatible fragments;
 * request application of a specific compatible fragment.
 
-Use current CReM dev mechanisms such as its supported filtering/sampling callbacks or appropriate lower-level read-only DB access where necessary.
+The framework must not enumerate or rank mutation sites for the agent. The agent
+proposes explicit `replace_ids`/atom pairs, and CReM validates whether the proposed
+site has compatible fragments. If an operation produces multiple molecular products,
+the agent must explicitly select one; product zero must not be silently chosen.
+Bounded product enumeration must report truncation and support offset paging.
+Framework-driven CReM sampling that hides unreturned products is not allowed.
+
+When a molecule has unassigned stereochemistry, expose possible stereoisomers and
+require an explicit agent-selected stereoisomer at every CReM path step and before
+seed insertion or docking.
+Automatically choosing the first enumerated stereoisomer is search policy and is not
+allowed. Validate that the selection has identical connectivity and does not conflict
+with stereochemistry already assigned by CReM or the input.
+
+Use current CReM dev mechanisms such as its supported filtering callbacks or appropriate lower-level read-only DB access where necessary.
 
 The agent must never be allowed to select a fragment that is chemically incompatible with the CReM transformation and force it into the molecule manually.
 
@@ -750,7 +764,8 @@ Include at least:
 * successful generated docking count after iteration;
 * remaining budget;
 * best score before/after;
-* number generated;
+* number of chosen CReM transformation steps executed in paths;
+* number of CReM candidate products actually enumerated/returned, if tracked;
 * number chemically valid;
 * number failing physicochemical filters;
 * duplicate count;
@@ -776,6 +791,13 @@ FAILED
 ```
 
 This allows safe restart after interruption.
+
+`number_transformation_steps` and `number_generated_candidates` are distinct:
+the former counts chosen CReM steps executed in paths, while the latter counts
+candidate products actually enumerated/returned by CReM. Never use one field for
+both meanings. Duplicate and physicochemical-filter counters must each have one
+authoritative update path; recording the same rejection must not increment them a
+second time.
 
 ## `agent_hypotheses`
 
@@ -1436,11 +1458,12 @@ inspect_pose
 analyze_interactions
 
 inspect_crem_db
-query_applicable_sites
+inspect_atoms
 query_compatible_fragments
 inspect_fragment
 apply_crem_operation
 apply_multistep_path
+enumerate_stereoisomers
 
 filter_candidates
 deduplicate_candidates
@@ -1452,6 +1475,7 @@ record_shortlist
 record_agent_state
 
 submit_for_docking
+dock_seeds
 dock_pending
 get_docking_results
 
@@ -1462,6 +1486,19 @@ stop_run
 ```
 
 Do not expose direct unrestricted SQLite writes to the agent.
+
+`apply_multistep_path` must issue a persisted, server-generated candidate token.
+It may extend an earlier unconsumed token so an out-of-bounds but chemically valid
+transient can be continued in a later call. `submit_for_docking` must accept the
+token rather than an agent-supplied provenance path, replay the complete CReM path
+from its persisted primary parent, and verify the canonical product before applying
+the final physicochemical filter.
+
+Lower-level repository/database helpers must not provide an alternative candidate-
+insertion route. Candidate insertion must require and atomically validate the same
+unconsumed token, primary parent, persisted sources, replayed path, and agent-selected,
+server-validated final stereoisomer before inserting `mols`/`agent_actions` rows and
+consuming the token.
 
 Use structured JSON-like outputs where practical.
 
@@ -1681,7 +1718,9 @@ Requirements:
 * Preserve compatibility with the existing CReM-opt output DB wherever possible.
 * Use schema-migration helpers for added columns/tables so restart with an existing agent DB works.
 * Do not alter the supplied CReM DB.
-* Do not add an external LLM API dependency merely to implement the controller. The intended search policy is the running Codex/Claude agent session interacting with the deterministic tool layer.
+* The search policy must run only through the user's interactive Codex/Claude subscription session interacting with the local deterministic tool layer.
+* Do not call OpenAI, Anthropic, or other hosted LLM APIs. Do not add LLM SDK/API dependencies, accept API tokens/keys in the CLI or configuration, or read API-credential environment variables.
+* The repository must remain usable without any OpenAI/Anthropic API billing account or API credential. Subscription-session authentication remains outside this repository and must not be captured in logs, metadata, snapshots, or environment inventories.
 
 ---
 ## CPU and parallelization control

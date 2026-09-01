@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable
+
+from .chemistry import MolecularProperties, canonical_smiles, select_stereoisomer, validate_final
+from .config import PropertyLimits
+from .errors import BudgetError, ChemistryError, DuplicateMoleculeError, StateError
+from .schema import connect
+from .util import canonical_json, utcnow
+
+
+def _dict(row: sqlite3.Row | None) -> dict | None:
+    return dict(row) if row is not None else None
+
+
+class RunRepository:
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+
+    def metadata(self) -> dict:
+        with connect(self.path, readonly=True) as conn:
+            row = conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone()
+            if row is None:
+                raise StateError("run metadata is missing")
+            return dict(row)
+
+    def known_smiles(self) -> set[str]:
+        with connect(self.path, readonly=True) as conn:
+            return {row[0] for row in conn.execute("SELECT smi FROM mols")}
+
+    def generated_success_count(self, conn: sqlite3.Connection | None = None) -> int:
+        own = conn is None
+        conn = conn or connect(self.path, readonly=True)
+        try:
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='SUCCESS' AND docking_score IS NOT NULL"
+            ).fetchone()[0])
+        finally:
+            if own:
+                conn.close()
+
+    def budget_status(self) -> dict:
+        md = self.metadata()
+        success = self.generated_success_count()
+        remaining = max(md["max_successful_dockings"] - success, 0)
+        return {
+            "successful_generated_dockings": success,
+            "maximum": md["max_successful_dockings"],
+            "remaining": remaining,
+            "allowed_batch": min(md["max_dock_batch"], remaining),
+        }
+
+    def insert_seed(
+        self,
+        *,
+        mol_id: str,
+        smiles: str,
+        props: MolecularProperties,
+        rank: int,
+        provenance: str,
+        rationale: str,
+        metrics: dict,
+        source_fragment_id: int | None = None,
+        source_fragment_smiles: str | None = None,
+        fragment_set: str | None = None,
+    ) -> None:
+        smi = canonical_smiles(smiles)
+        now = utcnow()
+        with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM mols WHERE smi=?", (smi,)).fetchone():
+                raise DuplicateMoleculeError(smi)
+            conn.execute(
+                """INSERT INTO mols(id,stereo_id,smi_input,smi,iteration,parent_id,mw,rtb,logp,tpsa,qed,scaffold,fcsp3_bm,docking_status,time)
+                   VALUES (?,0,?,?,0,NULL,?,?,?,?,?,?,?,'PENDING',?)""",
+                (mol_id, smi, smi, props.mw, props.rtb, props.logp, props.tpsa, props.qed, props.scaffold, props.fcsp3_bm, now),
+            )
+            # CReM-opt sets the seed lineage root to the seed's own ID after insertion.
+            conn.execute("UPDATE mols SET parent_original_id=id WHERE id=?", (mol_id,))
+            conn.execute(
+                """INSERT INTO agent_seed_selection(selection_rank,mol_id,provenance,source_fragment_id,fragment_set,
+                   source_fragment_smiles,selection_rationale,metrics_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (rank, mol_id, provenance, source_fragment_id, fragment_set, source_fragment_smiles, rationale, canonical_json(metrics), now),
+            )
+            conn.commit()
+
+    def start_iteration(self, observation: str | None = None) -> dict:
+        with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM agent_iterations WHERE status NOT IN ('COMPLETE','FAILED')").fetchone():
+                raise StateError("an incomplete iteration already exists; resume it")
+            md = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+            count = self.generated_success_count(conn)
+            iteration = int(conn.execute("SELECT COALESCE(MAX(iteration_id),0)+1 FROM agent_iterations").fetchone()[0])
+            best = self._best_optimization_score(conn, md["docking_score_direction"])
+            conn.execute(
+                """INSERT INTO agent_iterations(iteration_id,status,start_time,success_count_before,remaining_budget,
+                   best_score_before,observation_summary) VALUES (?,'STARTED',?,?,?,?,?)""",
+                (iteration, utcnow(), count, max(md["max_successful_dockings"] - count, 0), best, observation),
+            )
+            conn.commit()
+            return dict(conn.execute("SELECT * FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone())
+
+    @staticmethod
+    def _require_open_iteration(conn: sqlite3.Connection, iteration: int) -> str:
+        row = conn.execute("SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
+        if row is None or row[0] in ("COMPLETE", "FAILED"):
+            raise StateError(f"iteration {iteration} is unknown or already complete")
+        return row[0]
+
+    def set_iteration_status(self, iteration: int, status: str) -> None:
+        allowed = {"STARTED", "GENERATING", "DOCKING", "ANALYZED", "COMPLETE", "FAILED"}
+        if status not in allowed:
+            raise StateError(f"invalid iteration status: {status}")
+        with connect(self.path) as conn:
+            changed = conn.execute("UPDATE agent_iterations SET status=? WHERE iteration_id=?", (status, iteration)).rowcount
+            if not changed:
+                raise StateError(f"unknown iteration: {iteration}")
+
+    def record_hypothesis(self, iteration: int, hypothesis: str, expected: str, references: dict | list) -> int:
+        with connect(self.path) as conn:
+            self._require_open_iteration(conn, iteration)
+            cur = conn.execute(
+                "INSERT INTO agent_hypotheses(iteration_id,hypothesis,expected_effect,references_json,created_at) VALUES (?,?,?,?,?)",
+                (iteration, hypothesis, expected, canonical_json(references), utcnow()),
+            )
+            return int(cur.lastrowid)
+
+    def conclude_hypothesis(self, hypothesis_id: int, status: str, conclusion: str) -> None:
+        if status not in {"SUPPORTED", "REFUTED", "INCONCLUSIVE", "ABANDONED"}:
+            raise StateError("invalid hypothesis conclusion status")
+        with connect(self.path) as conn:
+            changed = conn.execute(
+                "UPDATE agent_hypotheses SET status=?,conclusion=? WHERE hypothesis_id=?",
+                (status, conclusion, hypothesis_id),
+            ).rowcount
+            if not changed:
+                raise StateError(f"unknown hypothesis: {hypothesis_id}")
+
+    def _insert_candidate_action(
+        self,
+        *,
+        iteration: int,
+        hypothesis_id: int | None,
+        primary_parent_id: str,
+        source_mol_ids: list[str],
+        final_smiles: str,
+        path: list[dict],
+        rationale: str,
+        expected_effect: str,
+        deterministic_seed: int,
+        candidate_token: str,
+    ) -> str:
+        smi = canonical_smiles(final_smiles)
+        with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            it = conn.execute("SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
+            if it is None or it[0] not in ("STARTED", "GENERATING"):
+                raise StateError("candidate submission requires a STARTED/GENERATING iteration")
+            if hypothesis_id is not None and conn.execute(
+                "SELECT 1 FROM agent_hypotheses WHERE hypothesis_id=? AND iteration_id=?",
+                (hypothesis_id, iteration),
+            ).fetchone() is None:
+                raise StateError("hypothesis does not belong to the candidate iteration")
+            token_row = conn.execute(
+                """SELECT primary_parent_mol_id,source_mol_ids_json,replayed_path_json,
+                          final_transient_smiles FROM agent_candidate_tokens
+                   WHERE token=? AND consumed_at IS NULL""",
+                (candidate_token,),
+            ).fetchone()
+            if token_row is None:
+                raise StateError("candidate insertion requires a valid unconsumed server token")
+            if token_row["primary_parent_mol_id"] != primary_parent_id:
+                raise StateError("candidate token primary parent mismatch")
+            if token_row["source_mol_ids_json"] != canonical_json(source_mol_ids):
+                raise StateError("candidate token source molecule mismatch")
+            if token_row["replayed_path_json"] != canonical_json(path):
+                raise StateError("candidate token transformation path mismatch")
+            stored_path = json.loads(token_row["replayed_path_json"])
+            if not stored_path or "product_smiles" not in stored_path[-1]:
+                raise StateError("candidate token has no terminal CReM product")
+            if canonical_smiles(stored_path[-1]["product_smiles"]) != canonical_smiles(
+                token_row["final_transient_smiles"]
+            ):
+                raise StateError("candidate token path and final transient molecule disagree")
+            try:
+                token_final = select_stereoisomer(token_row["final_transient_smiles"], smi)
+            except ChemistryError as exc:
+                raise StateError("candidate token final molecule mismatch") from exc
+            if token_final != smi:
+                raise StateError("candidate token final molecule mismatch")
+            md = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+            smi, props = validate_final(
+                token_final,
+                PropertyLimits(**json.loads(md["property_limits_json"])),
+            )
+            selected = conn.execute("SELECT COUNT(*) FROM mols WHERE iteration=? AND parent_id IS NOT NULL", (iteration,)).fetchone()[0]
+            remaining = md["max_successful_dockings"] - self.generated_success_count(conn)
+            allowed = min(md["max_dock_batch"], remaining)
+            if selected >= allowed:
+                raise BudgetError(f"iteration docking batch limit reached ({allowed})")
+            if conn.execute("SELECT 1 FROM mols WHERE smi=?", (smi,)).fetchone():
+                raise DuplicateMoleculeError(smi)
+            parent = conn.execute("SELECT parent_original_id FROM mols WHERE id=? AND docking_status='SUCCESS'", (primary_parent_id,)).fetchone()
+            if parent is None:
+                raise StateError("primary parent must be a successfully docked persisted molecule")
+            for source in source_mol_ids:
+                if conn.execute("SELECT 1 FROM mols WHERE id=?", (source,)).fetchone() is None:
+                    raise StateError(f"unknown persisted source molecule: {source}")
+            mol_id = f"{iteration:03d}-{selected + 1:06d}-00"
+            now = utcnow()
+            conn.execute(
+                """INSERT INTO mols(id,stereo_id,smi_input,smi,iteration,parent_id,parent_original_id,mw,rtb,logp,tpsa,
+                   qed,scaffold,fcsp3_bm,docking_status,time) VALUES (?,0,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',?)""",
+                (mol_id, smi, smi, iteration, primary_parent_id, parent[0], props.mw, props.rtb, props.logp, props.tpsa,
+                 props.qed, props.scaffold, props.fcsp3_bm, now),
+            )
+            operations = [step["operation"] for step in path]
+            conn.execute(
+                """INSERT INTO agent_actions(iteration_id,hypothesis_id,primary_parent_mol_id,source_mol_ids_json,
+                   final_mol_id,operation_summary,transformation_path_json,selected_sites_json,radii_json,atom_ids_json,
+                   fragment_ids_json,fragment_smiles_json,fragment_set,frequencies_json,crem_parameters_json,
+                   transient_smiles_json,final_candidate_smiles,agent_rationale,expected_effect,deterministic_seed,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (iteration, hypothesis_id, primary_parent_id, canonical_json(source_mol_ids), mol_id, " -> ".join(operations),
+                 canonical_json(path), canonical_json([s.get("site") for s in path]), canonical_json([s.get("radius") for s in path]),
+                 canonical_json([{"replace_ids": s.get("replace_ids"), "protected_ids": s.get("protected_ids")} for s in path]),
+                 canonical_json([s.get("fragment_id") for s in path]), canonical_json([s.get("fragment_smiles") for s in path]),
+                 md["crem_set"], canonical_json([s.get("frequency") for s in path]), canonical_json([s.get("parameters", {}) for s in path]),
+                 canonical_json([s.get("product_smiles") for s in path[:-1]]), smi, rationale, expected_effect, deterministic_seed, now),
+            )
+            conn.execute("UPDATE agent_iterations SET status='GENERATING',number_selected=number_selected+1 WHERE iteration_id=?", (iteration,))
+            changed = conn.execute(
+                "UPDATE agent_candidate_tokens SET consumed_at=?,final_mol_id=? WHERE token=? AND consumed_at IS NULL",
+                (now, mol_id, candidate_token),
+            ).rowcount
+            if not changed:
+                raise StateError("candidate token was already consumed")
+            conn.commit()
+            return mol_id
+
+    def record_rejection(self, iteration: int, reason: str, details: dict, smiles: str | None = None, hypothesis_id: int | None = None) -> int:
+        with connect(self.path) as conn:
+            self._require_open_iteration(conn, iteration)
+            if hypothesis_id is not None and conn.execute(
+                "SELECT 1 FROM agent_hypotheses WHERE hypothesis_id=? AND iteration_id=?",
+                (hypothesis_id, iteration),
+            ).fetchone() is None:
+                raise StateError("hypothesis does not belong to the rejection iteration")
+            cur = conn.execute(
+                "INSERT INTO agent_rejections(iteration_id,hypothesis_id,candidate_smiles,reason,details_json,created_at) VALUES (?,?,?,?,?,?)",
+                (iteration, hypothesis_id, smiles, reason, canonical_json(details), utcnow()),
+            )
+            return int(cur.lastrowid)
+
+    def pending(self, iteration: int | None = None) -> list[dict]:
+        sql = "SELECT * FROM mols WHERE docking_status='PENDING'"
+        args: tuple = ()
+        if iteration is not None:
+            sql += " AND iteration=?"
+            args = (iteration,)
+        sql += " ORDER BY id"
+        with connect(self.path, readonly=True) as conn:
+            return [dict(r) for r in conn.execute(sql, args)]
+
+    def set_docking_result(self, mol_id: str, result: dict | None, error: str | None = None, transient: bool = False) -> None:
+        with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT docking_status,iteration FROM mols WHERE id=?", (mol_id,)).fetchone()
+            if row is None:
+                raise StateError(f"unknown molecule: {mol_id}")
+            if row[0] != "PENDING":
+                raise StateError(f"only PENDING rows may be updated, got {row[0]}")
+            if transient:
+                return
+            if result is None or result.get("docking_score") is None:
+                conn.execute("UPDATE mols SET docking_status='FAILED',docking_error=? WHERE id=?", (error or "molecule-specific docking failure", mol_id))
+                conn.execute("UPDATE agent_actions SET docking_outcome='FAILED',conclusion=? WHERE final_mol_id=?", (error, mol_id))
+            else:
+                pose_available = bool(result.get("mol_block"))
+                pose_error = result.get("pose_error")
+                if not pose_available and not pose_error:
+                    pose_error = "docking score available but pose conversion was unavailable"
+                conn.execute(
+                    """UPDATE mols SET docking_status='SUCCESS',docking_error=NULL,docking_score=?,raw_block=?,mol_block=?,
+                       dock_time=?,smi_protonated=COALESCE(?,smi_protonated),source_mol_block_protonated=COALESCE(?,source_mol_block_protonated),
+                       pose_available=?,pose_error=?
+                       WHERE id=?""",
+                    (result["docking_score"], result.get("raw_block"), result.get("mol_block"), result.get("dock_time"),
+                     result.get("smi_protonated"), result.get("source_mol_block_protonated"), int(pose_available),
+                     pose_error, mol_id),
+                )
+                direction = conn.execute("SELECT docking_score_direction FROM run_metadata WHERE id=1").fetchone()[0]
+                parent_score = conn.execute(
+                    "SELECT p.docking_score FROM mols c JOIN mols p ON p.id=c.parent_id WHERE c.id=?", (mol_id,)
+                ).fetchone()
+                delta = None
+                if parent_score and parent_score[0] is not None:
+                    delta = optimization_score(result["docking_score"], direction) - optimization_score(parent_score[0], direction)
+                conn.execute("UPDATE agent_actions SET docking_outcome='SUCCESS',score_change=? WHERE final_mol_id=?", (delta, mol_id))
+            conn.commit()
+
+    @staticmethod
+    def _best_optimization_score(conn: sqlite3.Connection, backend: str) -> float | None:
+        scores = [r[0] for r in conn.execute("SELECT docking_score FROM mols WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL")]
+        return max((optimization_score(v, backend) for v in scores), default=None)
+
+    def best_molecules(self, limit: int = 20, generated_only: bool = False, offset: int = 0) -> list[dict]:
+        md = self.metadata()
+        direction = "DESC" if md["docking_score_direction"] == "maximize" else "ASC"
+        where = "docking_status='SUCCESS' AND docking_score IS NOT NULL"
+        if generated_only:
+            where += " AND parent_id IS NOT NULL"
+        with connect(self.path, readonly=True) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM mols WHERE {where} ORDER BY docking_score {direction},smi ASC LIMIT ? OFFSET ?", (limit, offset)
+            )
+            return [{**dict(r), "optimization_score": optimization_score(r["docking_score"], md["docking_score_direction"])} for r in rows]
+
+    def molecule(self, mol_id: str) -> dict:
+        with connect(self.path, readonly=True) as conn:
+            row = conn.execute("SELECT * FROM mols WHERE id=?", (mol_id,)).fetchone()
+            if row is None:
+                raise StateError(f"unknown molecule: {mol_id}")
+            action = conn.execute("SELECT * FROM agent_actions WHERE final_mol_id=?", (mol_id,)).fetchone()
+            return {"molecule": dict(row), "action": _dict(action)}
+
+
+def score_direction(backend: str) -> str:
+    if backend in {"minimize", "maximize"}:
+        return backend
+    name = backend.lower()
+    return "maximize" if name.startswith("gnina") and "affinity" not in name else "minimize"
+
+
+def optimization_score(raw_score: float, backend: str) -> float:
+    return float(raw_score) if score_direction(backend) == "maximize" else -float(raw_score)

@@ -1,0 +1,331 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+SCHEMA_VERSION = 6
+
+MOLS_COLUMNS = {
+    "iteration": "INTEGER NOT NULL DEFAULT 0",
+    "parent_id": "TEXT",
+    "parent_original_id": "TEXT",
+    "mw": "REAL",
+    "rtb": "INTEGER",
+    "logp": "REAL",
+    "tpsa": "REAL",
+    "qed": "REAL",
+    "scaffold": "TEXT",
+    "fcsp3_bm": "REAL",
+    "docking_status": "TEXT NOT NULL DEFAULT 'PENDING' CHECK (docking_status IN ('PENDING','SUCCESS','FAILED'))",
+    "docking_error": "TEXT",
+    "pose_available": "INTEGER",
+    "pose_error": "TEXT",
+}
+
+
+def connect(path: Path | str, readonly: bool = False) -> sqlite3.Connection:
+    if readonly:
+        uri = f"file:{Path(path).resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=90)
+    else:
+        conn = sqlite3.connect(path, timeout=90)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    if not readonly:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+    return conn
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+
+def _create_base(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS setup (
+            key TEXT PRIMARY KEY,
+            content TEXT
+        );
+        CREATE TABLE IF NOT EXISTS variables (
+            module TEXT NOT NULL,
+            name TEXT NOT NULL,
+            value_type TEXT,
+            value TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (module, name)
+        );
+        CREATE TABLE IF NOT EXISTS plif_names (
+            plif_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contact_name TEXT UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS plif_res (
+            mols_rowid INTEGER,
+            pose INTEGER,
+            plif_id INTEGER,
+            UNIQUE(mols_rowid, pose, plif_id),
+            FOREIGN KEY (mols_rowid) REFERENCES mols(rowid),
+            FOREIGN KEY (plif_id) REFERENCES plif_names(plif_id)
+        );
+        CREATE TABLE IF NOT EXISTS mols (
+            id TEXT NOT NULL,
+            stereo_id INTEGER NOT NULL DEFAULT 0,
+            smi_input TEXT,
+            smi TEXT NOT NULL UNIQUE,
+            smi_protonated TEXT,
+            source_mol_block_input TEXT,
+            source_mol_block TEXT,
+            source_mol_block_protonated TEXT,
+            docking_score REAL,
+            raw_block TEXT,
+            mol_block TEXT,
+            dock_time REAL,
+            time TEXT,
+            iteration INTEGER NOT NULL DEFAULT 0,
+            parent_id TEXT,
+            parent_original_id TEXT,
+            mw REAL,
+            rtb INTEGER,
+            logp REAL,
+            tpsa REAL,
+            qed REAL,
+            scaffold TEXT,
+            fcsp3_bm REAL,
+            docking_status TEXT NOT NULL DEFAULT 'PENDING'
+              CHECK (docking_status IN ('PENDING','SUCCESS','FAILED')),
+            docking_error TEXT,
+            pose_available INTEGER,
+            pose_error TEXT,
+            PRIMARY KEY (id, stereo_id),
+            FOREIGN KEY (parent_id) REFERENCES mols(id)
+        );
+        CREATE TABLE IF NOT EXISTS run_metadata (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            run_start TEXT NOT NULL,
+            run_end TEXT,
+            tool_git_commit TEXT NOT NULL,
+            tool_source_sha256 TEXT NOT NULL DEFAULT 'UNKNOWN',
+            crem_git_commit TEXT NOT NULL,
+            crem_version TEXT NOT NULL,
+            crem_db_path TEXT NOT NULL,
+            crem_db_sha256 TEXT NOT NULL,
+            crem_db_schema INTEGER NOT NULL,
+            crem_set TEXT NOT NULL,
+            receptor_sha256 TEXT,
+            docking_config_sha256 TEXT,
+            docking_backend TEXT NOT NULL,
+            docking_score_direction TEXT NOT NULL DEFAULT 'minimize'
+              CHECK (docking_score_direction IN ('minimize','maximize')),
+            docking_backend_version TEXT,
+            protonation_config TEXT,
+            agent_model TEXT,
+            agent_environment_json TEXT NOT NULL,
+            dependency_versions_json TEXT NOT NULL,
+            random_seed INTEGER NOT NULL,
+            property_limits_json TEXT NOT NULL,
+            radius_min INTEGER NOT NULL,
+            radius_max INTEGER NOT NULL,
+            n_seeds INTEGER NOT NULL,
+            max_successful_dockings INTEGER NOT NULL,
+            max_dock_batch INTEGER NOT NULL,
+            top_n INTEGER NOT NULL,
+            min_top_scaffolds INTEGER NOT NULL,
+            max_ringless_fraction REAL NOT NULL,
+            store_shortlist INTEGER NOT NULL,
+            ncpu INTEGER NOT NULL,
+            config_json TEXT NOT NULL,
+            final_stop_reason TEXT,
+            final_success_count INTEGER,
+            final_best_score REAL,
+            final_diversity_json TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_seed_selection (
+            selection_rank INTEGER PRIMARY KEY,
+            mol_id TEXT NOT NULL UNIQUE REFERENCES mols(id),
+            provenance TEXT NOT NULL CHECK (provenance IN ('USER_INPUT','AGENT_CREM_SELECTION')),
+            source_fragment_id INTEGER,
+            fragment_set TEXT,
+            source_fragment_smiles TEXT,
+            selection_rationale TEXT NOT NULL,
+            metrics_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_iterations (
+            iteration_id INTEGER PRIMARY KEY,
+            status TEXT NOT NULL CHECK (status IN ('STARTED','GENERATING','DOCKING','ANALYZED','COMPLETE','FAILED')),
+            start_time TEXT NOT NULL,
+            end_time TEXT,
+            success_count_before INTEGER NOT NULL,
+            success_count_after INTEGER,
+            remaining_budget INTEGER NOT NULL,
+            best_score_before REAL,
+            best_score_after REAL,
+            number_transformation_steps INTEGER NOT NULL DEFAULT 0,
+            number_generated_candidates INTEGER NOT NULL DEFAULT 0,
+            number_chemically_valid INTEGER NOT NULL DEFAULT 0,
+            number_physchem_failed INTEGER NOT NULL DEFAULT 0,
+            duplicate_count INTEGER NOT NULL DEFAULT 0,
+            number_shortlisted INTEGER NOT NULL DEFAULT 0,
+            number_selected INTEGER NOT NULL DEFAULT 0,
+            number_docking_successful INTEGER NOT NULL DEFAULT 0,
+            number_docking_failed INTEGER NOT NULL DEFAULT 0,
+            top_scaffold_count INTEGER,
+            top_ringless_fraction REAL,
+            observation_summary TEXT,
+            iteration_conclusion TEXT,
+            ranking_method_json TEXT,
+            n_molecules_to_dock INTEGER,
+            ncpu_total INTEGER,
+            ncpu_per_complex INTEGER,
+            dock_in_parallel INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_hypotheses (
+            hypothesis_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
+            hypothesis TEXT NOT NULL,
+            expected_effect TEXT NOT NULL,
+            references_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            conclusion TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_actions (
+            action_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
+            hypothesis_id INTEGER REFERENCES agent_hypotheses(hypothesis_id),
+            primary_parent_mol_id TEXT NOT NULL REFERENCES mols(id),
+            source_mol_ids_json TEXT NOT NULL,
+            final_mol_id TEXT NOT NULL UNIQUE REFERENCES mols(id),
+            operation_summary TEXT NOT NULL,
+            transformation_path_json TEXT NOT NULL,
+            selected_sites_json TEXT NOT NULL,
+            radii_json TEXT NOT NULL,
+            atom_ids_json TEXT NOT NULL,
+            fragment_ids_json TEXT NOT NULL,
+            fragment_smiles_json TEXT NOT NULL,
+            fragment_set TEXT NOT NULL,
+            frequencies_json TEXT NOT NULL,
+            crem_parameters_json TEXT NOT NULL,
+            transient_smiles_json TEXT NOT NULL,
+            final_candidate_smiles TEXT NOT NULL,
+            agent_rationale TEXT NOT NULL,
+            expected_effect TEXT NOT NULL,
+            deterministic_seed INTEGER NOT NULL,
+            docking_outcome TEXT,
+            score_change REAL,
+            conclusion TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_candidate_tokens (
+            token TEXT PRIMARY KEY,
+            primary_parent_mol_id TEXT NOT NULL REFERENCES mols(id),
+            source_mol_ids_json TEXT NOT NULL,
+            requested_steps_json TEXT NOT NULL,
+            replayed_path_json TEXT NOT NULL,
+            final_transient_smiles TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT,
+            final_mol_id TEXT REFERENCES mols(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS run_input_files (
+            role TEXT PRIMARY KEY,
+            original_path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            content BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_rejections (
+            rejection_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
+            hypothesis_id INTEGER REFERENCES agent_hypotheses(hypothesis_id),
+            candidate_smiles TEXT,
+            reason TEXT NOT NULL CHECK (reason IN ('DUPLICATE','PHYSICOCHEM_FILTER','INVALID_STRUCTURE','CREM_OPERATION_FAILED','NO_COMPATIBLE_FRAGMENT','NOT_SELECTED','OTHER')),
+            details_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_candidate_shortlist (
+            shortlist_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
+            source_mol_ids_json TEXT NOT NULL,
+            candidate_smiles TEXT NOT NULL,
+            proposed_path_json TEXT NOT NULL,
+            metrics_json TEXT NOT NULL,
+            agent_rank INTEGER,
+            reason TEXT NOT NULL,
+            selected INTEGER NOT NULL DEFAULT 0 CHECK (selected IN (0,1)),
+            UNIQUE(iteration_id, candidate_smiles)
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_state_snapshots (
+            snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER NOT NULL UNIQUE REFERENCES agent_iterations(iteration_id),
+            state_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_environment_snapshots (
+            environment_snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER REFERENCES agent_iterations(iteration_id),
+            rationale TEXT NOT NULL,
+            packages_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_analyses (
+            analysis_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER REFERENCES agent_iterations(iteration_id),
+            mol_id TEXT REFERENCES mols(id),
+            analysis_type TEXT NOT NULL,
+            parameters_json TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+
+
+def migrate(path: Path | str, now: str) -> None:
+    with connect(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _create_base(conn)
+        # Upgrade an EasyDock/CReM-opt mols table without repurposing its columns.
+        existing = _columns(conn, "mols")
+        docking_status_added = "docking_status" not in existing
+        for name, definition in MOLS_COLUMNS.items():
+            if name not in existing:
+                conn.execute(f'ALTER TABLE mols ADD COLUMN "{name}" {definition}')
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_mols_id_unique ON mols(id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mols_iteration ON mols(iteration)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mols_status ON mols(docking_status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mols_parent ON mols(parent_id)")
+        # ALTER TABLE backfills a newly added NOT NULL column with PENDING, so
+        # NULL-only repair is insufficient for pre-agent CReM-opt/EasyDock DBs.
+        if docking_status_added:
+            conn.execute("UPDATE mols SET docking_status='SUCCESS' WHERE docking_score IS NOT NULL AND docking_status='PENDING'")
+        conn.execute("UPDATE mols SET docking_status='PENDING' WHERE docking_status IS NULL")
+        metadata_columns = _columns(conn, "run_metadata")
+        if "docking_score_direction" not in metadata_columns:
+            conn.execute("ALTER TABLE run_metadata ADD COLUMN docking_score_direction TEXT NOT NULL DEFAULT 'minimize'")
+        if "tool_source_sha256" not in metadata_columns:
+            conn.execute("ALTER TABLE run_metadata ADD COLUMN tool_source_sha256 TEXT NOT NULL DEFAULT 'UNKNOWN'")
+        iteration_columns = _columns(conn, "agent_iterations")
+        if "number_transformation_steps" not in iteration_columns:
+            conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_transformation_steps INTEGER NOT NULL DEFAULT 0")
+        if "number_generated_candidates" not in iteration_columns:
+            conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_generated_candidates INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            """INSERT OR IGNORE INTO variables(module,name,value_type,value)
+               VALUES ('database','raw_format','str','pdbqt')"""
+        )
+        conn.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?,?)", (SCHEMA_VERSION, now))
+        conn.commit()
