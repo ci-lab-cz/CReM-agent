@@ -46,6 +46,12 @@ def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, mon
     assert environment["CONDA_PREFIX"] == str(prefix)
 
 
+def test_autonomous_config_preserves_original_positional_field_order(tmp_path):
+    config = AutonomousConfig("run-1", tmp_path / "agent.sock", "gpt-test")
+    assert config.agent == "codex"
+    assert config.model == "gpt-test"
+
+
 def test_contract_preserves_scientific_autonomy(tmp_path):
     contract = _contract("run-1", "crem-agent call --run run-1", tmp_path)
     for choice in ("parents", "atom sites", "CReM operations", "compatible fragments",

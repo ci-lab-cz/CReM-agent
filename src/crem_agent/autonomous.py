@@ -90,14 +90,14 @@ _TOOL_NOTES = {
 class AutonomousConfig:
     run_id: str
     socket_path: Path = DEFAULT_SOCKET
-    agent: str = "codex"
     model: str | None = None
     workspace: Path | None = None
     analysis_prefix: Path = Path(sys.prefix)
     codex_executable: Path | None = None
-    claude_executable: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
+    agent: str = "codex"
+    claude_executable: Path | None = None
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.run_id):

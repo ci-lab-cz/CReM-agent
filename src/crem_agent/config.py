@@ -25,7 +25,6 @@ class RunConfig:
     docking_config: Path | None = None
     receptor: Path | None = None
     protonation: str | None = None
-    agent_provider: str = "codex"
     agent_model: str | None = None
     seed: int | None = None
     max_successful_dockings: int = 1000
@@ -42,6 +41,7 @@ class RunConfig:
     compatible_query_timeout_seconds: float = 120.0
     compatible_query_memory_mb: int = 8192
     limits: PropertyLimits = field(default_factory=PropertyLimits)
+    agent_provider: str = "codex"
 
     def validate(self) -> None:
         if not self.crem_db.is_file():
