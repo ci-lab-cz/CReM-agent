@@ -55,6 +55,7 @@ readable by the service identity. It contains `RunConfig` fields except
   "docking_config": "/srv/run-staging/qvina.yml",
   "receptor": "/srv/run-staging/receptor.pdbqt",
   "protonation": "/opt/crem-agent-inputs/molgpka.sif",
+  "agent_provider": "codex",
   "agent_model": "gpt-5.4-mini",
   "seed": 42,
   "max_successful_dockings": 1000,
@@ -132,12 +133,16 @@ From `search-agent`:
 ```bash
 conda activate crem-agent-analysis
 codex login status
-crem-agent run --run abc123 --model gpt-5.4-mini
+crem-agent run --run abc123 --agent codex --model gpt-5.4-mini
 ```
 
+For a run initialized with `"agent_provider": "claude"`, use `claude auth status
+--json` and `crem-agent run --run abc123 --agent claude --model sonnet`. Claude mode
+requires `claude.ai` subscription authentication and rejects API/cloud-provider auth.
+
 `crem-agent run` is the normal autonomous interface. The supplied model must equal the
-immutable `agent_model` recorded during administrator initialization. It launches and
-resumes one subscription-authenticated Codex thread, while the agent itself repeatedly
+immutable `agent_provider` and `agent_model` recorded during administrator initialization. It launches and
+resumes one subscription-authenticated provider session, while the agent itself repeatedly
 uses the typed `crem-agent call` operations. Direct calls remain useful for operator
 inspection and debugging.
 
@@ -156,11 +161,13 @@ interaction tools resolve archived run inputs internally. Candidate submission
 still replays and validates CReM provenance in `AgentService`; the OS boundary
 does not replace scientific validation.
 
-The launcher itself runs as `search-agent`, never as `crem-agent-svc`. Its Codex child
+The launcher itself runs as `search-agent`, never as `crem-agent-svc`. Its agent child
 receives an allowlisted environment with the writable analysis environment first on
-`PATH`; parent credential variables are not inherited. Codex subscription files remain
-outside run metadata/logs. The Codex sandbox is workspace-write with automatic approval
-review, and the writable analysis prefix is added explicitly so package installation
+`PATH`; parent credential variables are not inherited. Subscription files remain
+outside run metadata/logs. Codex uses workspace-write sandboxing; Claude uses safe-mode
+configuration isolation and noninteractive execution. The OS identity boundary remains
+authoritative in both cases. The writable analysis prefix is added explicitly so package installation
+does not require write access to the immutable service environment.
 does not require write access to the immutable service environment.
 
 Every allowlisted tool also has a centralized required/optional parameter schema.
@@ -213,7 +220,7 @@ or used as authoritative state.
 `record_service_environment_snapshot` inventories the isolated deterministic
 service environment. The older `record_environment_snapshot` name remains a
 compatibility alias with exactly that meaning; it does not observe packages
-installed by Codex in its analysis environment. The search agent records those
+installed by the agent in its analysis environment. The search agent records those
 packages explicitly with `record_analysis_environment`, or includes them in
 `record_custom_analysis` provenance. Submitted analysis-environment inventories
 are evidence, not canonical service-state measurements.

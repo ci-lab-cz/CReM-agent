@@ -1,6 +1,6 @@
 # CReM Agent Tools
 
-This standalone repository combines a subscription-authenticated autonomous Codex launcher with an isolated deterministic scientific tool layer. Codex is the molecular-search policy. Deterministic code does not choose parents, sites, operations, fragments, ranking methods, or exploration/exploitation strategies.
+This standalone repository combines a subscription-authenticated autonomous Codex/Claude launcher with an isolated deterministic scientific tool layer. The selected agent is the molecular-search policy. Deterministic code does not choose parents, sites, operations, fragments, ranking methods, or exploration/exploitation strategies.
 
 The agent must be run through the user's interactive Codex/Claude subscription session. This repository does not call hosted LLM APIs, use OpenAI/Anthropic SDKs, accept or read API tokens/keys, or require an API billing account. Subscription authentication stays entirely outside the repository and its run databases.
 
@@ -47,7 +47,8 @@ systemd hardening, and two-user validation.
 
 Run initialization remains an administrator operation because the search-agent Unix
 identity must not choose or write authoritative paths/protocol files. Set `agent_model`
-to the exact intended Codex model in the initialization manifest. Then, from the
+and `agent_provider` to the exact intended provider/model in the initialization
+manifest. Then, from the
 writable `crem-agent-analysis` environment under the `search-agent` identity:
 
 ```bash
@@ -56,24 +57,37 @@ codex login status   # must report: Logged in using ChatGPT
 crem-agent run \
   --run abc123 \
   --socket /run/crem-agent/agent.sock \
+  --agent codex \
   --model gpt-5.4-mini
+```
+
+Or use a Claude.ai subscription (API/Bedrock/Vertex/Foundry authentication is rejected):
+
+```bash
+claude auth status --json   # authMethod must be claude.ai
+
+crem-agent run \
+  --run abc123 \
+  --socket /run/crem-agent/agent.sock \
+  --agent claude \
+  --model sonnet
 ```
 
 This is the single command that starts the molecular-search agent after trusted run
 creation. It creates a private analysis workspace under
 `$XDG_STATE_HOME/crem-agent/runs/<run-id>` (or `~/.local/state/...`), writes the typed
-tool manifest and scientific contract, launches `codex exec`, and continues/resumes
-the same Codex thread until `stop_run` makes the authoritative run terminal. Repeating
+tool manifest and scientific contract, launches the selected subscription CLI, and continues/resumes
+the same provider session until `stop_run` makes the authoritative run terminal. Repeating
 the exact command after interruption resumes the persisted thread and reconstructs
 strategy from authoritative run state. `--workspace` can select another agent-writable
 location. `--analysis-prefix` defaults to the active Python environment and must be
-writable; Codex may install arbitrary scientific packages there.
+writable; the agent may install arbitrary scientific packages there.
 
-The launcher requires ChatGPT subscription authentication, uses no hosted-LLM SDK,
-does not accept API credentials, and gives Codex an allowlisted child environment.
-Codex events and its session ID are stored only in the non-authoritative analysis
+The launcher requires ChatGPT or Claude.ai subscription authentication, uses no hosted-LLM SDK,
+does not accept API credentials, and gives the agent an allowlisted child environment.
+Agent events and its session ID are stored only in the non-authoritative analysis
 workspace. The deterministic run DB remains accessible only through typed RPC tools.
-The launcher exits resumably on a Codex error or after three completed turns with no
+The launcher exits resumably on an agent-process error or after three completed turns with no
 authoritative state progress; change this liveness guard with `--max-stalled-turns`.
 `--max-agent-turns 0` (the default) means continue until terminal.
 
