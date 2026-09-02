@@ -13,19 +13,23 @@ The examples use `search-agent`, `crem-agent-svc`, and a socket-only group
 
 ```bash
 groupadd --system crem-agent-client
+groupadd --system crem-agent-inputs-readers
 useradd --system --home-dir /var/lib/crem-agent --shell /usr/sbin/nologin crem-agent-svc
 usermod -a -G crem-agent-client search-agent
 usermod -a -G crem-agent-client crem-agent-svc
+usermod -a -G crem-agent-inputs-readers search-agent
+usermod -a -G crem-agent-inputs-readers crem-agent-svc
 install -d -o crem-agent-svc -g crem-agent-svc -m 0700 /var/lib/crem-agent/runs
 install -d -o crem-agent-svc -g crem-agent-client -m 0750 /var/lib/crem-agent/exports
-install -d -o root -g crem-agent-svc -m 0750 /opt/crem-agent-inputs
+install -d -o root -g crem-agent-inputs-readers -m 0750 /opt/crem-agent-inputs
 ```
 
 Install the pinned service environment as root/administrator under
 `/opt/crem-agent-service`; make directories non-writable by
 `crem-agent-svc`, `search-agent`, group, and other. Canonical large inputs
 (the CReM DB and protonation SIF) belong under `/opt/crem-agent-inputs`, owned
-by root and group-readable by `crem-agent-svc`, for example mode `0440`.
+by root and group-readable by both identities through the non-writable
+`crem-agent-inputs-readers` group, for example mode `0440`.
 Receptor and docking files are copied into the private run directory during
 initialization. The service records the installed source hash, Git commit, and
 dependency provenance through the existing run metadata.
@@ -53,7 +57,9 @@ readable by the service identity. It contains `RunConfig` fields except
   "protonation": "/opt/crem-agent-inputs/molgpka.sif",
   "seed": 42,
   "max_successful_dockings": 1000,
-  "max_dock_batch": 20
+  "max_dock_batch": 20,
+  "compatible_query_timeout_seconds": 120,
+  "compatible_query_memory_mb": 8192
 }
 ```
 
@@ -146,6 +152,24 @@ does not replace scientific validation.
 Every allowlisted tool also has a centralized required/optional parameter schema.
 Missing required fields and every unknown field are rejected before the run is
 opened, so a misspelled agent option can never be silently ignored.
+
+The administrator also freezes the time and address-space limits for
+`query_compatible_fragments` at initialization. The server executes that exhaustive
+read-only CReM inspection in a disposable spawned process. A timeout or memory-limit
+failure terminates the worker and returns `QUERY_TOO_BROAD` with elapsed time,
+discovered/returned row counts, truncation, termination reason, and suggested query
+refinements. Search-agent RPC calls cannot raise or disable these limits. On Linux the
+worker uses `RLIMIT_AS`; if that facility is unavailable, timeout isolation remains in
+force and successful telemetry reports that the memory limit was not enforced.
+
+The immutable CReM DB should additionally be readable by `search-agent` when arbitrary
+analysis is desired (for example through an administrator-managed read-only group or
+read-only bind mount), but never writable. `inspect_crem_db` reports its approved path.
+The agent may query that DB using scripts in its writable analysis environment and
+propose a promising `fragment_row_id` without first calling
+`query_compatible_fragments`. This does not bypass chemistry validation:
+`apply_crem_operation` verifies selected-set membership and exact CReM
+operation/site/environment compatibility using the pinned CReM implementation.
 
 On first access to a run after server startup, the service also compares the
 installed deterministic package hash with `run_metadata.tool_source_sha256`.

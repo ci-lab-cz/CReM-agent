@@ -1351,6 +1351,25 @@ configured fragment set. In isolated production mode it must be administrator-ow
 and have no filesystem write bits, so neither the non-root service identity nor the
 search-agent identity can modify it.
 
+`query_compatible_fragments` must execute in a disposable spawned process under
+administrator-configured, run-frozen wall-time and address-space limits. The agent may
+not override or disable those limits per call. A completed query reports elapsed time,
+rows discovered, rows returned, output truncation, termination reason, and whether the
+memory limit was enforced. If either limit is exceeded, terminate the worker, leave the
+authoritative service/database unchanged, and return the structured error category
+`QUERY_TOO_BROAD` with safe telemetry and suggestions to increase `min_freq`, tighten
+fragment constraints, narrow the selected site, or propose a row ID directly. Do not
+represent a terminated enumeration as complete.
+
+This safety boundary must not become search policy. The agent may inspect the approved
+read-only CReM DB from its separate analysis environment and independently propose any
+promising fragment row ID from the run's configured set, using target/pose/ProLIF or
+arbitrary custom analysis. It may skip `query_compatible_fragments` entirely.
+`apply_crem_operation` must still validate selected-set membership and exact
+operation/radius/site/environment compatibility through the pinned official CReM
+implementation. An incompatible proposal fails deterministically and cannot enter an
+authoritative molecular path.
+
 ---
 # 30. Restart and recovery
 

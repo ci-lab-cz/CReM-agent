@@ -6,7 +6,7 @@ After=local-fs.target
 Type=simple
 User=crem-agent-svc
 Group=crem-agent-svc
-SupplementaryGroups=crem-agent-client
+SupplementaryGroups=crem-agent-client crem-agent-inputs-readers
 UMask=0077
 WorkingDirectory=/var/lib/crem-agent
 Environment=PYTHONNOUSERSITE=1

@@ -56,6 +56,8 @@ crem-agent initialize_run \
   --docking-config config.yml \
   --receptor receptor.pdbqt \
   --protonation /home/nikonena/projects/gencrem/molgpka.sif \
+  --compatible-query-timeout-seconds 120 \
+  --compatible-query-memory-mb 8192 \
   --seed 42
 
 crem-agent call --local-dev --db experiment.agent.db inspect_crem_db --json '{}'
@@ -87,6 +89,8 @@ Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-
 
 - `apply_multistep_path` returns a persisted server candidate token with `status: "ready"`. Repeating the same path returns the same usable token; if it has already been submitted, the result instead has `status: "already_consumed"` and its existing `final_mol_id`. It can extend an earlier unconsumed token through an over-limit transient. `submit_for_docking` accepts each token once, replays the complete CReM path from the persisted primary parent, and rejects any provenance mismatch or reuse.
 - The agent proposes explicit atom sites from `inspect_atoms`, chooses among multiple CReM products, and selects stereochemistry whenever it is unassigned, including at transient path steps. The tool validates these choices but does not silently choose them.
+- `query_compatible_fragments` runs in a disposable process under frozen run-level time and address-space limits. Completed calls report elapsed time, rows discovered/returned, truncation, and termination status. A limit breach returns `QUERY_TOO_BROAD` with actionable refinements instead of hanging the service. This guard does not choose fragments and does not make the exhaustive CReM lookup genuinely paginated.
+- The agent may skip compatibility enumeration, inspect the administrator-approved read-only CReM DB from its analysis environment, and propose any `fragment_row_id` from the configured set. `apply_crem_operation` independently validates set membership and exact operation/site/environment compatibility through pinned CReM before generating chemistry.
 - Only the final candidate of a CReM path enters `mols`; transient intermediates are retained in structured action JSON.
 - Intermediates must sanitize as valid single-component molecules but may violate the hard property limits. The final docking candidate may not.
 - Every selected molecule is inserted as `PENDING` before preparation/docking. Molecule-specific failures become permanent `FAILED` rows; confirmed infrastructure interruptions leave the same row `PENDING`.
