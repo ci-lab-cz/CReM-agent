@@ -319,6 +319,13 @@ def test_local_autonomous_mode_uses_typed_direct_cli_and_service(tmp_path, monke
     assert "--sandbox" not in command
     allowed = [command[index + 1] for index, value in enumerate(command) if value == "--add-dir"]
     assert str(database.parent) in allowed
+    resumed = runner._command({"model": "gpt-test", "session_id": "0199aabb-1234-5678-9abc-0123456789ab"})
+    assert "--add-dir" not in resumed and "--approve-for-me" not in resumed
+    configs = [resumed[index + 1] for index, value in enumerate(resumed) if value == "--config"]
+    assert 'sandbox_mode="workspace-write"' in configs
+    assert 'approval_policy="never"' in configs
+    roots = next(value for value in configs if value.startswith("sandbox_workspace_write.writable_roots="))
+    assert str(database.parent) in roots and str(prefix) in roots
 
 
 def test_run_cli_builds_autonomous_configuration(tmp_path, monkeypatch, capsys):

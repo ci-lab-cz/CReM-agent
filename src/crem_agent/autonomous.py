@@ -417,7 +417,13 @@ not enforce them in this mode.
         model_args = ["--model", model] if model else []
         last_message = str(self.workspace / "last-agent-message.txt")
         if state.get("session_id"):
-            return [str(self.agent_executable), "exec", "resume", *common, *model_args,
+            writable_roots = json.dumps([str(directory) for directory in writable_dirs])
+            resume_access = [
+                "--config", 'sandbox_mode="workspace-write"',
+                "--config", 'approval_policy="never"',
+                "--config", f"sandbox_workspace_write.writable_roots={writable_roots}",
+            ]
+            return [str(self.agent_executable), "exec", "resume", *common, *model_args, *resume_access,
                     "--output-last-message", last_message, state["session_id"], "-"]
         return [
             str(self.agent_executable), "exec", *common, "--color", "never", *model_args,
