@@ -29,23 +29,6 @@ affect throughput. Benchmark representative batch sizes and backends.
 budgets; GPU backends; and an assertion that the computed allocation never
 oversubscribes.
 
-### 4. Do not swallow external docking interruption
-
-**Problem:** `EasyDockAdapter.dock()` catches `KeyboardInterrupt` and `SystemExit`,
-yields transient results for unreturned molecules, and then exits normally. The caller
-can therefore interpret an externally interrupted docking call as a completed call.
-
-**Minimal fix:** Leave unreturned rows `PENDING`, reconcile statistics, clean up the
-temporary config, and re-raise the original interruption. Do not manufacture terminal
-failures.
-
-**Risks/tradeoffs:** Generator cleanup and exception propagation must preserve already
-yielded results and always delete the temporary YAML.
-
-**Validation:** Inject `KeyboardInterrupt` after several yields; verify completed rows
-survive, remaining rows stay `PENDING`, counters reconcile, temporary files disappear,
-and the interruption reaches the caller.
-
 ### 4b. Sanitize dependency provenance before storing it
 
 **Problem:** `dependency_provenance()` and `environment_inventory()` persist raw PEP

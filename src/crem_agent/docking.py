@@ -191,10 +191,6 @@ class EasyDockAdapter:
             for mol_id in mol_ids:
                 if mol_id not in returned:
                     yield mol_id, None, "EasyDock returned no result", False
-        except (KeyboardInterrupt, SystemExit):
-            for mol_id in mol_ids:
-                if mol_id not in locals().get("returned", set()):
-                    yield mol_id, None, "docking process interrupted externally", True
         finally:
             if "tmp" in locals():
                 tmp.unlink(missing_ok=True)
@@ -218,12 +214,18 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
             if not changed:
                 raise ConfigurationError(f"iteration {iteration} is unknown or already complete")
     successes = failures = transient = 0
-    for mol_id, result, error, retryable in adapter.dock(repo.path, mol_ids, allocation):
-        repo.set_docking_result(mol_id, result, error, retryable)
-        if retryable:
-            transient += 1
-        elif result is None or result.get("docking_score") is None:
-            failures += 1
-        else:
-            successes += 1
+    try:
+        for mol_id, result, error, retryable in adapter.dock(repo.path, mol_ids, allocation):
+            repo.set_docking_result(mol_id, result, error, retryable)
+            if retryable:
+                transient += 1
+            elif result is None or result.get("docking_score") is None:
+                failures += 1
+            else:
+                successes += 1
+    finally:
+        if iteration != 0:
+            with connect(repo.path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                repo._reconcile_iteration_docking_counts(conn, iteration)
     return {"allocation": allocation.__dict__, "successful": successes, "failed": failures, "pending_transient": transient}

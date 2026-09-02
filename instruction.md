@@ -1696,6 +1696,12 @@ At minimum test:
 13. a recognized infrastructure interruption may retry the same `PENDING` row;
 14. retry does not create a new molecule record.
 
+External `KeyboardInterrupt` or `SystemExit` during docking must propagate after
+cleanup rather than becoming a normal result. Results yielded before interruption stay
+persisted, unreturned molecules stay `PENDING`, iteration counters are reconciled in a
+caller `finally`, temporary docking configuration is deleted in an adapter `finally`,
+and restart docks only the remaining pending rows.
+
 ### Duplicates
 
 15. duplicate against existing successful molecule is rejected;

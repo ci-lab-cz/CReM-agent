@@ -88,6 +88,7 @@ Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-
 - Only the final candidate of a CReM path enters `mols`; transient intermediates are retained in structured action JSON.
 - Intermediates must sanitize as valid single-component molecules but may violate the hard property limits. The final docking candidate may not.
 - Every selected molecule is inserted as `PENDING` before preparation/docking. Molecule-specific failures become permanent `FAILED` rows; confirmed infrastructure interruptions leave the same row `PENDING`.
+- External `KeyboardInterrupt`/`SystemExit` during EasyDock propagates to the caller after temporary-config cleanup. Results yielded before interruption remain persisted; unreturned molecules remain `PENDING` for restart.
 - Canonical isomeric SMILES is unique across seeds, successes, failures, and pending rows.
 - The successful generated budget is reconstructed from `parent_id IS NOT NULL`, `docking_status='SUCCESS'`, and non-null raw docking score.
 - Raw scores are never normalized in `mols`. Score direction is fixed and persisted at initialization. GNINA direction is derived from EasyDock's configured scoring mode; generic/server adapters require it explicitly.

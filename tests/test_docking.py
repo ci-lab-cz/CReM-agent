@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from crem_agent.docking import EasyDockAdapter, FakeDockingAdapter, allocate_docking_cpus, dock_pending
 from crem_agent.errors import StateError
+from crem_agent.schema import connect
 from crem_agent.service import AgentService
 from conftest import add_candidate, add_seed
 
@@ -139,3 +140,71 @@ def test_server_run_owned_inputs_resolve_relative_to_archived_config(run_db, tmp
     adapter = EasyDockAdapter("server", config)
     monkeypatch.setattr(adapter, "_imports", lambda backend: (Database, Runner, SimpleNamespace(mol_dock=None)))
     assert list(adapter.dock(run_db, [], allocate_docking_cpus(2, 0, "server"))) == []
+
+
+def test_easydock_interrupt_propagates_preserves_results_and_cleans_up(repo, tmp_path, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    with connect(repo.path) as conn:
+        conn.execute(
+            "UPDATE run_metadata SET max_successful_dockings=10,max_dock_batch=10 WHERE id=1"
+        )
+    mol_ids = [
+        add_candidate(repo, 1, smiles)
+        for smiles in ("CCCO", "CCCCO", "CCCCCO", "CCNCC", "CCOCC")
+    ]
+    config = tmp_path / "dock.yml"
+    config.write_text("script_file: /bin/true\n")
+    temporary_configs = []
+
+    class Database:
+        @staticmethod
+        def select_mols_to_dock(conn, add_sql):
+            return list(mol_ids)
+
+    class Runner:
+        @staticmethod
+        def docking(mols, dock_func, dock_config, ncpu):
+            assert list(mols) == mol_ids
+            temporary_configs.append(Path(dock_config))
+            yield f"{mol_ids[0]}_0", {"docking_score": -8.0}
+            yield f"{mol_ids[1]}_0", None
+            raise KeyboardInterrupt("external stop")
+
+    adapter = EasyDockAdapter("qvina", config)
+    monkeypatch.setattr(
+        adapter, "_imports", lambda backend: (Database, Runner, SimpleNamespace(mol_dock=None))
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="external stop"):
+        dock_pending(repo, 1, 8, "qvina", adapter)
+
+    statuses = {mol_id: repo.molecule(mol_id)["molecule"]["docking_status"] for mol_id in mol_ids}
+    assert statuses == {
+        mol_ids[0]: "SUCCESS", mol_ids[1]: "FAILED",
+        mol_ids[2]: "PENDING", mol_ids[3]: "PENDING", mol_ids[4]: "PENDING",
+    }
+    with connect(repo.path, readonly=True) as conn:
+        counts = conn.execute(
+            """SELECT number_docking_successful,number_docking_failed
+               FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (1, 1)
+    assert len(temporary_configs) == 1 and not temporary_configs[0].exists()
+
+    retried = []
+
+    class Remaining(FakeDockingAdapter):
+        def dock(self, db_path, selected_ids, allocation):
+            retried.extend(selected_ids)
+            yield from super().dock(db_path, selected_ids, allocation)
+
+    result = dock_pending(repo, 1, 8, "qvina", Remaining())
+    assert retried == mol_ids[2:]
+    assert result["successful"] == 3 and result["failed"] == 0
+    with connect(repo.path, readonly=True) as conn:
+        counts = conn.execute(
+            """SELECT number_docking_successful,number_docking_failed
+               FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (4, 1)
