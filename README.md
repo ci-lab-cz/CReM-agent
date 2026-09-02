@@ -83,7 +83,7 @@ Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-
 
 ## Important semantics
 
-- `apply_multistep_path` returns a persisted server candidate token. It can extend an earlier token through an over-limit transient. `submit_for_docking` accepts that token, replays the complete CReM path from the persisted primary parent, and rejects any provenance mismatch.
+- `apply_multistep_path` returns a persisted server candidate token with `status: "ready"`. Repeating the same path returns the same usable token; if it has already been submitted, the result instead has `status: "already_consumed"` and its existing `final_mol_id`. It can extend an earlier unconsumed token through an over-limit transient. `submit_for_docking` accepts each token once, replays the complete CReM path from the persisted primary parent, and rejects any provenance mismatch or reuse.
 - The agent proposes explicit atom sites from `inspect_atoms`, chooses among multiple CReM products, and selects stereochemistry whenever it is unassigned, including at transient path steps. The tool validates these choices but does not silently choose them.
 - Only the final candidate of a CReM path enters `mols`; transient intermediates are retained in structured action JSON.
 - Intermediates must sanitize as valid single-component molecules but may violate the hard property limits. The final docking candidate may not.

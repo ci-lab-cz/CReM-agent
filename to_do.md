@@ -87,23 +87,6 @@ Large receptor files duplicate storage.
 mock/real docking preparation using only restored files. Verify hash failures remain
 fatal.
 
-### 7. Handle regeneration of a consumed candidate token explicitly
-
-**Problem:** Candidate tokens are deterministic hashes and insertion uses
-`ON CONFLICT DO NOTHING`. Reapplying an identical path after its token was consumed
-returns the same apparently usable token, but `submit_for_docking()` then reports it as
-unknown/already consumed.
-
-**Minimal fix:** On token conflict, read its state. Return the existing unconsumed token,
-or return an explicit `already_consumed`/`final_mol_id` result (or raise
-`DuplicateMoleculeError`) for a consumed token.
-
-**Risks/tradeoffs:** Preserve idempotent recovery when a client repeats a request after
-losing the response.
-
-**Validation:** Repeat path application before consumption, after successful
-consumption, after docking failure, and across restart.
-
 ### 8. Validate ProLIF behavior, not only installation provenance
 
 **Problem:** Tests prove that ProLIF came from GitHub `master`, but do not exercise the

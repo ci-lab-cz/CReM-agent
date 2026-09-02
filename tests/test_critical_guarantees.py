@@ -61,6 +61,83 @@ def test_service_submission_consumes_token_and_persists_replayed_path(run_db, re
     assert token[0] is not None and token[1] == mol_id
 
 
+def test_repeated_path_before_consumption_returns_same_ready_token(run_db, repo, monkeypatch):
+    add_seed(repo)
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    arguments = {
+        "primary_parent_id": "seed-01",
+        "steps": [{"operation": "grow", "radius": 3, "fragment_row_id": 1}],
+    }
+
+    first = service.apply_path(**arguments)
+    repeated = service.apply_path(**arguments)
+
+    assert first["status"] == repeated["status"] == "ready"
+    assert first["candidate_token"] == repeated["candidate_token"]
+    assert repeated["final_mol_id"] is None
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_candidate_tokens").fetchone()[0] == 1
+
+
+def test_repeated_path_after_consumption_returns_existing_molecule(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    arguments = {
+        "primary_parent_id": "seed-01",
+        "steps": [{"operation": "grow", "radius": 3, "fragment_row_id": 1}],
+    }
+    applied = service.apply_path(**arguments)
+    mol_id = service.submit_for_docking(
+        iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
+        rationale="authorized", expected_effect="test",
+    )
+
+    repeated = service.apply_path(**arguments)
+
+    assert repeated["status"] == "already_consumed"
+    assert repeated["candidate_token"] == applied["candidate_token"]
+    assert repeated["final_mol_id"] == mol_id
+    with pytest.raises(StateError, match="already-consumed"):
+        service.submit_for_docking(
+            iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
+            rationale="duplicate", expected_effect="none",
+        )
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM agent_actions").fetchone()[0] == 1
+
+
+def test_consumed_token_retry_survives_docking_failure_and_restart(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    arguments = {
+        "primary_parent_id": "seed-01",
+        "steps": [{"operation": "grow", "radius": 3, "fragment_row_id": 1}],
+    }
+    applied = service.apply_path(**arguments)
+    mol_id = service.submit_for_docking(
+        iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
+        rationale="authorized", expected_effect="test",
+    )
+    dock_pending(repo, 1, 8, "qvina", FakeDockingAdapter(failures={mol_id}))
+
+    resumed = AgentService(run_db)
+    monkeypatch.setattr(resumed.crem, "apply_path", _fake_path)
+    repeated = resumed.apply_path(**arguments)
+
+    assert repeated["status"] == "already_consumed"
+    assert repeated["final_mol_id"] == mol_id
+    assert repo.molecule(mol_id)["molecule"]["docking_status"] == "FAILED"
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM agent_actions").fetchone()[0] == 1
+
+
 def test_service_requires_agent_selected_stereoisomer_when_ambiguous(run_db, repo, monkeypatch):
     add_seed(repo); repo.start_iteration()
     service = AgentService(run_db)

@@ -1517,10 +1517,14 @@ Do not expose direct unrestricted SQLite writes to the agent.
 
 `apply_multistep_path` must issue a persisted, server-generated candidate token.
 It may extend an earlier unconsumed token so an out-of-bounds but chemically valid
-transient can be continued in a later call. `submit_for_docking` must accept the
-token rather than an agent-supplied provenance path, replay the complete CReM path
-from its persisted primary parent, and verify the canonical product before applying
-the final physicochemical filter.
+transient can be continued in a later call. Repeating an identical path before token
+consumption must return the same token with `status: "ready"`. Repeating it after
+consumption must return `status: "already_consumed"`, the same token, and its persisted
+`final_mol_id`; it must not imply that the token can be submitted again. This behavior
+must survive process restart and docking failure. `submit_for_docking` must accept the
+token rather than an agent-supplied provenance path, reject token reuse, replay the
+complete CReM path from its persisted primary parent, and verify the canonical product
+before applying the final physicochemical filter.
 
 Lower-level repository/database helpers must not provide an alternative candidate-
 insertion route. Candidate insertion must require and atomically validate the same

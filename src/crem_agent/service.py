@@ -672,6 +672,13 @@ class AgentService:
         token_payload = canonical_json({"parent": primary_parent_id, "sources": source_ids,
                                         "steps": complete_steps, "path": complete_path})
         token = hashlib.sha256(token_payload.encode()).hexdigest()
+        token_values = (
+            primary_parent_id,
+            canonical_json(source_ids),
+            canonical_json(complete_steps),
+            canonical_json(complete_path),
+            final_smi,
+        )
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
@@ -679,10 +686,23 @@ class AgentService:
                 """INSERT INTO agent_candidate_tokens(token,primary_parent_mol_id,source_mol_ids_json,
                    requested_steps_json,replayed_path_json,final_transient_smiles,created_at)
                    VALUES (?,?,?,?,?,?,?) ON CONFLICT(token) DO NOTHING""",
-                (token, primary_parent_id, canonical_json(source_ids), canonical_json(complete_steps),
-                 canonical_json(complete_path), final_smi, utcnow()),
+                (token, *token_values, utcnow()),
             )
-        return {"candidate_token": token, "final_smiles": final_smi, "properties": props.to_dict(),
+            token_row = conn.execute(
+                """SELECT primary_parent_mol_id,source_mol_ids_json,requested_steps_json,
+                          replayed_path_json,final_transient_smiles,consumed_at,final_mol_id
+                   FROM agent_candidate_tokens WHERE token=?""",
+                (token,),
+            ).fetchone()
+            if token_row is None or tuple(token_row[:5]) != token_values:
+                raise StateError("candidate token conflicts with different persisted provenance")
+            consumed_at = token_row["consumed_at"]
+            final_mol_id = token_row["final_mol_id"]
+            if consumed_at is not None and final_mol_id is None:
+                raise StateError("consumed candidate token has no final molecule")
+        return {"status": "already_consumed" if consumed_at is not None else "ready",
+                "candidate_token": token, "final_mol_id": final_mol_id,
+                "final_smiles": final_smi, "properties": props.to_dict(),
                 "filter_reasons": reasons, "eligible_for_docking": not reasons, "path": complete_path,
                 "stereoisomers": stereoisomers(final_smi),
                 "source_mol_ids": source_ids,
