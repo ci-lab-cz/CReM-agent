@@ -155,25 +155,6 @@ known affected schema versions.
 unscored `PENDING`, and scored/unscored `FAILED` rows; migrate to current and verify
 only the intended rows change.
 
-### 10e. Make rejection counters authoritative without double counting
-
-**Problem:** Duplicate and physicochemical counters avoid double counting, but they are
-updated only when optional helper tools are called. A duplicate discovered directly by
-`submit_for_docking()` is logged as an `agent_rejections` row without incrementing
-`duplicate_count`; equivalent undercounting is possible when the agent bypasses the
-optional filtering helper.
-
-**Minimal fix:** Derive counters from authoritative rejection/event rows, or create one
-idempotent event-recording function used by helpers and submission. Give each rejected
-candidate/action a stable event identity so repeated reports cannot increment twice.
-
-**Risks/tradeoffs:** A molecule can be examined in multiple genuinely distinct agent
-actions; define whether counters count unique molecules, attempted actions, or events.
-
-**Validation:** Direct submission duplicate, helper-then-submission duplicate, repeated
-same event, distinct hypotheses for the same molecule, and direct terminal filter
-failure.
-
 ### 10f. Return structured JSON for common CLI failures
 
 **Problem:** CLI error handling catches `AgentToolError`, `ValueError`, and `KeyError`,

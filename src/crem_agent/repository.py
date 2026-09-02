@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -263,21 +264,142 @@ class RunRepository:
             conn.commit()
             return mol_id
 
-    def record_rejection(self, iteration: int, reason: str, details: dict, smiles: str | None = None, hypothesis_id: int | None = None) -> int:
+    @staticmethod
+    def _rejection_counts(conn: sqlite3.Connection, iteration: int) -> dict[str, int]:
+        row = conn.execute(
+            """SELECT
+               COALESCE(SUM(CASE WHEN reason='DUPLICATE' THEN 1 ELSE 0 END),0),
+               COALESCE(SUM(CASE WHEN reason='PHYSICOCHEM_FILTER' THEN 1 ELSE 0 END),0)
+               FROM agent_rejections WHERE iteration_id=?""",
+            (iteration,),
+        ).fetchone()
+        return {"duplicate": int(row[0]), "physchem": int(row[1])}
+
+    @classmethod
+    def _reconcile_iteration_rejection_counts(cls, conn: sqlite3.Connection, iteration: int) -> dict[str, int]:
+        counts = cls._rejection_counts(conn, iteration)
+        conn.execute(
+            "UPDATE agent_iterations SET duplicate_count=?,number_physchem_failed=? WHERE iteration_id=?",
+            (counts["duplicate"], counts["physchem"], iteration),
+        )
+        return counts
+
+    def _record_rejection_event(
+        self,
+        conn: sqlite3.Connection,
+        iteration: int,
+        reason: str,
+        details: dict,
+        smiles: str | None = None,
+        hypothesis_id: int | None = None,
+        candidate_token: str | None = None,
+        event_key: str | None = None,
+        path: list[dict] | None = None,
+    ) -> int:
+        if event_key is not None and (
+            not isinstance(event_key, str) or not event_key.strip() or len(event_key) > 256
+        ):
+            raise StateError("event_key must be a non-empty string of at most 256 characters")
+        if candidate_token is not None and (not isinstance(candidate_token, str) or not candidate_token):
+            raise StateError("candidate_token must be a non-empty string")
+        if path is not None and not isinstance(path, list):
+            raise StateError("rejection path must be a list")
+        candidate = smiles
+        if smiles is not None and reason != "INVALID_STRUCTURE":
+            candidate = canonical_smiles(smiles)
+        path_json = canonical_json(path) if path is not None else None
+        if candidate_token is not None:
+            identity = {"kind": "candidate_token", "value": candidate_token}
+        elif event_key is not None:
+            identity = {"kind": "event_key", "value": event_key}
+        elif hypothesis_id is not None or path_json is not None:
+            identity = {
+                "kind": "hypothesis_path", "hypothesis_id": hypothesis_id,
+                "path_sha256": hashlib.sha256(path_json.encode()).hexdigest() if path_json is not None else None,
+            }
+        else:
+            identity = {"kind": "fallback"}
+        event_payload = {
+            "iteration": iteration, "reason": reason, "candidate_smiles": candidate,
+            "identity": identity,
+        }
+        event_id = hashlib.sha256(canonical_json(event_payload).encode()).hexdigest()
+        event_context = {
+            **identity,
+            "event_key": event_key,
+            "candidate_token": candidate_token,
+            "hypothesis_id": hypothesis_id,
+            "path_sha256": hashlib.sha256(path_json.encode()).hexdigest() if path_json is not None else None,
+        }
+        self._require_open_iteration(conn, iteration)
+        if hypothesis_id is not None and conn.execute(
+            "SELECT 1 FROM agent_hypotheses WHERE hypothesis_id=? AND iteration_id=?",
+            (hypothesis_id, iteration),
+        ).fetchone() is None:
+            raise StateError("hypothesis does not belong to the rejection iteration")
+        if candidate_token is not None and conn.execute(
+            "SELECT 1 FROM agent_candidate_tokens WHERE token=?", (candidate_token,)
+        ).fetchone() is None:
+            raise StateError("unknown candidate token in rejection context")
+        conn.execute(
+            """INSERT INTO agent_rejections(event_id,iteration_id,hypothesis_id,candidate_smiles,reason,
+               details_json,event_context_json,created_at) VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(event_id) DO NOTHING""",
+            (event_id, iteration, hypothesis_id, candidate, reason, canonical_json(details),
+             canonical_json(event_context), utcnow()),
+        )
+        row = conn.execute(
+            """SELECT rejection_id,iteration_id,candidate_smiles,reason,event_context_json
+               FROM agent_rejections WHERE event_id=?""",
+            (event_id,),
+        ).fetchone()
+        if row is None or row["iteration_id"] != iteration or row["candidate_smiles"] != candidate or row["reason"] != reason:
+            raise StateError("rejection event ID conflicts with a different persisted event")
+        return int(row["rejection_id"])
+
+    def record_rejection_events(self, events: list[dict]) -> list[int]:
+        if not events:
+            return []
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._require_active_run(conn)
-            self._require_open_iteration(conn, iteration)
-            if hypothesis_id is not None and conn.execute(
-                "SELECT 1 FROM agent_hypotheses WHERE hypothesis_id=? AND iteration_id=?",
-                (hypothesis_id, iteration),
-            ).fetchone() is None:
-                raise StateError("hypothesis does not belong to the rejection iteration")
-            cur = conn.execute(
-                "INSERT INTO agent_rejections(iteration_id,hypothesis_id,candidate_smiles,reason,details_json,created_at) VALUES (?,?,?,?,?,?)",
-                (iteration, hypothesis_id, smiles, reason, canonical_json(details), utcnow()),
-            )
-            return int(cur.lastrowid)
+            rejection_ids = [self._record_rejection_event(conn, **event) for event in events]
+            for iteration in sorted({event["iteration"] for event in events}):
+                self._reconcile_iteration_rejection_counts(conn, iteration)
+            return rejection_ids
+
+    def record_rejection_event(
+        self,
+        iteration: int,
+        reason: str,
+        details: dict,
+        smiles: str | None = None,
+        hypothesis_id: int | None = None,
+        candidate_token: str | None = None,
+        event_key: str | None = None,
+        path: list[dict] | None = None,
+    ) -> int:
+        return self.record_rejection_events([{
+            "iteration": iteration, "reason": reason, "details": details, "smiles": smiles,
+            "hypothesis_id": hypothesis_id, "candidate_token": candidate_token,
+            "event_key": event_key, "path": path,
+        }])[0]
+
+    def record_rejection(
+        self,
+        iteration: int,
+        reason: str,
+        details: dict,
+        smiles: str | None = None,
+        hypothesis_id: int | None = None,
+        candidate_token: str | None = None,
+        event_key: str | None = None,
+        path: list[dict] | None = None,
+    ) -> int:
+        """Backward-compatible entry point for the authoritative rejection ledger."""
+        return self.record_rejection_event(
+            iteration, reason, details, smiles, hypothesis_id, candidate_token, event_key, path
+        )
 
     def pending(self, iteration: int | None = None) -> list[dict]:
         sql = "SELECT * FROM mols WHERE docking_status='PENDING'"

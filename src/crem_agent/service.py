@@ -19,7 +19,7 @@ from .analysis import analyze_interactions as calculate_interactions
 from .config import RunConfig
 from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
-from .errors import ConfigurationError, DuplicateMoleculeError, StateError
+from .errors import ChemistryError, ConfigurationError, DuplicateMoleculeError, StateError
 from .repository import RunRepository, optimization_score
 from .schema import SCHEMA_VERSION, connect, migrate
 from .util import (acquire_initialization_lock, canonical_json,
@@ -530,6 +530,9 @@ class AgentService:
                 counts = self.repo._iteration_docking_counts(conn, iteration_state["iteration_id"])
                 iteration_state["number_docking_successful"] = counts["successful"]
                 iteration_state["number_docking_failed"] = counts["failed"]
+                rejection_counts = self.repo._rejection_counts(conn, iteration_state["iteration_id"])
+                iteration_state["duplicate_count"] = rejection_counts["duplicate"]
+                iteration_state["number_physchem_failed"] = rejection_counts["physchem"]
             snapshot = conn.execute("SELECT * FROM agent_state_snapshots ORDER BY iteration_id DESC LIMIT 1").fetchone()
             failures = conn.execute("SELECT COUNT(*) FROM mols WHERE docking_status='FAILED'").fetchone()[0]
             stop_reason = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
@@ -711,7 +714,8 @@ class AgentService:
 
     def submit_for_docking(self, *, iteration: int, hypothesis_id: int | None, candidate_token: str,
                            rationale: str, expected_effect: str,
-                           stereoisomer_smiles: str | None = None) -> str:
+                           stereoisomer_smiles: str | None = None,
+                           event_key: str | None = None) -> str:
         self.require_active_run()
         with connect(self.db_path, readonly=True) as conn:
             row = conn.execute("SELECT * FROM agent_candidate_tokens WHERE token=? AND consumed_at IS NULL",
@@ -728,7 +732,20 @@ class AgentService:
         replayed = canonical_smiles(path[-1]["product_smiles"])
         if replayed != row["final_transient_smiles"]:
             raise StateError("candidate token failed deterministic CReM provenance replay")
-        smi, _ = validate_final(select_stereoisomer(replayed, stereoisomer_smiles), self._limits())
+        selected = select_stereoisomer(replayed, stereoisomer_smiles)
+        try:
+            smi, _ = validate_final(selected, self._limits())
+        except ChemistryError:
+            can = canonical_smiles(selected)
+            reasons = filter_reasons(properties(can), self._limits())
+            if not reasons:
+                raise
+            self.repo.record_rejection_event(
+                iteration, "PHYSICOCHEM_FILTER",
+                {"candidate_token": candidate_token, "filter_reasons": reasons},
+                can, hypothesis_id, candidate_token, event_key, path,
+            )
+            raise
         seed = stable_child_seed(self.metadata["random_seed"], iteration, smi, len(path))
         try:
             return self.repo._insert_candidate_action(
@@ -738,7 +755,10 @@ class AgentService:
                 candidate_token=candidate_token,
             )
         except DuplicateMoleculeError:
-            self.repo.record_rejection(iteration, "DUPLICATE", {"candidate_token": candidate_token}, smi, hypothesis_id)
+            self.repo.record_rejection_event(
+                iteration, "DUPLICATE", {"candidate_token": candidate_token},
+                smi, hypothesis_id, candidate_token, event_key, path,
+            )
             raise
 
     def dock_seeds(self, fake: bool = False, failures: set[str] | None = None) -> dict:
@@ -938,8 +958,7 @@ class AgentService:
     def add_iteration_statistics(self, iteration: int, **increments: int) -> None:
         self.require_active_run()
         allowed = {
-            "number_transformation_steps", "number_generated_candidates", "number_chemically_valid",
-            "number_physchem_failed", "duplicate_count"
+            "number_transformation_steps", "number_generated_candidates", "number_chemically_valid"
         }
         if not increments or set(increments) - allowed or any(not isinstance(v, int) or v < 0 for v in increments.values()):
             raise ConfigurationError("iteration statistic increments must be non-negative integers for known counters")
@@ -981,6 +1000,7 @@ class AgentService:
             self.repo._require_active_run(conn)
             self.repo._require_open_iteration(conn, iteration)
             self.repo._reconcile_iteration_docking_counts(conn, iteration)
+            self.repo._reconcile_iteration_rejection_counts(conn, iteration)
             before = conn.execute("SELECT success_count_before FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
             if before is None:
                 raise StateError(f"unknown iteration: {iteration}")
@@ -1050,6 +1070,7 @@ class AgentService:
                    WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')"""
             ):
                 self.repo._reconcile_iteration_docking_counts(conn, row[0])
+                self.repo._reconcile_iteration_rejection_counts(conn, row[0])
             conn.execute(
                 """UPDATE agent_iterations SET status='ABORTED',end_time=?,
                    iteration_conclusion=? WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')""",

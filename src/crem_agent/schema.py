@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -261,11 +263,13 @@ def _create_base(conn: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS agent_rejections (
             rejection_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL,
             iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
             hypothesis_id INTEGER REFERENCES agent_hypotheses(hypothesis_id),
             candidate_smiles TEXT,
             reason TEXT NOT NULL CHECK (reason IN ('DUPLICATE','PHYSICOCHEM_FILTER','INVALID_STRUCTURE','CREM_OPERATION_FAILED','NO_COMPATIBLE_FRAGMENT','NOT_SELECTED','OTHER')),
             details_json TEXT NOT NULL,
+            event_context_json TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL
         );
 
@@ -398,6 +402,10 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_transformation_steps INTEGER NOT NULL DEFAULT 0")
         if "number_generated_candidates" not in iteration_columns:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_generated_candidates INTEGER NOT NULL DEFAULT 0")
+        if "number_physchem_failed" not in iteration_columns:
+            conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_physchem_failed INTEGER NOT NULL DEFAULT 0")
+        if "duplicate_count" not in iteration_columns:
+            conn.execute("ALTER TABLE agent_iterations ADD COLUMN duplicate_count INTEGER NOT NULL DEFAULT 0")
         analysis_columns = _columns(conn, "agent_analyses")
         if "provenance_json" not in analysis_columns:
             conn.execute("ALTER TABLE agent_analyses ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'")
@@ -412,6 +420,44 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("ALTER TABLE agent_environment_snapshots ADD COLUMN environment_kind TEXT NOT NULL DEFAULT 'SERVICE'")
         if "provenance_json" not in environment_columns:
             conn.execute("ALTER TABLE agent_environment_snapshots ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'")
+        rejection_columns = _columns(conn, "agent_rejections")
+        if "event_id" not in rejection_columns:
+            conn.execute("ALTER TABLE agent_rejections ADD COLUMN event_id TEXT")
+        if "event_context_json" not in rejection_columns:
+            conn.execute("ALTER TABLE agent_rejections ADD COLUMN event_context_json TEXT NOT NULL DEFAULT '{}'")
+        for row in conn.execute(
+            """SELECT rejection_id,iteration_id,hypothesis_id,candidate_smiles,reason,details_json,created_at
+               FROM agent_rejections WHERE event_id IS NULL OR event_id='' ORDER BY rejection_id"""
+        ):
+            payload = json.dumps(
+                {"legacy_rejection_id": row[0], "iteration": row[1], "hypothesis_id": row[2],
+                 "candidate_smiles": row[3], "reason": row[4], "details_json": row[5], "created_at": row[6]},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            )
+            event_id = hashlib.sha256(payload.encode()).hexdigest()
+            conn.execute(
+                "UPDATE agent_rejections SET event_id=?,event_context_json=? WHERE rejection_id=?",
+                (event_id, json.dumps({"legacy_rejection_id": row[0]}, separators=(",", ":")), row[0]),
+            )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_rejections_event_id ON agent_rejections(event_id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_rejections_iteration_reason "
+            "ON agent_rejections(iteration_id,reason)"
+        )
+        conn.execute(
+            """CREATE TRIGGER IF NOT EXISTS trg_agent_rejections_event_id_required
+               BEFORE INSERT ON agent_rejections
+               WHEN NEW.event_id IS NULL OR NEW.event_id=''
+               BEGIN SELECT RAISE(ABORT, 'agent_rejections.event_id is required'); END"""
+        )
+        conn.execute(
+            """UPDATE agent_iterations SET
+               duplicate_count=(SELECT COUNT(*) FROM agent_rejections r
+                                WHERE r.iteration_id=agent_iterations.iteration_id AND r.reason='DUPLICATE'),
+               number_physchem_failed=(SELECT COUNT(*) FROM agent_rejections r
+                                      WHERE r.iteration_id=agent_iterations.iteration_id
+                                        AND r.reason='PHYSICOCHEM_FILTER')"""
+        )
         _allow_aborted_iterations(conn)
         conn.execute(
             """INSERT OR IGNORE INTO variables(module,name,value_type,value)

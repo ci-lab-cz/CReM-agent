@@ -50,12 +50,14 @@ TOOL_PARAM_SCHEMAS = {
     ),
     "get_candidate_properties": _schema("smiles"),
     "enumerate_stereoisomers": _schema("smiles", "limit"),
-    "filter_candidates": _schema("smiles", "iteration"),
-    "deduplicate_candidates": _schema("smiles", "iteration"),
+    "filter_candidates": _schema("smiles", "iteration rejection_contexts"),
+    "deduplicate_candidates": _schema("smiles", "iteration rejection_contexts"),
     "start_iteration": _schema(optional="observation"),
     "record_hypothesis": _schema("iteration hypothesis expected references"),
     "conclude_hypothesis": _schema("hypothesis_id status conclusion"),
-    "record_rejection": _schema("iteration reason details", "smiles hypothesis_id"),
+    "record_rejection": _schema(
+        "iteration reason details", "smiles hypothesis_id candidate_token event_key path"
+    ),
     "record_shortlist": _schema("iteration candidates"),
     "record_environment_snapshot": _schema("rationale", "iteration"),
     "record_service_environment_snapshot": _schema("rationale", "iteration"),
@@ -64,7 +66,7 @@ TOOL_PARAM_SCHEMAS = {
         "analysis_type parameters result provenance", "mol_id iteration artifact_ids"
     ),
     "submit_for_docking": _schema(
-        "iteration hypothesis_id candidate_token rationale expected_effect", "stereoisomer_smiles"
+        "iteration hypothesis_id candidate_token rationale expected_effect", "stereoisomer_smiles event_key"
     ),
     "dock_pending": _schema("iteration", "fake failures"),
     "dock_seeds": _schema(optional="fake failures"),
@@ -112,6 +114,21 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
             raise ConfigurationError("inspect_target accepts no filesystem path in isolated mode")
         if tool == "analyze_interactions" and "receptor" in params:
             raise ConfigurationError("analyze_interactions cannot select a filesystem path in isolated mode")
+
+
+def _rejection_contexts(params: dict, count: int) -> list[dict]:
+    contexts = params.pop("rejection_contexts", None)
+    if contexts is None:
+        return [{} for _ in range(count)]
+    if not isinstance(contexts, list) or len(contexts) != count:
+        raise ConfigurationError("rejection_contexts must be a list aligned with smiles")
+    allowed = {"candidate_token", "event_key", "hypothesis_id", "path"}
+    for context in contexts:
+        if not isinstance(context, dict) or set(context) - allowed:
+            raise ConfigurationError(
+                "each rejection context must contain only candidate_token, event_key, hypothesis_id, and path"
+            )
+    return contexts
 
 
 def _owned_input(service: AgentService, role: str) -> Path:
@@ -167,6 +184,9 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
     if tool == "filter_candidates":
         out = []
         iteration = p.pop("iteration", None)
+        contexts = _rejection_contexts(p, len(p["smiles"]))
+        if iteration is None and any(contexts):
+            raise ConfigurationError("rejection_contexts require an iteration")
         limits = service._limits()
         for smi in p["smiles"]:
             try:
@@ -177,20 +197,41 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
             except Exception as exc:
                 out.append({"smiles": smi, "accepted": False, "reasons": ["INVALID_STRUCTURE"], "error": str(exc)})
         if iteration is not None:
-            service.add_iteration_statistics(
-                iteration,
-                number_physchem_failed=sum(not item["accepted"] and "INVALID_STRUCTURE" not in item["reasons"] for item in out),
-            )
+            events = []
+            for item, context in zip(out, contexts):
+                if item["accepted"]:
+                    continue
+                reason = "INVALID_STRUCTURE" if "INVALID_STRUCTURE" in item["reasons"] else "PHYSICOCHEM_FILTER"
+                details = {"filter_reasons": item["reasons"]}
+                if "error" in item:
+                    details["error"] = item["error"]
+                events.append({
+                    "iteration": iteration, "reason": reason, "details": details,
+                    "smiles": item["smiles"], **context,
+                })
+            service.repo.record_rejection_events(events)
         return out
     if tool == "deduplicate_candidates":
         iteration = p.pop("iteration", None)
+        contexts = _rejection_contexts(p, len(p["smiles"]))
+        if iteration is None and any(contexts):
+            raise ConfigurationError("rejection_contexts require an iteration")
         known = service.repo.known_smiles()
         accepted, duplicates = [], []
-        for smi in p["smiles"]:
+        duplicate_events = []
+        for index, smi in enumerate(p["smiles"]):
             can = canonical_smiles(smi)
-            (duplicates if can in known or can in accepted else accepted).append(can)
+            if can in known or can in accepted:
+                duplicates.append(can)
+                duplicate_events.append((can, contexts[index]))
+            else:
+                accepted.append(can)
         if iteration is not None:
-            service.add_iteration_statistics(iteration, duplicate_count=len(duplicates))
+            service.repo.record_rejection_events([
+                {"iteration": iteration, "reason": "DUPLICATE",
+                 "details": {"detected_by": "deduplicate_candidates"}, "smiles": can, **context}
+                for can, context in duplicate_events
+            ])
         return {"accepted": accepted, "duplicates": duplicates}
     if tool == "start_iteration":
         return service.start_iteration(**p)
@@ -200,7 +241,7 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         service.repo.conclude_hypothesis(**p)
         return {"updated": True}
     if tool == "record_rejection":
-        return {"rejection_id": service.repo.record_rejection(**p)}
+        return {"rejection_id": service.repo.record_rejection_event(**p)}
     if tool == "record_shortlist":
         return {"stored": service.record_shortlist(**p)}
     if tool == "record_environment_snapshot":

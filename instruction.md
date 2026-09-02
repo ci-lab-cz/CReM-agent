@@ -880,6 +880,20 @@ Do **not** dump every raw CReM enumeration failure into this table.
 
 Store useful rejected decisions/evidence, not the complete combinatorial search space.
 
+`agent_rejections` is the authoritative rejection-event ledger. Each event has a
+deterministic unique `event_id`; exact retries return the existing event and do not
+increment statistics. Identity priority is candidate token, explicit agent-provided
+`event_key`, hypothesis plus normalized path identity, then the conservative fallback
+of iteration, reason, and canonical candidate SMILES. Batch filtering/deduplication
+accepts aligned optional rejection contexts so the agent can pass the same identity
+through helper and submission calls. Without richer context, indistinguishable repeated
+attempts may be conservatively merged. Distinct event keys, candidate tokens, or
+hypothesis/path identities may count separate attempts at the same molecule.
+
+Derive `duplicate_count` and `number_physchem_failed` from `agent_rejections`; no helper
+or generic iteration-statistic function may increment them independently. Recording an
+event and reconciling its iteration counters must be one transaction.
+
 ## `agent_candidate_shortlist`
 
 Optional but enabled by default.
