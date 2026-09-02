@@ -1,27 +1,132 @@
 import pytest
 
-from crem_agent.errors import ConfigurationError
+from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.schema import connect
 from crem_agent.service import AgentService
+from crem_agent.tool_api import validate_tool_params
 from conftest import add_seed
 
 
-def test_iteration_statistics_are_incremental_and_validated(run_db, repo):
-    add_seed(repo); repo.start_iteration()
+def _generated_result(product="CCN", *, returned=1, offset=0, truncated=False):
+    return {
+        "products": [{"product_smiles": product}],
+        "offset": offset,
+        "limit": 10,
+        "returned": returned,
+        "truncated": truncated,
+        "next_offset": offset + returned if truncated else None,
+    }
+
+
+def test_generation_events_are_idempotent_and_counters_are_derived(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
     service = AgentService(run_db)
-    service.add_iteration_statistics(1, number_generated_candidates=5, number_transformation_steps=2,
-                                     number_chemically_valid=4)
-    service.add_iteration_statistics(1, number_generated_candidates=2)
+    monkeypatch.setattr(service.crem, "apply", lambda **kwargs: _generated_result())
+    parameters = {
+        "operation": "grow", "smiles": "CCO", "radius": 3,
+        "fragment_row_id": 1, "event_key": "attempt-1",
+    }
+
+    first = service.apply_crem_operation(**parameters)
+    resumed = AgentService(run_db)
+    monkeypatch.setattr(resumed.crem, "apply", lambda **kwargs: _generated_result())
+    repeated = resumed.apply_crem_operation(**parameters)
+    second_attempt = service.apply_crem_operation(**{**parameters, "event_key": "attempt-2"})
+
+    assert first["generation_event"]["iteration"] == 1
+    assert first["generation_event"]["status"] == "recorded"
+    assert repeated["generation_event"]["status"] == "reused"
+    assert second_attempt["generation_event"]["status"] == "recorded"
     with connect(run_db, readonly=True) as conn:
         row = conn.execute("SELECT * FROM agent_iterations WHERE iteration_id=1").fetchone()
-    assert (row["number_generated_candidates"], row["number_transformation_steps"],
-            row["number_chemically_valid"], row["number_physchem_failed"], row["duplicate_count"]) == (7, 2, 4, 0, 0)
-    with pytest.raises(ConfigurationError):
-        service.add_iteration_statistics(1, number_generated=-1)
-    with pytest.raises(ConfigurationError):
-        service.add_iteration_statistics(1, duplicate_count=1)
-    with pytest.raises(ConfigurationError):
-        service.add_iteration_statistics(1, number_physchem_failed=1)
+        events = conn.execute("SELECT COUNT(*) FROM agent_generation_events").fetchone()[0]
+    assert events == 2
+    assert (row["number_generated_candidates"], row["number_chemically_valid"],
+            row["number_transformation_steps"]) == (2, 2, 0)
+
+
+def test_generation_event_key_cannot_be_reused_for_another_request(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply", lambda **kwargs: _generated_result())
+    common = {"operation": "grow", "smiles": "CCO", "radius": 3,
+              "fragment_row_id": 1, "event_key": "one-action"}
+    service.apply_crem_operation(**common)
+
+    with pytest.raises(StateError, match="different request"):
+        service.apply_crem_operation(**{**common, "smiles": "CCN"})
+
+
+def test_generation_requires_open_iteration_or_explicit_posthoc(run_db, monkeypatch):
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply", lambda **kwargs: _generated_result())
+    parameters = {"operation": "grow", "smiles": "CCO", "radius": 3,
+                  "fragment_row_id": 1, "event_key": "posthoc"}
+    with pytest.raises(StateError, match="open iteration"):
+        service.apply_crem_operation(**parameters)
+
+    result = service.apply_crem_operation(**parameters, scope="POSTHOC")
+    assert result["generation_event"]["scope"] == "POSTHOC"
+    assert result["generation_event"]["iteration"] is None
+
+
+def test_posthoc_scope_cannot_bypass_open_iteration_statistics(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply", lambda **kwargs: _generated_result())
+    with pytest.raises(StateError, match="while an iteration is open"):
+        service.apply_crem_operation(
+            operation="grow", smiles="CCO", radius=3, fragment_row_id=1,
+            event_key="bypass", scope="POSTHOC",
+        )
+
+
+def test_production_generation_requires_event_key():
+    parameters = {"operation": "grow", "smiles": "CCO", "radius": 3, "fragment_row_id": 1}
+    with pytest.raises(ConfigurationError, match="requires event_key"):
+        validate_tool_params("apply_crem_operation", parameters, isolated=True)
+    validate_tool_params("apply_crem_operation", {**parameters, "event_key": "attempt"}, isolated=True)
+
+
+def test_direct_service_generation_may_create_event_key(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply", lambda **kwargs: _generated_result())
+    result = service.apply_crem_operation(
+        operation="grow", smiles="CCO", radius=3, fragment_row_id=1,
+    )
+    assert result["generation_event"]["event_key"]
+
+
+def test_inspection_and_finish_reconcile_generation_cache(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply", lambda **kwargs: _generated_result())
+    service.apply_crem_operation(
+        operation="grow", smiles="CCO", radius=3, fragment_row_id=1, event_key="one",
+    )
+    with connect(run_db) as conn:
+        conn.execute(
+            """UPDATE agent_iterations SET number_generated_candidates=99,
+                      number_chemically_valid=98,number_transformation_steps=97
+               WHERE iteration_id=1"""
+        )
+
+    inspected = service.inspect_run_state()["latest_iteration"]
+    assert (inspected["number_generated_candidates"], inspected["number_chemically_valid"],
+            inspected["number_transformation_steps"]) == (1, 1, 0)
+    service.finish_iteration(1, observation="done", conclusion="done", ranking_method={}, state={})
+    with connect(run_db, readonly=True) as conn:
+        row = conn.execute(
+            """SELECT number_generated_candidates,number_chemically_valid,
+                      number_transformation_steps FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(row) == (1, 1, 0)
 
 
 def test_record_rejection_is_idempotent_and_authoritative(run_db, repo):

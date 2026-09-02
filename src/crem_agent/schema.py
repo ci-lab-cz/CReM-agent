@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -253,6 +253,30 @@ def _create_base(conn: sqlite3.Connection) -> None:
             final_mol_id TEXT REFERENCES mols(id)
         );
 
+        CREATE TABLE IF NOT EXISTS agent_generation_events (
+            event_id TEXT PRIMARY KEY,
+            iteration_id INTEGER REFERENCES agent_iterations(iteration_id),
+            scope TEXT NOT NULL CHECK (scope IN ('IN_RUN','POSTHOC')),
+            event_key TEXT NOT NULL,
+            tool TEXT NOT NULL CHECK (tool IN ('apply_crem_operation','apply_multistep_path')),
+            request_sha256 TEXT NOT NULL,
+            request_summary_json TEXT NOT NULL,
+            candidate_token TEXT REFERENCES agent_candidate_tokens(token),
+            returned_candidates INTEGER NOT NULL CHECK (returned_candidates >= 0),
+            chemically_valid_candidates INTEGER NOT NULL CHECK (chemically_valid_candidates >= 0),
+            transformation_steps INTEGER NOT NULL CHECK (transformation_steps >= 0),
+            page_offset INTEGER,
+            page_limit INTEGER,
+            truncated INTEGER CHECK (truncated IN (0,1)),
+            next_offset INTEGER,
+            result_sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            CHECK ((scope='IN_RUN' AND iteration_id IS NOT NULL) OR
+                   (scope='POSTHOC' AND iteration_id IS NULL))
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_generation_events_iteration
+            ON agent_generation_events(iteration_id);
+
         CREATE TABLE IF NOT EXISTS run_input_files (
             role TEXT PRIMARY KEY,
             original_path TEXT NOT NULL,
@@ -483,7 +507,7 @@ def migrate(path: Path | str, now: str) -> None:
         iteration_children = (
             "agent_hypotheses", "agent_actions", "agent_rejections",
             "agent_candidate_shortlist", "agent_state_snapshots",
-            "agent_environment_snapshots", "agent_analyses",
+            "agent_environment_snapshots", "agent_analyses", "agent_generation_events",
         )
         violations = [
             violation

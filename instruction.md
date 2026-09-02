@@ -801,7 +801,13 @@ This allows safe restart after interruption.
 
 `number_transformation_steps` and `number_generated_candidates` are distinct:
 the former counts chosen CReM steps executed in paths, while the latter counts
-candidate products actually enumerated/returned by CReM. Never use one field for
+candidate products actually materialized/returned by tracked CReM calls, not the
+total theoretical compatible space. Agent-facing generation is recorded in immutable,
+idempotent `agent_generation_events`; these iteration statistics are derived from that
+ledger rather than incremented by callers. Production RPC generation requires a stable
+agent-supplied event key. If iteration is omitted, the service binds the event to the
+single open iteration; without one, the caller must explicitly request `POSTHOC` scope.
+Direct low-level `CReMDatabase` use is an untracked development primitive. Never use one field for
 both meanings. Duplicate and physicochemical-filter counters must each have one
 authoritative update path; recording the same rejection must not increment them a
 second time.

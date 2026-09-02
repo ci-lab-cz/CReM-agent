@@ -119,27 +119,6 @@ known affected schema versions.
 unscored `PENDING`, and scored/unscored `FAILED` rows; migrate to current and verify
 only the intended rows change.
 
-### 10g. Make generation/action statistics automatic rather than optional
-
-**Problem:** CLI generation counters are updated only when the caller supplies an
-optional `iteration` field. Direct `CReMDatabase`/`AgentService` use, or CLI calls that
-omit it, can perform substantial generation without any authoritative event or
-counter. Repeating a page can also increment returned-candidate counts again without a
-stable event identity.
-
-**Minimal fix:** Record immutable generation events at the service boundary with a
-stable request/action ID, iteration or explicit `posthoc` scope, returned count,
-truncation/page data, and transformation-step count. Derive iteration totals from
-those events. Keep low-level standalone CReM inspection possible, but do not present
-its activity as part of an iteration unless recorded explicitly.
-
-**Risks/tradeoffs:** Logging every exploratory page can grow the DB and may be unwanted
-for post-hoc analysis. Provide explicit run-scoped versus untracked/post-hoc modes and
-bounded payloads without making the framework choose chemistry.
-
-**Validation:** CLI with/without iteration, direct service calls, repeated request IDs,
-repeated pages, restart, discarded candidates, and selected multistep paths.
-
 ### 10h. Test migration compatibility with composite stereo IDs
 
 **Problem:** The base EasyDock-style schema has primary key `(id, stereo_id)`, but the

@@ -7,6 +7,7 @@ import re
 import hashlib
 import shlex
 import tempfile
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -554,6 +555,12 @@ class AgentService:
                 rejection_counts = self.repo._rejection_counts(conn, iteration_state["iteration_id"])
                 iteration_state["duplicate_count"] = rejection_counts["duplicate"]
                 iteration_state["number_physchem_failed"] = rejection_counts["physchem"]
+                generation_counts = self.repo._iteration_generation_counts(
+                    conn, iteration_state["iteration_id"]
+                )
+                iteration_state["number_generated_candidates"] = generation_counts["generated"]
+                iteration_state["number_chemically_valid"] = generation_counts["chemically_valid"]
+                iteration_state["number_transformation_steps"] = generation_counts["transformation_steps"]
             snapshot = conn.execute("SELECT * FROM agent_state_snapshots ORDER BY iteration_id DESC LIMIT 1").fetchone()
             failures = conn.execute("SELECT COUNT(*) FROM mols WHERE docking_status='FAILED'").fetchone()[0]
             stop_reason = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
@@ -643,9 +650,146 @@ class AgentService:
             raise StateError("at least one seed must dock successfully before optimization")
         return self.repo.start_iteration(observation)
 
+    def _generation_context(self, iteration: int | None, scope: str | None,
+                            *, allow_posthoc: bool) -> tuple[int | None, str]:
+        if scope not in (None, "IN_RUN", "POSTHOC"):
+            raise ConfigurationError("generation scope must be IN_RUN or POSTHOC")
+        if scope == "POSTHOC":
+            if not allow_posthoc:
+                raise ConfigurationError("this generation operation cannot be POSTHOC")
+            if iteration is not None:
+                raise ConfigurationError("POSTHOC generation cannot name an optimization iteration")
+            with connect(self.db_path, readonly=True) as conn:
+                if conn.execute(
+                    """SELECT 1 FROM agent_iterations
+                       WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')"""
+                ).fetchone() is not None:
+                    raise StateError("POSTHOC generation is not allowed while an iteration is open")
+            return None, "POSTHOC"
+        with connect(self.db_path, readonly=True) as conn:
+            self.repo._require_active_run(conn)
+            rows = conn.execute(
+                """SELECT iteration_id FROM agent_iterations
+                   WHERE status NOT IN ('COMPLETE','FAILED','ABORTED') ORDER BY iteration_id"""
+            ).fetchall()
+            if len(rows) != 1:
+                raise StateError("generation requires exactly one open iteration or explicit POSTHOC scope")
+            open_iteration = int(rows[0][0])
+            if iteration is not None and iteration != open_iteration:
+                raise StateError(f"generation iteration {iteration} is not the open iteration {open_iteration}")
+            return open_iteration, "IN_RUN"
+
+    @staticmethod
+    def _generation_identity(*, iteration: int | None, scope: str, tool: str,
+                             event_key: str | None, request: dict) -> dict:
+        if event_key is None:
+            event_key = uuid.uuid4().hex
+        if not isinstance(event_key, str) or not event_key.strip() or len(event_key) > 256:
+            raise ConfigurationError("event_key must be a non-empty string of at most 256 characters")
+        request_json = canonical_json(request)
+        if len(request_json.encode()) > 262_144:
+            raise ConfigurationError("normalized generation request exceeds 256 KiB")
+        request_sha256 = hashlib.sha256(request_json.encode()).hexdigest()
+        event_id = hashlib.sha256(canonical_json({
+            "iteration": iteration, "scope": scope, "tool": tool, "event_key": event_key,
+        }).encode()).hexdigest()
+        return {
+            "event_id": event_id, "event_key": event_key, "request_json": request_json,
+            "request_sha256": request_sha256,
+        }
+
+    def _check_generation_event(self, identity: dict) -> bool:
+        with connect(self.db_path, readonly=True) as conn:
+            row = conn.execute(
+                "SELECT request_sha256 FROM agent_generation_events WHERE event_id=?",
+                (identity["event_id"],),
+            ).fetchone()
+        if row is not None and row[0] != identity["request_sha256"]:
+            raise StateError("generation event_key was already used with a different request")
+        return row is not None
+
+    def _record_generation_event(
+        self, conn, *, identity: dict, iteration: int | None, scope: str, tool: str,
+        candidate_token: str | None, returned: int, chemically_valid: int,
+        transformation_steps: int, page_offset: int | None, page_limit: int | None,
+        truncated: bool | None, next_offset: int | None, result_payload: dict,
+    ) -> bool:
+        if scope == "IN_RUN":
+            self.repo._require_active_run(conn)
+            self.repo._require_open_iteration(conn, int(iteration))
+        result_sha256 = hashlib.sha256(canonical_json(result_payload).encode()).hexdigest()
+        existing = conn.execute(
+            """SELECT request_sha256,result_sha256 FROM agent_generation_events
+               WHERE event_id=?""",
+            (identity["event_id"],),
+        ).fetchone()
+        if existing is not None:
+            if existing["request_sha256"] != identity["request_sha256"]:
+                raise StateError("generation event_key was already used with a different request")
+            if existing["result_sha256"] != result_sha256:
+                raise StateError("replayed generation event produced a different canonical result")
+            inserted = False
+        else:
+            conn.execute(
+                """INSERT INTO agent_generation_events(
+                   event_id,iteration_id,scope,event_key,tool,request_sha256,request_summary_json,
+                   candidate_token,returned_candidates,chemically_valid_candidates,
+                   transformation_steps,page_offset,page_limit,truncated,next_offset,result_sha256,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (identity["event_id"], iteration, scope, identity["event_key"], tool,
+                 identity["request_sha256"], identity["request_json"], candidate_token,
+                 returned, chemically_valid, transformation_steps, page_offset, page_limit,
+                 None if truncated is None else int(truncated), next_offset, result_sha256, utcnow()),
+            )
+            inserted = True
+        if iteration is not None:
+            self.repo._reconcile_iteration_generation_counts(conn, iteration)
+        return inserted
+
+    @staticmethod
+    def _generation_metadata(identity: dict, iteration: int | None, scope: str,
+                             inserted: bool) -> dict:
+        return {
+            "event_id": identity["event_id"], "event_key": identity["event_key"],
+            "iteration": iteration, "scope": scope,
+            "status": "recorded" if inserted else "reused",
+        }
+
+    def apply_crem_operation(self, *, iteration: int | None = None, scope: str | None = None,
+                             event_key: str | None = None, **parameters) -> dict:
+        iteration, scope = self._generation_context(iteration, scope, allow_posthoc=True)
+        identity = self._generation_identity(
+            iteration=iteration, scope=scope, tool="apply_crem_operation",
+            event_key=event_key, request=parameters,
+        )
+        self._check_generation_event(identity)
+        result = self.crem.apply(**parameters)
+        with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            inserted = self._record_generation_event(
+                conn, identity=identity, iteration=iteration, scope=scope,
+                tool="apply_crem_operation", candidate_token=None,
+                returned=result["returned"], chemically_valid=result["returned"],
+                transformation_steps=0, page_offset=result["offset"], page_limit=result["limit"],
+                truncated=result["truncated"], next_offset=result["next_offset"],
+                result_payload=result,
+            )
+        return {**result, "generation_event": self._generation_metadata(
+            identity, iteration, scope, inserted)}
+
     def apply_path(self, steps: list[dict], primary_parent_id: str | None = None,
-                   source_mol_ids: list[str] | None = None, candidate_token: str | None = None) -> dict:
-        self.require_active_run()
+                   source_mol_ids: list[str] | None = None, candidate_token: str | None = None,
+                   iteration: int | None = None, event_key: str | None = None) -> dict:
+        iteration, scope = self._generation_context(iteration, None, allow_posthoc=False)
+        request = {
+            "steps": steps, "primary_parent_id": primary_parent_id,
+            "source_mol_ids": source_mol_ids, "candidate_token": candidate_token,
+        }
+        identity = self._generation_identity(
+            iteration=iteration, scope=scope, tool="apply_multistep_path",
+            event_key=event_key, request=request,
+        )
+        self._check_generation_event(identity)
         maximum = json.loads(self.metadata["config_json"]).get("max_path_steps")
         if not steps:
             raise ConfigurationError("a CReM path must contain at least one step")
@@ -703,6 +847,13 @@ class AgentService:
             canonical_json(complete_path),
             final_smi,
         )
+        returned = sum(x.get("enumerated_products", 0) for x in extension)
+        result_payload = {
+            "candidate_token": token, "final_smiles": final_smi, "properties": props.to_dict(),
+            "filter_reasons": reasons, "eligible_for_docking": not reasons, "path": complete_path,
+            "stereoisomers": stereoisomers(final_smi), "source_mol_ids": source_ids,
+            "executed_transformation_steps": len(steps), "enumerated_products": returned,
+        }
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
@@ -724,14 +875,18 @@ class AgentService:
             final_mol_id = token_row["final_mol_id"]
             if consumed_at is not None and final_mol_id is None:
                 raise StateError("consumed candidate token has no final molecule")
-        return {"status": "already_consumed" if consumed_at is not None else "ready",
-                "candidate_token": token, "final_mol_id": final_mol_id,
-                "final_smiles": final_smi, "properties": props.to_dict(),
-                "filter_reasons": reasons, "eligible_for_docking": not reasons, "path": complete_path,
-                "stereoisomers": stereoisomers(final_smi),
-                "source_mol_ids": source_ids,
-                "executed_transformation_steps": len(steps),
-                "enumerated_products": sum(x.get("enumerated_products", 0) for x in extension)}
+            inserted = self._record_generation_event(
+                conn, identity=identity, iteration=iteration, scope=scope,
+                tool="apply_multistep_path", candidate_token=token,
+                returned=returned, chemically_valid=returned,
+                transformation_steps=len(steps), page_offset=None, page_limit=None,
+                truncated=None, next_offset=None, result_payload=result_payload,
+            )
+        return {
+            "status": "already_consumed" if consumed_at is not None else "ready",
+            "final_mol_id": final_mol_id, **result_payload,
+            "generation_event": self._generation_metadata(identity, iteration, scope, inserted),
+        }
 
     def submit_for_docking(self, *, iteration: int, hypothesis_id: int | None, candidate_token: str,
                            rationale: str, expected_effect: str,
@@ -982,25 +1137,6 @@ class AgentService:
                 "evidence_class": "AGENT_GENERATED", "analysis_scope": analysis_scope,
                 "artifact_ids": artifacts}
 
-    def add_iteration_statistics(self, iteration: int, **increments: int) -> None:
-        self.require_active_run()
-        allowed = {
-            "number_transformation_steps", "number_generated_candidates", "number_chemically_valid"
-        }
-        if not increments or set(increments) - allowed or any(not isinstance(v, int) or v < 0 for v in increments.values()):
-            raise ConfigurationError("iteration statistic increments must be non-negative integers for known counters")
-        assignments = ",".join(f"{name}={name}+?" for name in increments)
-        with connect(self.db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self.repo._require_active_run(conn)
-            self.repo._require_open_iteration(conn, iteration)
-            changed = conn.execute(
-                f"UPDATE agent_iterations SET {assignments} WHERE iteration_id=?",
-                (*increments.values(), iteration),
-            ).rowcount
-            if not changed:
-                raise StateError(f"unknown iteration: {iteration}")
-
     def analyze_interactions(self, mol_id: str, receptor: Path, interactions="all", iteration: int | None = None) -> dict:
         result = calculate_interactions(self.repo, mol_id, receptor, interactions)
         with connect(self.db_path) as conn:
@@ -1028,6 +1164,7 @@ class AgentService:
             self.repo._require_open_iteration(conn, iteration)
             self.repo._reconcile_iteration_docking_counts(conn, iteration)
             self.repo._reconcile_iteration_rejection_counts(conn, iteration)
+            self.repo._reconcile_iteration_generation_counts(conn, iteration)
             before = conn.execute("SELECT success_count_before FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
             if before is None:
                 raise StateError(f"unknown iteration: {iteration}")

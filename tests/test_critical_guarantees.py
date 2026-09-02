@@ -63,11 +63,13 @@ def test_service_submission_consumes_token_and_persists_replayed_path(run_db, re
 
 def test_repeated_path_before_consumption_returns_same_ready_token(run_db, repo, monkeypatch):
     add_seed(repo)
+    repo.start_iteration()
     service = AgentService(run_db)
     monkeypatch.setattr(service.crem, "apply_path", _fake_path)
     arguments = {
         "primary_parent_id": "seed-01",
         "steps": [{"operation": "grow", "radius": 3, "fragment_row_id": 1}],
+        "event_key": "same-path-retry",
     }
 
     first = service.apply_path(**arguments)
@@ -76,8 +78,36 @@ def test_repeated_path_before_consumption_returns_same_ready_token(run_db, repo,
     assert first["status"] == repeated["status"] == "ready"
     assert first["candidate_token"] == repeated["candidate_token"]
     assert repeated["final_mol_id"] is None
+    assert repeated["generation_event"]["status"] == "reused"
     with connect(run_db, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM agent_candidate_tokens").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM agent_generation_events").fetchone()[0] == 1
+        counts = conn.execute(
+            """SELECT number_generated_candidates,number_chemically_valid,
+                      number_transformation_steps FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (3, 3, 1)
+
+
+def test_candidate_token_and_generation_event_are_atomic(run_db, repo, monkeypatch):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+
+    def fail_event(*args, **kwargs):
+        raise RuntimeError("fault after token insertion")
+
+    monkeypatch.setattr(service, "_record_generation_event", fail_event)
+    with pytest.raises(RuntimeError, match="fault after token insertion"):
+        service.apply_path(
+            primary_parent_id="seed-01",
+            steps=[{"operation": "grow", "radius": 3, "fragment_row_id": 1}],
+            event_key="atomic-path",
+        )
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_candidate_tokens").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_generation_events").fetchone()[0] == 0
 
 
 def test_repeated_path_after_consumption_returns_existing_molecule(run_db, repo, monkeypatch):
@@ -166,6 +196,7 @@ def test_service_requires_agent_selected_stereoisomer_when_ambiguous(run_db, rep
 
 def test_service_allows_filtered_transient_and_later_token_extension(run_db, repo, monkeypatch):
     add_seed(repo)
+    repo.start_iteration()
     service = AgentService(run_db)
 
     def paths(initial_smiles, steps, source_smiles):
@@ -178,13 +209,19 @@ def test_service_allows_filtered_transient_and_later_token_extension(run_db, rep
     monkeypatch.setattr(service.crem, "apply_path", paths)
     first = service.apply_path(primary_parent_id="seed-01", steps=[
         {"operation": "grow", "radius": 3, "fragment_row_id": 1}
-    ])
+    ], event_key="transient-step")
     assert not first["eligible_for_docking"] and "MW" in first["filter_reasons"]
     second = service.apply_path(candidate_token=first["candidate_token"], steps=[
         {"operation": "mutate", "radius": 3, "fragment_row_id": 2}
-    ])
+    ], event_key="final-step")
     assert second["eligible_for_docking"] and second["final_smiles"] == "CCN"
     assert second["executed_transformation_steps"] == 1
+    with connect(run_db, readonly=True) as conn:
+        counts = conn.execute(
+            """SELECT number_generated_candidates,number_chemically_valid,
+                      number_transformation_steps FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (4, 4, 2)
 
 
 def test_pre_agent_migration_backfills_scored_rows_success(tmp_path):

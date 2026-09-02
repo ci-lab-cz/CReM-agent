@@ -446,6 +446,37 @@ class RunRepository:
                 for iteration in iterations
             }
 
+    @staticmethod
+    def _iteration_generation_counts(conn: sqlite3.Connection, iteration: int) -> dict[str, int]:
+        row = conn.execute(
+            """SELECT COALESCE(SUM(returned_candidates),0),
+                      COALESCE(SUM(chemically_valid_candidates),0),
+                      COALESCE(SUM(transformation_steps),0)
+               FROM agent_generation_events
+               WHERE iteration_id=? AND scope='IN_RUN'""",
+            (iteration,),
+        ).fetchone()
+        return {
+            "generated": int(row[0]),
+            "chemically_valid": int(row[1]),
+            "transformation_steps": int(row[2]),
+        }
+
+    @classmethod
+    def _reconcile_iteration_generation_counts(cls, conn: sqlite3.Connection,
+                                               iteration: int) -> dict[str, int]:
+        counts = cls._iteration_generation_counts(conn, iteration)
+        changed = conn.execute(
+            """UPDATE agent_iterations SET number_generated_candidates=?,
+                      number_chemically_valid=?,number_transformation_steps=?
+               WHERE iteration_id=?""",
+            (counts["generated"], counts["chemically_valid"],
+             counts["transformation_steps"], iteration),
+        ).rowcount
+        if not changed:
+            raise StateError(f"unknown iteration: {iteration}")
+        return counts
+
     def set_docking_result(self, mol_id: str, result: dict | None, error: str | None = None, transient: bool = False) -> None:
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")

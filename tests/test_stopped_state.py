@@ -78,7 +78,6 @@ def test_all_search_mutation_boundaries_reject_after_stop(run_db, repo, tmp_path
         lambda: service.record_shortlist(iteration, []),
         lambda: service.record_service_environment_snapshot("late"),
         lambda: service.record_analysis_environment(rationale="late", packages=[], provenance={}),
-        lambda: service.add_iteration_statistics(iteration, number_generated_candidates=1),
         lambda: service.finish_iteration(iteration, observation="late", conclusion="late",
                                          ranking_method={}, state={}),
     ]

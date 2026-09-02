@@ -43,10 +43,10 @@ TOOL_PARAM_SCHEMAS = {
     ),
     "apply_crem_operation": _schema(
         "operation smiles radius fragment_row_id",
-        "second_smiles replace_ids replace_ids_2 protected_ids protected_ids_2 parameters max_products offset iteration",
+        "second_smiles replace_ids replace_ids_2 protected_ids protected_ids_2 parameters max_products offset iteration scope event_key",
     ),
     "apply_multistep_path": _schema(
-        "steps", "primary_parent_id source_mol_ids candidate_token iteration"
+        "steps", "primary_parent_id source_mol_ids candidate_token iteration event_key"
     ),
     "get_candidate_properties": _schema("smiles"),
     "enumerate_stereoisomers": _schema("smiles", "limit"),
@@ -108,6 +108,8 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
     if unknown:
         raise ConfigurationError(f"unknown parameters for {tool}: {sorted(unknown)}")
     if isolated:
+        if tool in {"apply_crem_operation", "apply_multistep_path"} and not params.get("event_key"):
+            raise ConfigurationError(f"{tool} requires event_key in isolated production mode")
         if tool in {"dock_pending", "dock_seeds"} and ({"fake", "failures"} & params.keys()):
             raise ConfigurationError("isolated docking cannot select fake/test adapters")
         if tool == "inspect_target" and params:
@@ -161,22 +163,9 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
     if tool == "query_compatible_fragments":
         return service.crem.compatible_fragments(**p)
     if tool == "apply_crem_operation":
-        iteration = p.pop("iteration", None)
-        result = service.crem.apply(**p)
-        if iteration is not None:
-            service.add_iteration_statistics(iteration, number_generated_candidates=result["returned"],
-                                             number_chemically_valid=result["returned"])
-        return result
+        return service.apply_crem_operation(**p)
     if tool == "apply_multistep_path":
-        iteration = p.pop("iteration", None)
-        result = service.apply_path(**p)
-        if iteration is not None:
-            service.add_iteration_statistics(
-                iteration, number_transformation_steps=result["executed_transformation_steps"],
-                number_generated_candidates=result["enumerated_products"],
-                number_chemically_valid=result["enumerated_products"],
-            )
-        return result
+        return service.apply_path(**p)
     if tool == "get_candidate_properties":
         return properties(p["smiles"]).to_dict()
     if tool == "enumerate_stereoisomers":
