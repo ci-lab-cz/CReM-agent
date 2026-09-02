@@ -49,6 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--min-top-scaffolds", type=int, default=50)
     init.add_argument("--max-ringless-fraction", type=float, default=0.10)
     init.add_argument("--ncpu", type=int)
+    init.add_argument("--compatible-query-timeout-seconds", type=float, default=120.0)
+    init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     init.add_argument("--input-seeds", type=Path)
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
@@ -117,7 +119,10 @@ def main(argv: list[str] | None = None) -> int:
         _print(error_envelope(exc.category, exc))
         return 2
     except AgentToolError as exc:
-        _print(error_envelope(type(exc).__name__, exc))
+        envelope = error_envelope(getattr(exc, "error_code", type(exc).__name__), exc)
+        if hasattr(exc, "details"):
+            envelope["details"] = exc.details
+        _print(envelope)
         return 2
 
 

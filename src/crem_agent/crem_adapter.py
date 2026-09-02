@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import json
+import logging
+import multiprocessing
+import os
 import sqlite3
+import time
 from pathlib import Path
 
 from crem import crem
@@ -8,9 +13,89 @@ from crem.db import get_db_info
 from rdkit import Chem
 
 from .chemistry import canonical_smiles, mol_from_smiles, properties, select_stereoisomer
-from .errors import ChemistryError, ConfigurationError
+from .errors import AgentToolError, ChemistryError, ConfigurationError, QueryTooBroadError
 
 OPERATIONS = ("mutate", "grow", "link", "make_cycle")
+LOGGER = logging.getLogger(__name__)
+_QUERY_MEMORY_EXIT = 86
+_QUERY_REFINEMENTS = [
+    "increase parameters.min_freq",
+    "tighten fragment size/property parameters",
+    "choose a narrower atom site or atom set",
+    "inspect the read-only CReM DB and propose a fragment_row_id directly",
+]
+
+
+def _set_address_space_limit(memory_mb: int) -> bool:
+    """Constrain a disposable query worker without changing the service process."""
+    try:
+        import resource
+    except ImportError:
+        return False
+    if not hasattr(resource, "RLIMIT_AS"):
+        return False
+    requested = memory_mb * 1024 * 1024
+    _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = requested if hard == resource.RLIM_INFINITY else min(requested, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    return True
+
+
+def _compatible_query_worker(connection, request: dict) -> None:
+    """Spawn target. Only JSON-like request/result values cross this boundary."""
+    try:
+        memory_limit_enforced = _set_address_space_limit(request["memory_mb"])
+        database = CReMDatabase(
+            request["path"], request["fragment_set"], request["radius_min"], request["radius_max"],
+            compatible_query_timeout_seconds=request["timeout_seconds"],
+            compatible_query_memory_mb=request["memory_mb"],
+        )
+        last_reported = -1
+        last_report_time = 0.0
+
+        def progress(rows_discovered: int) -> None:
+            nonlocal last_reported, last_report_time
+            now = time.monotonic()
+            if rows_discovered != last_reported and now - last_report_time >= 0.25:
+                connection.send({"kind": "progress", "rows_discovered": rows_discovered})
+                last_reported = rows_discovered
+                last_report_time = now
+
+        result = database._compatible_fragments_unbounded(
+            **request["query"], progress_callback=progress
+        )
+        connection.send({"kind": "result", "result": result,
+                         "memory_limit_enforced": memory_limit_enforced})
+    except MemoryError:
+        try:
+            connection.send({"kind": "limited", "termination_reason": "memory_limit"})
+        except Exception:
+            os._exit(_QUERY_MEMORY_EXIT)
+    except AgentToolError as exc:
+        connection.send({"kind": "tool_error", "error": type(exc).__name__, "message": str(exc)})
+    except Exception as exc:
+        # Unexpected defects are deliberately not converted to a chemistry/query-limit error.
+        connection.send({"kind": "internal_error", "error": type(exc).__name__})
+    finally:
+        connection.close()
+
+
+def _stop_query_worker(process) -> bool:
+    if process.is_alive():
+        process.terminate()
+        process.join(2)
+    if process.is_alive():
+        process.kill()
+        process.join(2)
+    stopped = not process.is_alive()
+    if stopped:
+        process.close()
+    return stopped
+
+
+def _query_log(**values) -> None:
+    LOGGER.info(json.dumps({"event": "compatible_fragment_query", **values},
+                           sort_keys=True, separators=(",", ":")))
 
 
 def _quote_identifier(value: str) -> str:
@@ -20,11 +105,19 @@ def _quote_identifier(value: str) -> str:
 
 
 class CReMDatabase:
-    def __init__(self, path: Path | str, fragment_set: str, radius_min: int = 3, radius_max: int = 5):
+    def __init__(self, path: Path | str, fragment_set: str, radius_min: int = 3, radius_max: int = 5,
+                 compatible_query_timeout_seconds: float = 120.0,
+                 compatible_query_memory_mb: int = 8192):
         self.path = Path(path).resolve()
         self.fragment_set = fragment_set
         self.radius_min = radius_min
         self.radius_max = radius_max
+        self.compatible_query_timeout_seconds = float(compatible_query_timeout_seconds)
+        self.compatible_query_memory_mb = int(compatible_query_memory_mb)
+        if self.compatible_query_timeout_seconds <= 0:
+            raise ConfigurationError("compatible query timeout must be positive")
+        if self.compatible_query_memory_mb < 1024:
+            raise ConfigurationError("compatible query memory limit must be at least 1024 MiB")
         self.info = get_db_info(self.path)
         self.validate()
 
@@ -46,8 +139,13 @@ class CReMDatabase:
 
     def inspect(self) -> dict:
         return {**self.info, "selected_set": self.fragment_set,
+                "database_path": str(self.path), "database_access": "READ_ONLY_EXTERNAL_PINNED",
                 "allowed_radii": list(range(self.radius_min, self.radius_max + 1)),
-                "operations": list(OPERATIONS)}
+                "operations": list(OPERATIONS),
+                "compatible_query_limits": {
+                    "timeout_seconds": self.compatible_query_timeout_seconds,
+                    "memory_mb": self.compatible_query_memory_mb,
+                }}
 
     def seed_fragments(self, *, limit: int = 50, offset: int = 0, min_frequency: int = 1) -> list[dict]:
         """Return valid H-capped molecules belonging to the selected set.
@@ -156,14 +254,169 @@ class CReMDatabase:
         limit: int = 50,
         offset: int = 0,
     ) -> dict:
+        query = {
+            "operation": operation, "smiles": smiles, "radius": radius,
+            "second_smiles": second_smiles, "replace_ids": replace_ids,
+            "replace_ids_2": replace_ids_2, "parameters": parameters,
+            "limit": limit, "offset": offset,
+        }
+        self._validate_compatible_query(**query)
+        request = {
+            "path": str(self.path), "fragment_set": self.fragment_set,
+            "radius_min": self.radius_min, "radius_max": self.radius_max,
+            "timeout_seconds": self.compatible_query_timeout_seconds,
+            "memory_mb": self.compatible_query_memory_mb, "query": query,
+        }
+        started = time.monotonic()
+        rows_discovered = 0
+        context = multiprocessing.get_context("spawn")
+        receive, send = context.Pipe(duplex=False)
+        process = context.Process(target=_compatible_query_worker, args=(send, request),
+                                  name="crem-compatible-query", daemon=True)
+        try:
+            process.start()
+        except Exception:
+            receive.close()
+            send.close()
+            process.close()
+            raise
+        send.close()
+        message = None
+        try:
+            deadline = started + self.compatible_query_timeout_seconds
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if receive.poll(min(remaining, 0.25)):
+                    try:
+                        incoming = receive.recv()
+                    except EOFError:
+                        break
+                    if incoming.get("kind") == "progress":
+                        rows_discovered = max(rows_discovered, int(incoming["rows_discovered"]))
+                        continue
+                    message = incoming
+                    break
+                if not process.is_alive():
+                    break
+        except BaseException:
+            # Cleanup only; external interruption and programming defects must propagate.
+            _stop_query_worker(process)
+            raise
+        finally:
+            receive.close()
+
+        elapsed = time.monotonic() - started
+        if message is None and process.is_alive():
+            _stop_query_worker(process)
+            details = self._query_limit_details(
+                elapsed, rows_discovered, "timeout", limit=limit, offset=offset,
+            )
+            _query_log(operation=operation, radius=radius, **details)
+            raise QueryTooBroadError(
+                "compatible-fragment query exceeded its run-configured time limit; refine the query or propose a fragment directly",
+                details=details,
+            )
+
+        process.join(1)
+        exitcode = process.exitcode
+        if process.is_alive():
+            _stop_query_worker(process)
+        else:
+            process.close()
+
+        if message is None:
+            if exitcode in (_QUERY_MEMORY_EXIT, -9):
+                reason = "memory_limit"
+                details = self._query_limit_details(
+                    elapsed, rows_discovered, reason, limit=limit, offset=offset,
+                )
+                _query_log(operation=operation, radius=radius, **details)
+                raise QueryTooBroadError(
+                    "compatible-fragment query exceeded its run-configured memory limit; refine the query or propose a fragment directly",
+                    details=details,
+                )
+            raise RuntimeError(f"compatible-fragment worker exited unexpectedly ({exitcode})")
+
+        if message["kind"] == "limited":
+            details = self._query_limit_details(
+                elapsed, rows_discovered, message["termination_reason"], limit=limit, offset=offset,
+            )
+            _query_log(operation=operation, radius=radius, **details)
+            raise QueryTooBroadError(
+                "compatible-fragment query exceeded its run-configured memory limit; refine the query or propose a fragment directly",
+                details=details,
+            )
+        if message["kind"] == "tool_error":
+            _query_log(operation=operation, radius=radius, elapsed_seconds=round(elapsed, 6),
+                       rows_returned=0, rows_discovered=rows_discovered, truncated=True,
+                       termination_reason="tool_error", error=message["error"])
+            error_type = {"ConfigurationError": ConfigurationError,
+                          "ChemistryError": ChemistryError}.get(message["error"], AgentToolError)
+            raise error_type(message["message"])
+        if message["kind"] == "internal_error":
+            _query_log(operation=operation, radius=radius, elapsed_seconds=round(elapsed, 6),
+                       rows_returned=0, rows_discovered=rows_discovered, truncated=True,
+                       termination_reason="internal_error", error=message["error"])
+            raise RuntimeError(f"compatible-fragment worker failed with {message['error']}")
+        if message["kind"] != "result":
+            raise RuntimeError("compatible-fragment worker returned an invalid message")
+
+        result = message["result"]
+        telemetry = {
+            "elapsed_seconds": round(elapsed, 6),
+            "rows_returned": len(result["fragments"]),
+            "rows_discovered": result["total_compatible"],
+            "truncated": result["offset"] + len(result["fragments"]) < result["total_compatible"],
+            "termination_reason": "completed",
+            "timeout_seconds": self.compatible_query_timeout_seconds,
+            "memory_limit_mb": self.compatible_query_memory_mb,
+            "memory_limit_enforced": bool(message["memory_limit_enforced"]),
+        }
+        _query_log(operation=operation, radius=radius, **telemetry)
+        return {**result, "query_execution": telemetry}
+
+    def _query_limit_details(self, elapsed: float, rows_discovered: int, reason: str, *,
+                             limit: int, offset: int) -> dict:
+        return {
+            "elapsed_seconds": round(elapsed, 6), "rows_returned": 0,
+            "rows_discovered": rows_discovered, "truncated": True,
+            "termination_reason": reason,
+            "timeout_seconds": self.compatible_query_timeout_seconds,
+            "memory_limit_mb": self.compatible_query_memory_mb,
+            "requested_limit": limit, "requested_offset": offset,
+            "suggested_refinements": list(_QUERY_REFINEMENTS),
+        }
+
+    def _validate_compatible_query(
+        self, *, operation: str, smiles: str, radius: int,
+        second_smiles: str | None = None, replace_ids: list[int] | None = None,
+        replace_ids_2: list[int] | None = None, parameters: dict | None = None,
+        limit: int = 50, offset: int = 0,
+    ) -> None:
         self._validate_operation(operation, radius, second_smiles)
         self._require_agent_site(operation, replace_ids, replace_ids_2)
         if not 1 <= limit <= 500 or offset < 0:
             raise ConfigurationError("limit must be 1..500 and offset must be non-negative")
+
+    def _compatible_fragments_unbounded(
+        self, *, operation: str, smiles: str, radius: int,
+        second_smiles: str | None = None, replace_ids: list[int] | None = None,
+        replace_ids_2: list[int] | None = None, parameters: dict | None = None,
+        limit: int = 50, offset: int = 0, progress_callback=None,
+    ) -> dict:
+        self._validate_compatible_query(
+            operation=operation, smiles=smiles, radius=radius, second_smiles=second_smiles,
+            replace_ids=replace_ids, replace_ids_2=replace_ids_2, parameters=parameters,
+            limit=limit, offset=offset,
+        )
         compatible: set[int] = set()
 
         def collect(row_ids, cursor, query_radius):
             compatible.update(int(x) for x in row_ids)
+            if progress_callback is not None:
+                progress_callback(len(compatible))
             return []
 
         generator = self._generate(

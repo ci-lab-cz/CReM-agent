@@ -223,7 +223,8 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
     protonation = _protonation_config(config.protonation)
     input_files = _input_files(config, external_dependencies)
     crem_database = CReMDatabase(
-        config.crem_db, config.crem_set, config.radius_min, config.radius_max
+        config.crem_db, config.crem_set, config.radius_min, config.radius_max,
+        config.compatible_query_timeout_seconds, config.compatible_query_memory_mb,
     )
     migrate(config.output_db, utcnow())
     _initialization_stage("after_migration")
@@ -424,8 +425,12 @@ class AgentService:
     def __init__(self, db_path: Path | str):
         self.repo = RunRepository(db_path)
         self.metadata = self.repo.metadata()
+        stored_config = json.loads(self.metadata["config_json"])
         self.crem = CReMDatabase(
-            self.metadata["crem_db_path"], self.metadata["crem_set"], self.metadata["radius_min"], self.metadata["radius_max"]
+            self.metadata["crem_db_path"], self.metadata["crem_set"],
+            self.metadata["radius_min"], self.metadata["radius_max"],
+            stored_config.get("compatible_query_timeout_seconds", 120.0),
+            stored_config.get("compatible_query_memory_mb", 8192),
         )
 
     @property
@@ -452,8 +457,15 @@ class AgentService:
                 "crem_db_path": str(expected.crem_db.resolve()), "crem_set": expected.crem_set,
                 "docking_backend": expected.docking_backend, "max_successful_dockings": expected.max_successful_dockings,
                 "max_dock_batch": expected.max_dock_batch, "radius_min": expected.radius_min, "radius_max": expected.radius_max,
+                "compatible_query_timeout_seconds": expected.compatible_query_timeout_seconds,
+                "compatible_query_memory_mb": expected.compatible_query_memory_mb,
             }
-            mismatches = {k: (service.metadata[k], v) for k, v in comparisons.items() if service.metadata[k] != v}
+            stored_config = json.loads(service.metadata["config_json"])
+            mismatches = {}
+            for key, expected_value in comparisons.items():
+                actual = stored_config.get(key) if key.startswith("compatible_query_") else service.metadata[key]
+                if actual != expected_value:
+                    mismatches[key] = (actual, expected_value)
             if mismatches:
                 raise ConfigurationError(f"restart configuration mismatch: {mismatches}")
             if file_identity(expected.crem_db) != json.loads(service.metadata["crem_db_identity_json"]):

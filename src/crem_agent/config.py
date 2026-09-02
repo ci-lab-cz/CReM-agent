@@ -38,6 +38,8 @@ class RunConfig:
     n_seeds: int = 10
     ncpu: int = field(default_factory=lambda: len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
     max_path_steps: int | None = None
+    compatible_query_timeout_seconds: float = 120.0
+    compatible_query_memory_mb: int = 8192
     limits: PropertyLimits = field(default_factory=PropertyLimits)
 
     def validate(self) -> None:
@@ -62,6 +64,10 @@ class RunConfig:
             raise ConfigurationError("this specification requires the fixed radius range 3..5")
         if self.max_path_steps is not None and self.max_path_steps <= 0:
             raise ConfigurationError("max_path_steps must be positive or omitted")
+        if self.compatible_query_timeout_seconds <= 0:
+            raise ConfigurationError("compatible_query_timeout_seconds must be positive")
+        if self.compatible_query_memory_mb < 1024:
+            raise ConfigurationError("compatible_query_memory_mb must be at least 1024")
         if self.docking_score_direction not in (None, "minimize", "maximize"):
             raise ConfigurationError("docking_score_direction must be minimize, maximize, or omitted")
 

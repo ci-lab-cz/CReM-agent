@@ -4,7 +4,7 @@ import json
 import socket
 from pathlib import Path
 
-from .errors import AgentToolError
+from .errors import AgentToolError, QueryTooBroadError
 
 
 DEFAULT_SOCKET = Path("/run/crem-agent/agent.sock")
@@ -63,5 +63,10 @@ def call(socket_path: Path | str, run_id: str, tool: str, params: dict) -> dict:
     except OSError as exc:
         raise RPCError(f"cannot communicate with isolated service at {socket_path}: {exc}") from exc
     if response.get("ok") is not True:
+        if response.get("error") == "QUERY_TOO_BROAD":
+            raise QueryTooBroadError(
+                response.get("message", "compatible-fragment query exceeded its limits"),
+                details=response.get("details", {}),
+            )
         raise RPCError(f"{response.get('error', 'RPCError')}: {response.get('message', 'service call failed')}")
     return response.get("result")

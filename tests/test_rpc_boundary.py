@@ -15,7 +15,7 @@ from crem_agent.boundary import (RunStore, _copy_regular, _open_regular_readonly
                                  _require_immutable_regular)
 from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
-from crem_agent.errors import ConfigurationError
+from crem_agent.errors import ConfigurationError, QueryTooBroadError
 from crem_agent.rpc import call
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
@@ -180,6 +180,25 @@ def test_server_rejects_service_source_drift(tmp_path, run_db):
         server.dispatch({"run_id": "test-run", "tool": "summary", "params": {}})
 
 
+def test_query_too_broad_rpc_error_preserves_safe_structured_details(tmp_path, run_db, monkeypatch):
+    store = _store_with_run(tmp_path, run_db)
+    server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+    details = {
+        "elapsed_seconds": 1.0, "rows_returned": 0, "rows_discovered": 17,
+        "truncated": True, "termination_reason": "timeout",
+        "suggested_refinements": ["increase parameters.min_freq"],
+    }
+
+    def fail(_request):
+        raise QueryTooBroadError("query exceeded limit", details=details)
+
+    monkeypatch.setattr(server, "dispatch", fail)
+    response = server.request_response({"run_id": "test-run", "tool": "query_compatible_fragments"})
+    assert response == {
+        "ok": False, "error": "QUERY_TOO_BROAD", "message": "query exceeded limit", "details": details,
+    }
+
+
 def test_all_tool_schemas_reject_unknown_and_missing_parameters():
     for tool, (required, _optional) in TOOL_PARAM_SCHEMAS.items():
         params = {name: None for name in required}
@@ -305,6 +324,39 @@ def test_unix_socket_round_trip_and_restart(tmp_path, run_db):
 
     one_lifecycle()
     one_lifecycle()
+
+
+def test_query_limit_error_survives_unix_socket_round_trip(tmp_path, run_db, monkeypatch):
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.bind(str(tmp_path / "probe.sock"))
+    except PermissionError:
+        pytest.skip("Unix-domain socket creation is blocked by the test sandbox")
+    finally:
+        probe.close()
+        (tmp_path / "probe.sock").unlink(missing_ok=True)
+    store = _store_with_run(tmp_path, run_db)
+    socket_path = tmp_path / "agent.sock"
+    server = AgentRPCServer(socket_path, store, allowed_uids={os.getuid()}, service_factory=AgentService)
+    details = {"termination_reason": "timeout", "rows_returned": 0, "truncated": True}
+
+    def fail(_request):
+        raise QueryTooBroadError("query timed out", details=details)
+
+    monkeypatch.setattr(server, "dispatch", fail)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if socket_path.exists():
+            break
+        threading.Event().wait(0.01)
+    try:
+        with pytest.raises(QueryTooBroadError) as captured:
+            call(socket_path, "test-run", "query_compatible_fragments", {})
+        assert captured.value.details == details
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
 
 
 def stat_is_socket(path: Path) -> bool:

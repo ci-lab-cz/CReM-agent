@@ -1,9 +1,11 @@
 from pathlib import Path
+import json
+import logging
 
 import pytest
 
 from crem_agent.crem_adapter import CReMDatabase, OPERATIONS
-from crem_agent.errors import ChemistryError, ConfigurationError
+from crem_agent.errors import ChemistryError, ConfigurationError, QueryTooBroadError
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +71,10 @@ def test_link_requires_agent_selected_site_on_both_molecules(cremdb):
 
 
 def test_inspect_reports_every_allowed_radius(cremdb):
-    assert cremdb.inspect()["allowed_radii"] == [3, 4, 5]
+    result = cremdb.inspect()
+    assert result["allowed_radii"] == [3, 4, 5]
+    assert result["database_access"] == "READ_ONLY_EXTERNAL_PINNED"
+    assert result["compatible_query_limits"] == {"timeout_seconds": 120.0, "memory_mb": 8192}
 
 
 def test_multistep_intermediate_may_violate_limits(monkeypatch, cremdb):
@@ -105,18 +110,100 @@ def test_crem_db_hash_unchanged_by_read_queries(cremdb):
     assert (path.stat().st_size, path.stat().st_mtime_ns) == before
 
 
-def test_exact_compatible_fragment_row_can_be_applied(cremdb):
+def test_exact_compatible_fragment_row_can_be_applied(cremdb, caplog):
+    caplog.set_level(logging.INFO, logger="crem_agent.crem_adapter")
     query = cremdb.compatible_fragments(
         operation="grow", smiles="CCO", radius=3, replace_ids=[0],
         parameters={"min_atoms": 1, "max_atoms": 2}, limit=1,
     )
     row = query["fragments"][0]
+    assert query["query_execution"]["termination_reason"] == "completed"
+    assert query["query_execution"]["rows_returned"] == 1
+    assert query["query_execution"]["rows_discovered"] == query["total_compatible"]
+    assert isinstance(query["query_execution"]["truncated"], bool)
+    log_record = json.loads(caplog.records[-1].message)
+    assert log_record["event"] == "compatible_fragment_query"
+    assert log_record["termination_reason"] == "completed"
+    assert log_record["rows_returned"] == 1
     result = cremdb.apply(
         operation="grow", smiles="CCO", radius=3, replace_ids=[0],
         fragment_row_id=row["fragment_row_id"], parameters={"min_atoms": 1, "max_atoms": 2},
     )
     assert result["products"]
     assert all(item["fragment_row_id"] == row["fragment_row_id"] for item in result["products"])
+
+
+def test_compatible_fragment_timeout_is_bounded_and_actionable():
+    database = CReMDatabase(
+        Path(__file__).parents[1] / "v2.db", "chembl33_sa25_noalerts", 3, 5,
+        compatible_query_timeout_seconds=0.001, compatible_query_memory_mb=1024,
+    )
+    with pytest.raises(QueryTooBroadError) as captured:
+        database.compatible_fragments(
+            operation="grow", smiles="CCO", radius=3, replace_ids=[0], limit=1,
+        )
+    details = captured.value.details
+    assert details["termination_reason"] == "timeout"
+    assert details["truncated"] is True and details["rows_returned"] == 0
+    assert any("fragment_row_id" in suggestion for suggestion in details["suggested_refinements"])
+
+
+def test_compatible_query_limits_are_validated(cremdb):
+    with pytest.raises(ConfigurationError, match="memory limit"):
+        CReMDatabase(cremdb.path, cremdb.fragment_set, compatible_query_memory_mb=512)
+
+
+def test_external_query_interruption_cleans_worker_and_propagates(cremdb, monkeypatch):
+    state = {"terminated": False, "closed": False}
+
+    class Receive:
+        def poll(self, _timeout):
+            raise KeyboardInterrupt
+
+        def close(self):
+            pass
+
+    class Send:
+        def close(self):
+            pass
+
+    class Process:
+        def __init__(self, **_kwargs):
+            self.alive = True
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            state["terminated"] = True
+            self.alive = False
+
+        def join(self, _timeout):
+            pass
+
+        def kill(self):
+            self.alive = False
+
+        def close(self):
+            state["closed"] = True
+
+    class Context:
+        def Pipe(self, duplex=False):
+            assert duplex is False
+            return Receive(), Send()
+
+        def Process(self, **kwargs):
+            return Process(**kwargs)
+
+    monkeypatch.setattr("crem_agent.crem_adapter.multiprocessing.get_context", lambda _method: Context())
+    with pytest.raises(KeyboardInterrupt):
+        cremdb.compatible_fragments(
+            operation="grow", smiles="CCO", radius=3, replace_ids=[0], limit=1,
+        )
+    assert state == {"terminated": True, "closed": True}
 
 
 def test_apply_reports_product_truncation_and_paging(monkeypatch, cremdb):

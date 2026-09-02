@@ -21,3 +21,10 @@ class BudgetError(AgentToolError):
 class ChemistryError(AgentToolError):
     pass
 
+
+class QueryTooBroadError(AgentToolError):
+    error_code = "QUERY_TOO_BROAD"
+
+    def __init__(self, message: str, *, details: dict):
+        super().__init__(message)
+        self.details = details

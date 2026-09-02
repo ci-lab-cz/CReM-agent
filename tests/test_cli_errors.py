@@ -6,6 +6,7 @@ import pytest
 from crem_agent.cli import main as cli_main
 from crem_agent.server import main as server_main
 from crem_agent.service import AgentService
+from crem_agent.errors import QueryTooBroadError
 
 
 def _envelope(capsys):
@@ -104,6 +105,21 @@ def test_cli_unexpected_programming_bug_still_surfaces(run_db, monkeypatch):
 
     with pytest.raises(TypeError, match="intentional programming defect"):
         cli_main(_local_args(run_db, "summary", "{}"))
+
+
+def test_cli_query_limit_error_is_structured(run_db, monkeypatch, capsys):
+    monkeypatch.setattr("crem_agent.cli.AgentService.resume", lambda _path: AgentService(run_db))
+
+    def limited(_service, _tool, _payload):
+        raise QueryTooBroadError("query timed out", details={
+            "termination_reason": "timeout", "rows_returned": 0, "truncated": True,
+        })
+
+    monkeypatch.setattr("crem_agent.cli._call", limited)
+    assert cli_main(_local_args(run_db, "query_compatible_fragments", "{}")) == 2
+    error = _envelope(capsys)
+    assert error["error"] == "QUERY_TOO_BROAD"
+    assert error["details"]["termination_reason"] == "timeout"
 
 
 def test_server_manifest_argument_type_error_is_structured(tmp_path, capsys):

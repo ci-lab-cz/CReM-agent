@@ -143,7 +143,11 @@ class AgentRPCServer:
             result = self.dispatch(request)
             return {"ok": True, "result": result}
         except AgentToolError as exc:
-            return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+            response = {"ok": False, "error": getattr(exc, "error_code", type(exc).__name__),
+                        "message": str(exc)}
+            if hasattr(exc, "details"):
+                response["details"] = exc.details
+            return response
         except Exception:
             tool = request.get("tool") if isinstance(request, dict) else None
             run_id = request.get("run_id") if isinstance(request, dict) else None
@@ -165,7 +169,10 @@ class AgentRPCServer:
                         raise ConfigurationError("Unix peer identity is not authorized")
                     response = owner.request_response(recv_message(self.request))
                 except AgentToolError as exc:
-                    response = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+                    response = {"ok": False, "error": getattr(exc, "error_code", type(exc).__name__),
+                                "message": str(exc)}
+                    if hasattr(exc, "details"):
+                        response["details"] = exc.details
                 except Exception:
                     LOGGER.exception("unhandled RPC boundary failure")
                     response = {"ok": False, "error": "InternalServiceError",
@@ -259,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
             gid = grp.getgrnam(args.socket_group).gr_gid if args.socket_group else None
             allowed_uids = set(args.allow_uid or [])
             allowed_uids.update(pwd.getpwnam(name).pw_uid for name in (args.allow_user or []))
+            logging.basicConfig(level=logging.INFO, format="%(message)s")
             server = AgentRPCServer(args.socket, RunStore(args.runs_root, args.exports_root, exports_gid=gid),
                                     allowed_uids=allowed_uids or None,
                                     socket_mode=args.socket_mode, socket_gid=gid)
