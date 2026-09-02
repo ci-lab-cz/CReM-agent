@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import shutil
 import socket
@@ -33,6 +34,8 @@ def test_run_store_rejects_paths_and_symlinked_runs(tmp_path):
     store = RunStore(tmp_path / "runs")
     with pytest.raises(ConfigurationError):
         store.run_dir("../escape", require_exists=False)
+    with pytest.raises(ConfigurationError):
+        store.run_dir(".init-hidden", require_exists=False)
     outside = tmp_path / "outside"
     outside.mkdir()
     (store.root / "linked").symlink_to(outside, target_is_directory=True)
@@ -55,27 +58,28 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     executable.write_text("#!/bin/sh\nexit 0\n")
     executable.chmod(0o500)
     monkeypatch.setattr("crem_agent.boundary.shutil.which", lambda name: str(executable) if name == "qvina" else None)
-    captured = {}
-
-    def fake_initialize(config, seeds, external_dependencies=None):
-        captured["config"] = config
-        captured["external_dependencies"] = external_dependencies
-        config.output_db.write_bytes(b"sqlite")
-        return {"initialized": True}
-
-    monkeypatch.setattr("crem_agent.boundary.initialize_run", fake_initialize)
+    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
     result = store.initialize("abc123", RunConfig(
         output_db=tmp_path / "agent-selected.db", crem_db=canonical,
         docking_config=docking, receptor=receptor,
     ))
-    config = captured["config"]
     assert result["run_id"] == "abc123"
-    assert config.output_db == store.root / "abc123" / "run.sqlite"
-    assert config.receptor.parent == store.root / "abc123" / "inputs"
-    assert config.docking_config.parent == store.root / "abc123" / "inputs"
-    assert "agent-selected.db" not in str(config.output_db)
+    run_dir = store.root / "abc123"
+    assert store.db_path("abc123") == run_dir / "run.sqlite"
     assert protein.read_text() == (store.root / "abc123" / "inputs" / "docking-protein.pdbqt").read_text()
-    assert captured["external_dependencies"][0]["resolved_reference"] == str(executable.resolve())
+    with connect(store.db_path("abc123"), readonly=True) as conn:
+        metadata = json.loads(conn.execute("SELECT config_json FROM run_metadata WHERE id=1").fetchone()[0])
+        archived = dict(conn.execute("SELECT role,original_path FROM run_input_files"))
+        dependency = conn.execute(
+            "SELECT resolved_reference FROM run_external_dependencies WHERE role='docking_config:script_file'"
+        ).fetchone()[0]
+    assert metadata["output_db"] == "run.sqlite"
+    assert metadata["receptor"] == "inputs/receptor"
+    assert metadata["docking_config"] == "inputs/docking-config.yml"
+    assert all(not Path(value).is_absolute() for value in archived.values())
+    assert dependency == str(executable.resolve())
+    resumed = AgentService.resume(store.db_path("abc123"))
+    assert resumed._real_docking_adapter().config_path == run_dir / "inputs" / "docking-config.yml"
 
 
 def test_cli_requires_explicit_acknowledgement_for_same_user_database(capsys):
@@ -238,8 +242,8 @@ def test_server_docking_archives_target_files_and_rejects_mutable_cwd(tmp_path):
     )
     import yaml
     archived = yaml.safe_load((inputs / "config.yml").read_text())
-    assert Path(archived["init_server"]["model"]).parent == inputs
-    assert Path(archived["init_server"]["model"]).read_bytes() == b"model"
+    assert Path(archived["init_server"]["model"]).parent == Path(".")
+    assert (inputs / archived["init_server"]["model"]).read_bytes() == b"model"
     assert dependencies[0]["dependency_kind"] == "OCI_IMAGE"
 
     config.write_text(

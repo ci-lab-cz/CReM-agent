@@ -1,5 +1,6 @@
 import pytest
 import yaml
+from pathlib import Path
 from types import SimpleNamespace
 
 from crem_agent.docking import EasyDockAdapter, FakeDockingAdapter, allocate_docking_cpus, dock_pending
@@ -111,3 +112,30 @@ def test_bare_easydock_executable_name_is_resolved_from_path(run_db, tmp_path, m
     adapter = EasyDockAdapter("gnina", config)
     monkeypatch.setattr(adapter, "_imports", lambda backend: (Database, Runner, SimpleNamespace(mol_dock=None)))
     assert list(adapter.dock(run_db, [], allocate_docking_cpus(2, 0, "gnina"))) == []
+
+
+def test_server_run_owned_inputs_resolve_relative_to_archived_config(run_db, tmp_path, monkeypatch):
+    model = tmp_path / "target-model.bin"
+    model.write_bytes(b"model")
+    config = tmp_path / "server.yml"
+    config.write_text(
+        "script_file: registry.example/dock@sha256:" + "a" * 64 + "\n"
+        "init_server:\n"
+        "  model: target-model.bin\n"
+    )
+
+    class Database:
+        @staticmethod
+        def select_mols_to_dock(conn, add_sql):
+            return []
+
+    class Runner:
+        @staticmethod
+        def docking(mols, dock_func, dock_config, ncpu):
+            parsed = yaml.safe_load(Path(dock_config).read_text())
+            assert parsed["init_server"]["model"] == str(model.resolve())
+            return iter(())
+
+    adapter = EasyDockAdapter("server", config)
+    monkeypatch.setattr(adapter, "_imports", lambda backend: (Database, Runner, SimpleNamespace(mol_dock=None)))
+    assert list(adapter.dock(run_db, [], allocate_docking_cpus(2, 0, "server"))) == []

@@ -7,6 +7,7 @@ from .analysis import inspect_pose, inspect_target
 from .chemistry import canonical_smiles, filter_reasons, properties, stereoisomers
 from .errors import ConfigurationError
 from .service import AgentService
+from .util import resolve_run_path
 
 
 ALLOWED_TOOLS = frozenset({
@@ -120,10 +121,7 @@ def _owned_input(service: AgentService, role: str) -> Path:
         row = conn.execute("SELECT original_path FROM run_input_files WHERE role=?", (role,)).fetchone()
     if row is None:
         raise ConfigurationError(f"run has no archived {role}")
-    path = Path(row[0]).resolve(strict=True)
-    if service.db_path.parent not in path.parents:
-        raise ConfigurationError(f"production {role} is not in service-owned run storage")
-    return path
+    return resolve_run_path(service.db_path.parent, row[0])
 
 
 def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: bool = False):
@@ -235,14 +233,24 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
             docking_config = _owned_input(service, "docking_config") if config.get("docking_config") else None
             return inspect_target(_owned_input(service, "receptor"), docking_config)
         config = json.loads(service.metadata["config_json"])
-        receptor = Path(p.get("receptor") or config.get("receptor") or "")
-        docking_config = Path(config["docking_config"]) if config.get("docking_config") else None
+        receptor_value = p.get("receptor") or config.get("receptor") or ""
+        receptor = (Path(receptor_value) if Path(receptor_value).is_absolute()
+                    else resolve_run_path(service.db_path.parent, receptor_value))
+        docking_value = config.get("docking_config")
+        docking_config = None if not docking_value else (
+            Path(docking_value) if Path(docking_value).is_absolute()
+            else resolve_run_path(service.db_path.parent, docking_value)
+        )
         return inspect_target(receptor, docking_config)
     if tool == "analyze_interactions":
         if isolated and "receptor" in p:
             raise ConfigurationError("analyze_interactions cannot select a filesystem path in isolated mode")
         config = json.loads(service.metadata["config_json"])
-        receptor = _owned_input(service, "receptor") if isolated else Path(p.pop("receptor", None) or config.get("receptor") or "")
+        receptor_value = p.pop("receptor", None) or config.get("receptor") or ""
+        receptor = _owned_input(service, "receptor") if isolated else (
+            Path(receptor_value) if Path(receptor_value).is_absolute()
+            else resolve_run_path(service.db_path.parent, receptor_value)
+        )
         return service.analyze_interactions(receptor=receptor, **p)
     if tool == "get_budget_status":
         return service.repo.budget_status()

@@ -67,23 +67,6 @@ database and CLI output contain none of the injected secrets.
 
 ## P1 — correctness and restart work
 
-### 5. Make initialization recoverable/atomic
-
-**Problem:** `initialize_run()` creates/migrates the output DB before the metadata,
-archived inputs, and optional seeds are fully initialized. A later failure leaves a
-non-empty DB, and the next initialization refuses it as an existing run. Seed
-insertion is also outside the metadata transaction.
-
-**Minimal fix:** Build the new run in a temporary sibling database, validate and insert
-all initialization state, then atomically rename it to the requested output path; or
-persist an explicit initialization state with a supported recovery path.
-
-**Risks/tradeoffs:** Atomic rename requires the temporary DB to be on the same
-filesystem. SQLite sidecar files and cleanup after failure must be handled carefully.
-
-**Validation:** Fault injection after migration, metadata insertion, input archival,
-and each seed stage; no unusable target DB may remain, and retry must succeed.
-
 ### 6. Restore archived docking inputs instead of requiring original paths
 
 **Problem:** Isolated production initialization now copies docking/target inputs into
@@ -550,6 +533,9 @@ one matching provenance action.
 - Docking results are persisted as EasyDock yields them.
 - Iteration docking success/failure counters are exact derived caches of authoritative
   `mols` states and remain idempotent across repeated interruption and resume.
+- Initialization is fault-recoverable: local mode atomically publishes a sibling
+  SQLite file, while production publishes a fully validated hidden sibling directory;
+  run-owned references remain relative and contained after the rename.
 - Site choice, product choice, stereochemistry, fragments, ranking, and analysis policy
   are agent-owned; built-in analysis is optional.
 - Transformation-step and generated-candidate statistics are separate, and duplicate

@@ -1505,6 +1505,14 @@ finish_iteration
 stop_run
 ```
 
+Initialization must be recoverable and atomically published. Production mode
+builds a hidden temporary sibling run directory, stores RUN_OWNED references as
+escape-safe paths relative to the run root, keeps EXTERNAL_PINNED dependencies
+absolute and hashed, validates all metadata/inputs/protocol/provided seeds,
+checkpoints and closes SQLite, and atomically renames the complete directory to
+the run ID. Same-user mode uses an atomic sibling SQLite file. A failure at any
+initialization phase must leave no visible partial run and retry must succeed.
+
 Do not expose direct unrestricted SQLite writes to the agent.
 
 `apply_multistep_path` must issue a persisted, server-generated candidate token.

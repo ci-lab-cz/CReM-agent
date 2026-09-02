@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import re
 import shlex
 import shutil
 import sqlite3
@@ -122,7 +123,11 @@ class EasyDockAdapter:
                 if len(command) != 1:
                     raise ConfigurationError("docking config script_file must identify one executable without shell arguments")
                 executable = Path(command[0])
-                if not executable.is_absolute():
+                pinned_server_image = (
+                    self.backend == "server"
+                    and re.fullmatch(r".+@sha256:[0-9a-f]{64}", command[0]) is not None
+                )
+                if not pinned_server_image and not executable.is_absolute():
                     local_script = (config_dir / executable).resolve()
                     if local_script.is_file():
                         command[0] = str(local_script)
@@ -140,6 +145,28 @@ class EasyDockAdapter:
                 for key, value in (parsed.get("program_args") or {}).items():
                     if isinstance(value, str) and not Path(value).is_absolute():
                         parsed["program_args"][key] = str((config_dir / value).resolve())
+            if self.backend == "server":
+                def resolve_server_inputs(value):
+                    if isinstance(value, dict):
+                        return {key: resolve_server_inputs(item) for key, item in value.items()}
+                    if isinstance(value, list):
+                        return [resolve_server_inputs(item) for item in value]
+                    if isinstance(value, str) and not Path(value).is_absolute():
+                        candidate = config_dir / value
+                        if candidate.is_file():
+                            return str(candidate.resolve())
+                    return value
+
+                if isinstance(parsed.get("init_server"), dict):
+                    parsed["init_server"] = resolve_server_inputs(parsed["init_server"])
+                else:
+                    control = {
+                        "script_file", "server_cwd", "score_mode", "startup_timeout",
+                        "request_timeout", "boron_replacement", "ligand_in_format",
+                        "ligand_out_format", "info_server", "init_server",
+                    }
+                    for key in sorted(set(parsed) - control):
+                        parsed[key] = resolve_server_inputs(parsed[key])
             if self.backend not in {"vina-gpu", "vinagpu"}:
                 # CReM-opt supplies +4 because EasyDock backends subtract their fixed preparation overhead.
                 parsed["ncpu"] = allocation.ncpu_per_complex + 4

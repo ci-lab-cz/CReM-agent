@@ -6,6 +6,8 @@ import random
 import re
 import hashlib
 import shlex
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +21,50 @@ from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
 from .errors import ConfigurationError, DuplicateMoleculeError, StateError
 from .repository import RunRepository, optimization_score
-from .schema import connect, migrate
-from .util import canonical_json, dependency_provenance, dependency_versions, environment_inventory, file_sha256, git_commit, source_tree_sha256, stable_child_seed, utcnow
+from .schema import SCHEMA_VERSION, connect, migrate
+from .util import (acquire_initialization_lock, canonical_json,
+                   dependency_provenance, dependency_versions,
+                   environment_inventory, file_sha256, finalize_sqlite,
+                   fsync_directory, git_commit, relative_run_path,
+                   release_initialization_lock, resolve_run_path,
+                   source_tree_sha256, stable_child_seed, utcnow)
 
 
 _DOCKING_DEPENDENCIES = ("rdkit", "easydock", "meeko", "vina", "gemmi")
 _RUN_DEPENDENCIES = ("crem", *_DOCKING_DEPENDENCIES, "prolif", "MDAnalysis")
+
+
+def _initialization_stage(_stage: str) -> None:
+    """Fault-injection seam used to verify recoverable initialization."""
+
+
+def _stored_run_path(path: Path, run_root: Path | None) -> str:
+    return relative_run_path(path, run_root) if run_root is not None else str(path.resolve())
+
+
+def _resolve_recorded_path(db_path: Path, stored_path: str) -> Path:
+    value = Path(stored_path)
+    return value.resolve(strict=True) if value.is_absolute() else resolve_run_path(db_path.parent, value)
+
+
+def _serializable_config(config: RunConfig, run_root: Path | None,
+                         published_output: Path) -> dict:
+    value = config.serializable()
+    if run_root is not None:
+        root = run_root.resolve(strict=True)
+        candidate = published_output.parent.resolve(strict=True) / published_output.name
+        try:
+            value["output_db"] = candidate.relative_to(root).as_posix()
+        except ValueError as exc:
+            raise ConfigurationError("output database escapes run root") from exc
+    else:
+        value["output_db"] = str(published_output.resolve())
+    for key in ("docking_config", "receptor"):
+        path = getattr(config, key)
+        value[key] = _stored_run_path(path, run_root) if path is not None else None
+    # CReM is an EXTERNAL_PINNED dependency, never a run-relative reference.
+    value["crem_db"] = str(config.crem_db.resolve())
+    return value
 
 
 def _tool_source_hash() -> str:
@@ -174,17 +214,16 @@ def _input_files(config: RunConfig, external_dependencies: list[dict] | None = N
     return files
 
 
-def initialize_run(config: RunConfig, input_seeds: Path | None = None,
-                   external_dependencies: list[dict] | None = None) -> dict:
+def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
+                           external_dependencies: list[dict], run_root: Path | None,
+                           published_output: Path) -> None:
     config.validate()
     score_direction = _resolve_score_direction(config)
     protonation = _protonation_config(config.protonation)
-    external_dependencies = external_dependencies or []
     input_files = _input_files(config, external_dependencies)
     CReMDatabase(config.crem_db, config.crem_set, config.radius_min, config.radius_max)
-    if config.output_db.exists() and config.output_db.stat().st_size:
-        raise ConfigurationError(f"output DB already exists; use resume_run: {config.output_db}")
     migrate(config.output_db, utcnow())
+    _initialization_stage("after_migration")
     master_seed = config.seed if config.seed is not None else random.SystemRandom().randrange(1, 2**31)
     versions = dependency_versions(_RUN_DEPENDENCIES)
     dependency_metadata = {
@@ -212,14 +251,16 @@ def initialize_run(config: RunConfig, input_seeds: Path | None = None,
              canonical_json(dependency_metadata), master_seed, canonical_json(config.limits.__dict__), config.radius_min,
              config.radius_max, config.n_seeds, config.max_successful_dockings, config.max_dock_batch, config.top_n,
              config.min_top_scaffolds, config.max_ringless_fraction, config.store_shortlist, config.ncpu,
-             canonical_json(config.serializable())),
+             canonical_json(_serializable_config(config, run_root, published_output))),
         )
+        _initialization_stage("after_metadata")
         conn.execute("INSERT OR REPLACE INTO setup(key,content) VALUES ('args',?)", (canonical_json({"protonation": protonation["program"]}),))
         for role, path in input_files:
             conn.execute(
                 "INSERT OR REPLACE INTO run_input_files(role,original_path,sha256,content) VALUES (?,?,?,?)",
-                (role, str(path), file_sha256(path), path.read_bytes()),
+                (role, _stored_run_path(path, run_root), file_sha256(path), path.read_bytes()),
             )
+            _initialization_stage(f"after_input:{role}")
         for dependency in external_dependencies:
             required = {"role", "dependency_kind", "resolved_reference", "sha256"}
             if required - set(dependency):
@@ -247,11 +288,131 @@ def initialize_run(config: RunConfig, input_seeds: Path | None = None,
                VALUES (1,?,?,?)""",
             (manifest_json, hashlib.sha256(manifest_json.encode()).hexdigest(), utcnow()),
         )
+        _initialization_stage("after_protocol")
         conn.commit()
     service = AgentService(config.output_db)
     if input_seeds:
         service.add_user_seeds(input_seeds)
-    return service.inspect_run_state()
+    _initialization_stage("after_seeds")
+
+
+def _validate_initialized_run(db_path: Path, expected_input_seeds: int | None = None) -> None:
+    with connect(db_path, readonly=True) as conn:
+        if conn.execute("SELECT COUNT(*) FROM run_metadata WHERE id=1").fetchone()[0] != 1:
+            raise ConfigurationError("initialized run has invalid metadata")
+        if conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
+        ).fetchone()[0] != 1:
+            raise ConfigurationError("initialized run has an unexpected schema version")
+        protocol = conn.execute(
+            "SELECT manifest_json,manifest_sha256 FROM run_docking_protocol WHERE id=1"
+        ).fetchone()
+        if protocol is None or hashlib.sha256(protocol[0].encode()).hexdigest() != protocol[1]:
+            raise ConfigurationError("initialized run has an invalid docking protocol manifest")
+        metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+        seed_count = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
+        if seed_count > metadata["n_seeds"] or (expected_input_seeds is not None and seed_count != expected_input_seeds):
+            raise ConfigurationError("initialized run has an inconsistent input seed count")
+        checked_tables = (
+            "agent_hypotheses", "agent_actions", "agent_rejections",
+            "agent_candidate_shortlist", "agent_state_snapshots",
+            "agent_environment_snapshots", "agent_analyses",
+        )
+        if any(
+            conn.execute(f'PRAGMA foreign_key_check("{table}")').fetchone() is not None
+            for table in checked_tables
+        ):
+            raise ConfigurationError("initialized run has foreign-key violations")
+        inputs = [dict(row) for row in conn.execute(
+            "SELECT role,original_path,sha256,content FROM run_input_files ORDER BY role"
+        )]
+        external = [dict(row) for row in conn.execute(
+            """SELECT role,dependency_kind,resolved_reference,sha256,version
+               FROM run_external_dependencies ORDER BY role"""
+        )]
+    expected_protocol = canonical_json(_docking_protocol_manifest(
+        metadata, inputs, external, dependency_versions(_DOCKING_DEPENDENCIES),
+        _tool_source_hash(),
+    ))
+    if expected_protocol != protocol[0]:
+        raise ConfigurationError("initialized docking protocol does not match authoritative inputs")
+    serialized = json.loads(metadata["config_json"])
+    production_relative = not Path(serialized["output_db"]).is_absolute()
+    if production_relative:
+        for key in ("output_db", "docking_config", "receptor"):
+            if serialized.get(key) is not None and Path(serialized[key]).is_absolute():
+                raise ConfigurationError(f"production run-owned config path is absolute: {key}")
+        if any(Path(item["original_path"]).is_absolute() for item in inputs):
+            raise ConfigurationError("production run-owned input path is absolute")
+    for item in inputs:
+        path = _resolve_recorded_path(db_path, item["original_path"])
+        if file_sha256(path) != item["sha256"] or hashlib.sha256(item["content"]).hexdigest() != item["sha256"]:
+            raise ConfigurationError(f"initialized archived input hash differs: {item['role']}")
+    for item in external:
+        if item["dependency_kind"] in {"EXECUTABLE", "IMMUTABLE_FILE"}:
+            path = Path(item["resolved_reference"])
+            if not path.is_absolute() or not path.is_file() or file_sha256(path) != item["sha256"]:
+                raise ConfigurationError(f"initialized external dependency differs: {item['role']}")
+        elif item["dependency_kind"] == "OCI_IMAGE" and not item["resolved_reference"].endswith(item["sha256"]):
+            raise ConfigurationError(f"initialized OCI dependency is not digest-pinned: {item['role']}")
+    _initialization_stage("after_validation")
+
+
+def initialize_run(config: RunConfig, input_seeds: Path | None = None,
+                   external_dependencies: list[dict] | None = None,
+                   *, run_root: Path | None = None) -> dict:
+    """Build a complete run privately and atomically publish its SQLite database."""
+    config.validate()
+    target = config.output_db.expanduser().absolute()
+    if target.exists() and (not target.is_file() or target.stat().st_size):
+        raise ConfigurationError(f"output DB already exists; use resume_run: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock = target.parent / f".{target.name}.init.lock"
+    lock_fd = acquire_initialization_lock(lock)
+    try:
+        if target.exists() and (not target.is_file() or target.stat().st_size):
+            raise ConfigurationError(f"output DB already exists; use resume_run: {target}")
+        return _initialize_run_locked(
+            config, target, input_seeds, external_dependencies or [], run_root
+        )
+    finally:
+        release_initialization_lock(lock, lock_fd)
+
+
+def _initialize_run_locked(config: RunConfig, target: Path, input_seeds: Path | None,
+                           external_dependencies: list[dict],
+                           run_root: Path | None) -> dict:
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{target.name}.init-", suffix=".sqlite", dir=target.parent
+    )
+    os.close(fd)
+    temporary = Path(temporary_name)
+    temporary.unlink()
+    staged = replace(config, output_db=temporary)
+    published = False
+    try:
+        _initialize_staged_run(
+            staged, input_seeds, external_dependencies, run_root, target
+        )
+        with connect(temporary, readonly=True) as conn:
+            expected_seeds = conn.execute(
+                "SELECT COUNT(*) FROM mols WHERE parent_id IS NULL"
+            ).fetchone()[0]
+        _validate_initialized_run(temporary, expected_seeds)
+        finalize_sqlite(temporary)
+        _initialization_stage("before_publish")
+        os.replace(temporary, target)
+        published = True
+        fsync_directory(target.parent)
+        _validate_initialized_run(target, expected_seeds)
+        return AgentService(target).inspect_run_state()
+    except Exception:
+        if published:
+            target.unlink(missing_ok=True)
+            fsync_directory(target.parent)
+        for path in (temporary, Path(str(temporary) + "-wal"), Path(str(temporary) + "-shm")):
+            path.unlink(missing_ok=True)
+        raise
 
 
 class AgentService:
@@ -303,7 +464,7 @@ class AgentService:
                 "SELECT role,dependency_kind,resolved_reference,sha256 FROM run_external_dependencies ORDER BY role"
             )]
         for item in archived:
-            path = Path(item["original_path"])
+            path = _resolve_recorded_path(self.db_path, item["original_path"])
             if not path.is_file() or file_sha256(path) != item["sha256"]:
                 raise ConfigurationError(f"restart input differs from archived {item['role']}: {path}")
         for item in dependencies:
@@ -322,6 +483,8 @@ class AgentService:
             expected_hash = self.metadata.get(hash_key)
             if role not in archived_roles and value and expected_hash:
                 path = Path(value).expanduser().resolve()
+                if not Path(value).is_absolute():
+                    path = resolve_run_path(self.db_path.parent, value)
                 if not path.is_file() or file_sha256(path) != expected_hash:
                     raise ConfigurationError(f"restart {role} is missing or differs from the initialized run")
         protonation = json.loads(self.metadata["protonation_config"] or "{}")
@@ -582,7 +745,9 @@ class AgentService:
         if row is None:
             raise ConfigurationError("real docking requires an archived docking_config")
         protonation = json.loads(self.metadata["protonation_config"])["program"]
-        return EasyDockAdapter(self.metadata["docking_backend"], Path(row[0]), protonation)
+        return EasyDockAdapter(
+            self.metadata["docking_backend"], _resolve_recorded_path(self.db_path, row[0]), protonation
+        )
 
     def record_shortlist(self, iteration: int, candidates: list[dict]) -> int:
         self.require_active_run()

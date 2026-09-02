@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib.metadata
 import json
 import os
+import sqlite3
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .errors import ConfigurationError, StateError
 
 
 def utcnow() -> str:
@@ -23,6 +28,116 @@ def file_sha256(path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
         while chunk := stream.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def relative_run_path(path: Path, run_root: Path) -> str:
+    """Store a run-owned path relative to its movable authoritative root."""
+    root = run_root.resolve(strict=True)
+    resolved = path.resolve(strict=True)
+    try:
+        relative = resolved.relative_to(root)
+    except ValueError as exc:
+        raise ConfigurationError(f"run-owned path escapes run root: {path}") from exc
+    if not relative.parts:
+        raise ConfigurationError("run-owned path may not identify the run root itself")
+    return relative.as_posix()
+
+
+def resolve_run_path(run_root: Path, stored_path: str | Path, *, strict: bool = True) -> Path:
+    """Resolve a stored RUN_OWNED path and reject absolute/traversing/symlink escapes."""
+    value = Path(stored_path)
+    if value.is_absolute() or not value.parts or any(part in {"", ".", ".."} for part in value.parts):
+        raise ConfigurationError(f"invalid relative run-owned path: {stored_path}")
+    root = run_root.resolve(strict=True)
+    candidate = (root / value).resolve(strict=strict)
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise ConfigurationError(f"run-owned path escapes run root: {stored_path}") from exc
+    return candidate
+
+
+def finalize_sqlite(path: Path) -> None:
+    """Checkpoint a completed SQLite file and leave no publication sidecars."""
+    with sqlite3.connect(path) as conn:
+        busy, log_frames, checkpointed = conn.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        ).fetchone()
+        if busy or log_frames != checkpointed:
+            raise ConfigurationError("SQLite WAL could not be fully checkpointed for publication")
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(path) + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _process_start_token(pid: int) -> str | None:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split()[21]
+    except (OSError, IndexError):
+        return None
+
+
+def acquire_initialization_lock(path: Path) -> int:
+    """Acquire a stale-safe exclusive lock and return its held file descriptor."""
+    payload = {
+        "pid": os.getpid(), "process_start": _process_start_token(os.getpid()),
+        "created": time.time(),
+    }
+    for _attempt in range(3):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise StateError(f"initialization is already active: {path.name}") from exc
+        try:
+            current = path.stat()
+        except FileNotFoundError:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            continue
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            continue
+        try:
+            os.ftruncate(fd, 0)
+            encoded = json.dumps(payload, sort_keys=True).encode()
+            offset = 0
+            while offset < len(encoded):
+                offset += os.write(fd, encoded[offset:])
+            os.fsync(fd)
+            return fd
+        except Exception:
+            path.unlink(missing_ok=True)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            raise
+    raise StateError(f"could not acquire stable initialization lock: {path}")
+
+
+def release_initialization_lock(path: Path, fd: int) -> None:
+    """Release without permitting contenders to lock an unlinked stale inode."""
+    try:
+        path.unlink(missing_ok=True)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def source_tree_sha256(root: Path) -> str:

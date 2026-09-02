@@ -18,13 +18,37 @@ from pathlib import Path
 
 from .config import RunConfig
 from .errors import ConfigurationError, StateError
-from .service import AgentService, initialize_run
-from .util import file_sha256
+from .service import AgentService, _validate_initialized_run, initialize_run
+from .util import (acquire_initialization_lock, file_sha256, finalize_sqlite,
+                   fsync_directory, release_initialization_lock)
 
 
 RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 _OCI_DIGEST_RE = re.compile(r".+@sha256:([0-9a-f]{64})\Z")
+
+
+def _boundary_initialization_stage(_stage: str) -> None:
+    """Fault-injection seam for atomic run-directory publication tests."""
+
+
+def _fsync_tree(root: Path) -> None:
+    for path in sorted(root.rglob("*"), reverse=True):
+        if path.is_file() and not path.is_symlink():
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        elif path.is_dir() and not path.is_symlink():
+            fsync_directory(path)
+    fsync_directory(root)
+
+
+def _assert_no_initialization_paths(root: Path) -> None:
+    for path in root.rglob("*"):
+        if path.is_file() and b".init-" in path.read_bytes():
+            raise ConfigurationError(f"temporary initialization path leaked into {path.relative_to(root)}")
 
 
 def validate_run_id(run_id: str) -> str:
@@ -199,19 +223,40 @@ class RunStore:
     def create_run_layout(self, run_id: str) -> Path:
         path = self.run_dir(run_id, require_exists=False)
         path.mkdir(mode=0o700)
+        self._create_layout(path)
+        return path
+
+    @staticmethod
+    def _create_layout(path: Path) -> None:
         for name in ("inputs", "metadata", "artifacts"):
             (path / name).mkdir(mode=0o700)
-        return path
 
     def initialize(self, run_id: str, config: RunConfig, input_seeds: Path | None = None) -> dict:
         """Trusted administrator entry point; it is deliberately not an RPC method."""
-        run_dir = self.create_run_layout(run_id)
+        run_id = validate_run_id(run_id)
+        final_dir = self.run_dir(run_id, require_exists=False)
+        if final_dir.exists():
+            raise ConfigurationError(f"run already exists: {run_id}")
+        lock = self.root / f".init-{run_id}.lock"
+        lock_fd = acquire_initialization_lock(lock)
+        staging: Path | None = None
+        published = False
         try:
-            inputs = run_dir / "inputs"
+            staging = Path(tempfile.mkdtemp(prefix=f".init-{run_id}-", dir=self.root))
+            os.chmod(staging, 0o700)
+            self._create_layout(staging)
+            # A dead initializer may leave hidden staging directories. They are
+            # never addressable as run IDs and are safe to remove under this lock.
+            for stale in self.root.glob(f".init-{run_id}-*"):
+                if stale != staging and stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(stale)
+            _boundary_initialization_stage("after_layout")
+            inputs = staging / "inputs"
             receptor = None
             if config.receptor:
                 receptor = inputs / "receptor"
                 _copy_regular(config.receptor, receptor)
+                _boundary_initialization_stage("after_receptor")
             docking_config = None
             external_dependencies: list[dict] = []
             if config.docking_config:
@@ -219,11 +264,13 @@ class RunStore:
                 external_dependencies.extend(self._archive_docking_config(
                     config.docking_config, docking_config, inputs, config.docking_backend
                 ))
+                _boundary_initialization_stage("after_docking_config")
             seeds = None
             if input_seeds:
                 suffix = input_seeds.suffix.lower()
                 seeds = inputs / f"input-seeds{suffix}"
                 _copy_regular(input_seeds, seeds)
+                _boundary_initialization_stage("after_seed_archive")
             crem_db = _require_immutable_regular(config.crem_db)
             protonation = config.protonation
             if protonation and Path(protonation).suffix.lower() == ".sif":
@@ -232,23 +279,40 @@ class RunStore:
                 )
                 external_dependencies.append(dependency)
                 protonation = dependency["resolved_reference"]
-            owned = replace(config, output_db=run_dir / "run.sqlite", crem_db=crem_db,
+            owned = replace(config, output_db=staging / "run.sqlite", crem_db=crem_db,
                             receptor=receptor, docking_config=docking_config, protonation=protonation)
-            result = initialize_run(owned, seeds, external_dependencies=external_dependencies)
+            result = initialize_run(
+                owned, seeds, external_dependencies=external_dependencies, run_root=staging
+            )
+            _boundary_initialization_stage("after_database")
             os.chmod(owned.output_db, 0o600)
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(owned.output_db) + suffix)
-                if sidecar.exists():
-                    os.chmod(sidecar, 0o600)
+            finalize_sqlite(owned.output_db)
             manifest = {"run_id": run_id, "database": "run.sqlite", "isolation_mode": "unix-service"}
-            (run_dir / "metadata" / "boundary.json").write_text(
+            (staging / "metadata" / "boundary.json").write_text(
                 json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8"
             )
-            os.chmod(run_dir / "metadata" / "boundary.json", 0o600)
+            os.chmod(staging / "metadata" / "boundary.json", 0o600)
+            _boundary_initialization_stage("after_boundary_metadata")
+            _validate_initialized_run(owned.output_db)
+            _assert_no_initialization_paths(staging)
+            _fsync_tree(staging)
+            if final_dir.exists():
+                raise ConfigurationError(f"run appeared concurrently during initialization: {run_id}")
+            _boundary_initialization_stage("before_directory_publish")
+            os.replace(staging, final_dir)
+            published = True
+            fsync_directory(self.root)
+            _validate_initialized_run(final_dir / "run.sqlite")
+            _assert_no_initialization_paths(final_dir)
             return {**result, "run_id": run_id}
         except Exception:
-            shutil.rmtree(run_dir)
+            cleanup = final_dir if published else staging
+            if cleanup is not None and cleanup.exists() and cleanup.is_dir() and not cleanup.is_symlink():
+                shutil.rmtree(cleanup)
+                fsync_directory(self.root)
             raise
+        finally:
+            release_initialization_lock(lock, lock_fd)
 
     @staticmethod
     def _archive_docking_config(source: Path, destination: Path, inputs: Path,
@@ -272,7 +336,8 @@ class RunStore:
                     referenced = source.parent / referenced
                 target = inputs / f"docking-{key}{referenced.suffix}"
                 _copy_regular(referenced, target)
-                parsed[key] = str(target)
+                parsed[key] = target.name
+                _boundary_initialization_stage(f"archive:docking:{key}")
 
         script = parsed.get("script_file")
         if isinstance(script, str):
@@ -310,7 +375,8 @@ class RunStore:
                             require_executable=referenced.suffix.lower() != ".sif",
                         )
                         os.chmod(target, 0o500)
-                        command[0] = str(target)
+                        command[0] = target.name
+                        _boundary_initialization_stage("archive:docking:script_file")
                     else:
                         dependency = _external_file_dependency(
                             referenced, role="docking_config:script_file",
@@ -349,7 +415,8 @@ class RunStore:
                     continue
                 target = inputs / f"docking-arg-{index}{referenced.suffix}"
                 _copy_regular(referenced, target)
-                program_args[key] = str(target)
+                program_args[key] = target.name
+                _boundary_initialization_stage(f"archive:docking:program_arg:{key}")
 
         if backend == "server":
             if parsed.get("server_cwd") not in (None, ""):
@@ -375,7 +442,10 @@ class RunStore:
                     target = inputs / f"docking-server-input-{counter[0]}{referenced.suffix}"
                     counter[0] += 1
                     _copy_regular(referenced, target)
-                    return str(target)
+                    _boundary_initialization_stage(
+                        f"archive:docking:server_input:{counter[0] - 1}"
+                    )
+                    return target.name
                 if candidate.is_absolute():
                     raise ConfigurationError(f"server docking dependency does not exist: {referenced}")
                 return value

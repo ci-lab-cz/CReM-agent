@@ -75,8 +75,19 @@ are stored as dependency provenance. External executables/SIF files must be
 administrator-controlled and non-group/other-writable, and their hashes are
 reverified before real docking. OCI image references must contain an explicit
 `@sha256:` digest. Thus a later `PATH` change or replacement of an external file
-cannot silently change the run. Failed initialization removes only the newly
-created run directory.
+cannot silently change the run.
+
+Run creation is atomic. The service holds an exclusive initialization lock and
+builds the complete run under a hidden sibling `.init-<run-id>-*` directory.
+Run-owned references in SQLite are relative to the run root, and references in
+the archived docking YAML are relative to that YAML; external pinned
+dependencies alone retain absolute paths. Relative path resolution rejects
+absolute paths, traversal, and symlink escape. After metadata, inputs, protocol,
+and optional seeds validate, SQLite is checkpointed and closed, files and
+directories are synced, and the whole directory is atomically renamed to the
+public run ID. Hidden initialization directories are not valid run IDs. A
+crash-released lock can be reclaimed, abandoned staging is removed, and any
+ordinary failure leaves the final run path nonexistent and retryable.
 
 Initialization also writes a canonical, hashed docking-protocol manifest into
 that run's authoritative database. The manifest freezes the complete archived

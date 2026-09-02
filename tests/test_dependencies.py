@@ -7,7 +7,7 @@ from crem_agent.service import AgentService, _resolve_score_direction, initializ
 from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError
 from crem_agent.repository import RunRepository
-from crem_agent.util import dependency_provenance
+from crem_agent.util import dependency_provenance, file_sha256
 
 
 def test_prolif_is_installed_from_requested_master_commit():
@@ -36,11 +36,14 @@ def test_initialization_persists_external_dependency_records(tmp_path, monkeypat
     crem_db = tmp_path / "crem.db"
     crem_db.write_bytes(b"test-only")
     output = tmp_path / "run.db"
+    executable = tmp_path / "gnina"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o500)
     dependency = {
         "role": "docking_config:script_file",
         "dependency_kind": "EXECUTABLE",
-        "resolved_reference": "/opt/bin/gnina",
-        "sha256": "a" * 64,
+        "resolved_reference": str(executable),
+        "sha256": file_sha256(executable),
         "version": "gnina 1.3",
         "metadata": {"owner_uid": 0},
     }
