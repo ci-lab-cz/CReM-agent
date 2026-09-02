@@ -102,6 +102,7 @@ class AutonomousConfig:
     claude_executable: Path | None = None
     db_path: Path | None = None
     local_dev: bool = False
+    effort: str | None = None
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.run_id):
@@ -110,6 +111,13 @@ class AutonomousConfig:
             raise ConfigurationError("model must be a non-empty string of at most 128 characters")
         if self.agent not in ("codex", "claude"):
             raise ConfigurationError("agent must be codex or claude")
+        valid_efforts = {
+            "claude": ("low", "medium", "high", "xhigh", "max"),
+            "codex": ("minimal", "low", "medium", "high", "xhigh"),
+        }
+        if self.effort is not None and self.effort not in valid_efforts[self.agent]:
+            allowed = ", ".join(valid_efforts[self.agent])
+            raise ConfigurationError(f"effort for {self.agent} must be one of: {allowed}")
         if self.db_path is not None and not self.local_dev:
             raise ConfigurationError("direct database mode requires explicit local_dev acknowledgement")
         if self.local_dev and self.db_path is None:
@@ -256,7 +264,8 @@ def _authoritative_target(config: AutonomousConfig) -> dict[str, str]:
 def _load_state(path: Path, config: AutonomousConfig) -> dict:
     target = _authoritative_target(config)
     if not path.exists():
-        return {"run_id": config.run_id, "agent": config.agent, "model": config.model, "session_id": None,
+        return {"run_id": config.run_id, "agent": config.agent, "model": config.model, "effort": config.effort,
+                "session_id": None,
                 **target, "turn_count": 0, "created_at": utcnow()}
     try:
         value = json.loads(path.read_text())
@@ -282,6 +291,13 @@ def _load_state(path: Path, config: AutonomousConfig) -> dict:
         raise ConfigurationError("requested model differs from the persisted agent session")
     if config.model is None:
         value["model"] = stored_model
+    stored_effort = value.get("effort")
+    if config.effort is not None and stored_effort not in (None, config.effort):
+        raise ConfigurationError("requested effort differs from the persisted agent session")
+    if config.effort is None:
+        value["effort"] = stored_effort
+    else:
+        value["effort"] = config.effort
     return value
 
 
@@ -415,6 +431,8 @@ not enforce them in this mode.
         ]
         model = state.get("model") or self.config.model
         model_args = ["--model", model] if model else []
+        effort = state.get("effort") or self.config.effort
+        effort_args = ["--config", f'model_reasoning_effort="{effort}"'] if effort else []
         last_message = str(self.workspace / "last-agent-message.txt")
         if state.get("session_id"):
             writable_roots = json.dumps([str(directory) for directory in writable_dirs])
@@ -423,10 +441,10 @@ not enforce them in this mode.
                 "--config", 'approval_policy="never"',
                 "--config", f"sandbox_workspace_write.writable_roots={writable_roots}",
             ]
-            return [str(self.agent_executable), "exec", "resume", *common, *model_args, *resume_access,
+            return [str(self.agent_executable), "exec", "resume", *common, *model_args, *effort_args, *resume_access,
                     "--output-last-message", last_message, state["session_id"], "-"]
         return [
-            str(self.agent_executable), "exec", *common, "--color", "never", *model_args,
+            str(self.agent_executable), "exec", *common, "--color", "never", *model_args, *effort_args,
             *access,
             "--output-last-message", last_message, "-",
         ]
@@ -434,11 +452,13 @@ not enforce them in this mode.
     def _claude_command(self, state: dict) -> list[str]:
         model = state.get("model") or self.config.model
         model_args = ["--model", model] if model else []
+        effort = state.get("effort") or self.config.effort
+        effort_args = ["--effort", effort] if effort else []
         command = [
             str(self.agent_executable), "--print", "--output-format", "stream-json", "--verbose",
             "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--dangerously-skip-permissions", "--add-dir", str(self.config.analysis_prefix.resolve()),
-            *model_args,
+            *model_args, *effort_args,
         ]
         if state.get("session_id"):
             command.extend(("--resume", state["session_id"]))

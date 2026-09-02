@@ -7,7 +7,7 @@ import pytest
 
 from crem_agent.autonomous import (
     AutonomousConfig, AutonomousRunner, _child_environment, _contract,
-    _sanitize_event, _session_id_from_event, local_run_id,
+    _load_state, _sanitize_event, _session_id_from_event, local_run_id,
 )
 from crem_agent.cli import main as cli_main
 from crem_agent.errors import ConfigurationError, StateError
@@ -259,18 +259,38 @@ def test_claude_command_is_noninteractive_pinned_and_resumable(tmp_path, monkeyp
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
     runner = AutonomousRunner(AutonomousConfig(
-        run_id="run-1", agent="claude", model="sonnet", workspace=tmp_path / "workspace",
+        run_id="run-1", agent="claude", model="sonnet", effort="low", workspace=tmp_path / "workspace",
         analysis_prefix=prefix, claude_executable=claude,
     ))
-    initial = runner._command({"model": "sonnet", "session_id": None})
+    initial = runner._command({"model": "sonnet", "effort": "low", "session_id": None})
     assert initial[0] == str(claude.resolve())
     assert "--print" in initial and "stream-json" in initial and "--safe-mode" in initial
     assert initial[initial.index("--model") + 1] == "sonnet"
+    assert initial[initial.index("--effort") + 1] == "low"
     assert "--resume" not in initial
 
     session_id = "0199aabb-1234-5678-9abc-0123456789ab"
-    resumed = runner._command({"model": "sonnet", "session_id": session_id})
+    resumed = runner._command({"model": "sonnet", "effort": "low", "session_id": session_id})
     assert resumed[resumed.index("--resume") + 1] == session_id
+    assert resumed[resumed.index("--effort") + 1] == "low"
+
+
+def test_autonomous_config_rejects_provider_unsupported_effort(tmp_path):
+    prefix, _codex, _client = _environment(tmp_path)
+    with pytest.raises(ConfigurationError, match="effort for codex"):
+        AutonomousConfig(run_id="run-1", agent="codex", effort="max", analysis_prefix=prefix).validate()
+
+
+def test_resumed_session_preserves_effort_and_rejects_changes(tmp_path):
+    state_path = tmp_path / "orchestrator.json"
+    state_path.write_text(json.dumps({
+        "run_id": "run-1", "agent": "claude", "model": "sonnet", "effort": "low",
+        "session_id": None,
+    }))
+    inherited = _load_state(state_path, AutonomousConfig(run_id="run-1", agent="claude"))
+    assert inherited["effort"] == "low"
+    with pytest.raises(ConfigurationError, match="requested effort differs"):
+        _load_state(state_path, AutonomousConfig(run_id="run-1", agent="claude", effort="high"))
 
 
 def test_runner_rejects_agent_provider_mismatch(tmp_path, monkeypatch):
@@ -301,7 +321,7 @@ def test_local_autonomous_mode_uses_typed_direct_cli_and_service(tmp_path, monke
     monkeypatch.setattr("crem_agent.autonomous.dispatch_tool",
                         lambda actual, tool, params: calls.append((actual, tool, params)) or {"ok": True})
     runner = AutonomousRunner(AutonomousConfig(
-        run_id=local_run_id(database), agent="codex", model="gpt-test",
+        run_id=local_run_id(database), agent="codex", model="gpt-test", effort="low",
         workspace=tmp_path / "workspace", analysis_prefix=prefix,
         codex_executable=codex, db_path=database, local_dev=True,
     ))
@@ -314,16 +334,20 @@ def test_local_autonomous_mode_uses_typed_direct_cli_and_service(tmp_path, monke
     contract = runner._write_contract()
     assert "Advisory same-user execution boundary" in contract
     assert "operating system does\nnot enforce" in contract
-    command = runner._command({"model": "gpt-test", "session_id": None})
+    command = runner._command({"model": "gpt-test", "effort": "low", "session_id": None})
     assert "--approve-for-me" in command
     assert "--sandbox" not in command
+    configs = [command[index + 1] for index, value in enumerate(command) if value == "--config"]
+    assert 'model_reasoning_effort="low"' in configs
     allowed = [command[index + 1] for index, value in enumerate(command) if value == "--add-dir"]
     assert str(database.parent) in allowed
-    resumed = runner._command({"model": "gpt-test", "session_id": "0199aabb-1234-5678-9abc-0123456789ab"})
+    resumed = runner._command({"model": "gpt-test", "effort": "low",
+                               "session_id": "0199aabb-1234-5678-9abc-0123456789ab"})
     assert "--add-dir" not in resumed and "--approve-for-me" not in resumed
     configs = [resumed[index + 1] for index, value in enumerate(resumed) if value == "--config"]
     assert 'sandbox_mode="workspace-write"' in configs
     assert 'approval_policy="never"' in configs
+    assert 'model_reasoning_effort="low"' in configs
     roots = next(value for value in configs if value.startswith("sandbox_workspace_write.writable_roots="))
     assert str(database.parent) in roots and str(prefix) in roots
 
@@ -338,12 +362,13 @@ def test_run_cli_builds_autonomous_configuration(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr("crem_agent.cli._run_autonomous", fake)
     assert cli_main([
-        "run", "--run", "run-1", "--agent", "claude", "--model", "sonnet",
+        "run", "--run", "run-1", "--agent", "claude", "--model", "sonnet", "--effort", "low",
         "--analysis-prefix", str(prefix), "--workspace", str(tmp_path / "work"),
     ]) == 0
     assert captured["config"].run_id == "run-1"
     assert captured["config"].agent == "claude"
     assert captured["config"].model == "sonnet"
+    assert captured["config"].effort == "low"
     assert json.loads(capsys.readouterr().out)["result"]["status"] == "terminal"
 
 

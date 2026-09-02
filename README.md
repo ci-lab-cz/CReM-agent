@@ -58,7 +58,8 @@ crem-agent run \
   --run abc123 \
   --socket /run/crem-agent/agent.sock \
   --agent codex \
-  --model gpt-5.4-mini
+  --model gpt-5.4-mini \
+  --effort low
 ```
 
 Or use a Claude.ai subscription (API/Bedrock/Vertex/Foundry authentication is rejected):
@@ -70,7 +71,8 @@ crem-agent run \
   --run abc123 \
   --socket /run/crem-agent/agent.sock \
   --agent claude \
-  --model sonnet
+  --model sonnet \
+  --effort low
 ```
 
 This is the single command that starts the molecular-search agent after trusted run
@@ -82,6 +84,10 @@ the exact command after interruption resumes the persisted thread and reconstruc
 strategy from authoritative run state. `--workspace` can select another agent-writable
 location. `--analysis-prefix` defaults to the active Python environment and must be
 writable; the agent may install arbitrary scientific packages there.
+
+Both providers accept `--effort`, which is stored with the autonomous session and cannot
+be changed when that session is resumed. Codex accepts `minimal|low|medium|high|xhigh`;
+Claude accepts `low|medium|high|xhigh|max`.
 
 The launcher requires ChatGPT or Claude.ai subscription authentication, uses no hosted-LLM SDK,
 does not accept API credentials, and gives the agent an allowlisted child environment.

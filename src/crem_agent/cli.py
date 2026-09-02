@@ -66,6 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--agent", choices=("codex", "claude"), default="codex",
                      help="subscription CLI used as the molecular-search policy")
     run.add_argument("--model", help="exact provider model identifier; preserved across resume")
+    run.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"),
+                     help="provider reasoning effort; validated per agent and preserved across resume")
     run.add_argument("--workspace", type=Path,
                      help="writable analysis workspace (default: XDG state directory)")
     run.add_argument("--analysis-prefix", type=Path, default=Path(sys.prefix),
@@ -141,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise CLIError("InvalidArguments", "--local-dev may only be used with --db")
             result = _run_autonomous(AutonomousConfig(
                 run_id=args.run_id or local_run_id(args.db), socket_path=args.socket,
-                agent=args.agent, model=args.model, db_path=args.db, local_dev=args.local_dev,
+                agent=args.agent, model=args.model, effort=args.effort, db_path=args.db, local_dev=args.local_dev,
                 workspace=args.workspace, analysis_prefix=args.analysis_prefix,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
