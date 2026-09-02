@@ -27,7 +27,7 @@ from .util import (acquire_initialization_lock, canonical_json,
                    environment_inventory, file_sha256, finalize_sqlite,
                    file_identity, fsync_directory, git_commit, relative_run_path,
                    release_initialization_lock, resolve_run_path,
-                   source_tree_sha256, stable_child_seed, utcnow)
+                   sanitize_provenance, source_tree_sha256, stable_child_seed, utcnow)
 
 
 _DOCKING_DEPENDENCIES = ("rdkit", "easydock", "meeko", "vina", "gemmi")
@@ -847,8 +847,12 @@ class AgentService:
                     or not isinstance(package.get("version"), (str, type(None)))):
                 raise ConfigurationError("each environment package requires a name and optional string version")
         try:
-            packages_json = json.dumps(packages, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            provenance_json = json.dumps(provenance, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            packages_json = json.dumps(
+                sanitize_provenance(packages), sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+            provenance_json = json.dumps(
+                sanitize_provenance(provenance), sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(f"environment snapshot contains invalid JSON: {exc}") from exc
         if len(packages_json.encode()) + len(provenance_json.encode()) > 2_000_000:
@@ -937,10 +941,12 @@ class AgentService:
                 json.dumps(value, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(f"custom analysis contains invalid JSON: {exc}") from exc
-        encoded = [canonical_json(parameters), canonical_json(result), canonical_json(provenance), canonical_json(artifacts)]
+        sanitized_provenance = sanitize_provenance(provenance)
+        encoded = [canonical_json(parameters), canonical_json(result),
+                   canonical_json(sanitized_provenance), canonical_json(artifacts)]
         if sum(len(value.encode("utf-8")) for value in encoded) > 1_000_000:
             raise ConfigurationError("custom-analysis JSON exceeds the 1,000,000-byte limit")
-        packages = provenance.get("packages", [])
+        packages = sanitized_provenance.get("packages", [])
         if not isinstance(packages, list) or len(packages) > 500:
             raise ConfigurationError("provenance packages must be a list of at most 500 entries")
         for package in packages:
@@ -950,7 +956,7 @@ class AgentService:
                         and (not isinstance(package["version"], str) or len(package["version"]) > 256))):
                 raise ConfigurationError("each provenance package requires a bounded name and optional string version")
         for field in ("script_sha256", "artifact_sha256"):
-            value = provenance.get(field)
+            value = sanitized_provenance.get(field)
             if value is not None and (not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None):
                 raise ConfigurationError(f"{field} must be a lowercase SHA-256 digest")
         with connect(self.db_path) as conn:

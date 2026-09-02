@@ -77,7 +77,9 @@ The interface includes:
 - environment audit: `record_service_environment_snapshot` records the pinned deterministic service;
   the compatibility alias `record_environment_snapshot` has the same service-only meaning.
   `record_analysis_environment` records agent-submitted package/provenance data for the writable
-  analysis environment.
+  analysis environment. Dependency provenance is sanitized before output or persistence: URL
+  user information, queries/fragments, credential fields, and identifying local paths are removed
+  while package versions, remote repository paths, requested revisions, and commit IDs are retained.
 
 Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-user development/tests only. A production search agent receives neither repository access nor an authoritative DB path and must use the socket tools. Candidate insertion remains internal and goes through `AgentService.submit_for_docking`, which enforces server-token replay and provenance validation.
 

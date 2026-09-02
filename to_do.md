@@ -29,25 +29,6 @@ affect throughput. Benchmark representative batch sizes and backends.
 budgets; GPU backends; and an assertion that the computed allocation never
 oversubscribes.
 
-### 4b. Sanitize dependency provenance before storing it
-
-**Problem:** `dependency_provenance()` and `environment_inventory()` persist raw PEP
-610 `direct_url.json` content. Git/package URLs can contain embedded usernames,
-passwords, access tokens, signed query parameters, or sensitive local paths. This
-conflicts with the requirement never to capture credentials in metadata or snapshots.
-
-**Minimal fix:** Normalize provenance through one sanitizer that strips URL userinfo,
-sensitive query/fragment fields, and other credential patterns before any DB write or
-CLI output. Retain package name, version, VCS type, requested revision, and commit ID.
-
-**Risks/tradeoffs:** Do not redact the commit hash or enough origin information to make
-the ProLIF-master check meaningless. Local paths may be scientifically relevant but
-should be explicitly classified and optionally hashed.
-
-**Validation:** Fixtures for HTTPS tokens, SSH URLs, signed queries, local editable
-installs, malformed `direct_url.json`, and the real ProLIF master metadata. Assert the
-database and CLI output contain none of the injected secrets.
-
 ## P1 — correctness and restart work
 
 ### 6. Restore archived docking inputs instead of requiring original paths

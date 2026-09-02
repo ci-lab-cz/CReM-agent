@@ -5,12 +5,14 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit, urlunsplit
 
 from .errors import ConfigurationError, StateError
 
@@ -197,14 +199,96 @@ def dependency_versions(names=("crem", "rdkit", "easydock", "prolif", "MDAnalysi
     return out
 
 
+_SENSITIVE_PROVENANCE_KEY = re.compile(
+    r"(?:^|[_-])(?:access|auth|authorization|credential|key|pass|password|private|secret|"
+    r"signature|sig|token|jwt)(?:$|[_-])|^(?:x-amz|x-goog)-",
+    re.IGNORECASE,
+)
+_SCP_STYLE_URL = re.compile(r"^[^/@\s]+@([^:/\s]+):(.+)\Z")
+
+
+def _path_fingerprint(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _is_sensitive_provenance_key(key: str) -> bool:
+    if _SENSITIVE_PROVENANCE_KEY.search(key):
+        return True
+    collapsed = re.sub(r"[^a-z0-9]", "", key.lower())
+    return any(marker in collapsed for marker in (
+        "accesstoken", "accesskey", "apikey", "authorization", "bearertoken",
+        "clientsecret", "credential", "jwt", "password", "passwd", "privatekey",
+        "signature",
+    ))
+
+
+def _sanitize_provenance_string(value: str) -> str:
+    if "://" in value:
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme.lower() == "file":
+                return f"local-file-sha256:{_path_fingerprint(value)}"
+            hostname = parsed.hostname
+            if hostname is None:
+                return value
+            host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            netloc = f"{host}:{port}" if port is not None else host
+            # Do not retain even query keys: malformed signed URLs can put secret data there.
+            query = "redacted_query=1" if parsed.query else ""
+            return urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
+        except (TypeError, ValueError):
+            return f"redacted-string-sha256:{_path_fingerprint(value)}"
+    scp = _SCP_STYLE_URL.fullmatch(value)
+    if scp:
+        return f"ssh://{scp.group(1)}/{scp.group(2).lstrip('/')}"
+    if Path(value).is_absolute() or PureWindowsPath(value).is_absolute():
+        return f"local-path-sha256:{_path_fingerprint(value)}"
+    return value
+
+
+def sanitize_provenance(value):
+    """Remove credentials and identifying local paths from JSON-like provenance."""
+    if isinstance(value, dict):
+        output = {}
+        for key, item in value.items():
+            if isinstance(key, str) and _is_sensitive_provenance_key(key):
+                output[key] = "REDACTED"
+            else:
+                output[key] = sanitize_provenance(item)
+        return output
+    if isinstance(value, list):
+        return [sanitize_provenance(item) for item in value]
+    if isinstance(value, tuple):
+        return [sanitize_provenance(item) for item in value]
+    if isinstance(value, str):
+        return _sanitize_provenance_string(value)
+    return value
+
+
+def _parse_direct_url(raw: str | None) -> dict | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        return {"unparseable": True}
+    return sanitize_provenance(parsed)
+
+
 def dependency_provenance(names=("crem", "rdkit", "easydock", "prolif", "MDAnalysis")) -> dict[str, dict | None]:
     """Return PEP 610 VCS/local provenance, including an exact commit for branch installs."""
     out = {}
     for name in names:
         try:
             raw = importlib.metadata.distribution(name).read_text("direct_url.json")
-            out[name] = json.loads(raw) if raw else None
-        except (importlib.metadata.PackageNotFoundError, json.JSONDecodeError):
+            out[name] = _parse_direct_url(raw)
+        except importlib.metadata.PackageNotFoundError:
             out[name] = None
     return out
 
@@ -215,10 +299,7 @@ def environment_inventory() -> list[dict]:
     for dist in importlib.metadata.distributions():
         name = dist.metadata.get("Name") or "UNKNOWN"
         raw = dist.read_text("direct_url.json")
-        try:
-            direct_url = json.loads(raw) if raw else None
-        except json.JSONDecodeError:
-            direct_url = {"unparseable": raw}
+        direct_url = _parse_direct_url(raw)
         output.append({"name": name, "version": dist.version, "direct_url": direct_url})
     return sorted(output, key=lambda item: item["name"].lower())
 

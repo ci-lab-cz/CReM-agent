@@ -1795,6 +1795,10 @@ Requirements:
 * The search policy must run only through the user's interactive Codex/Claude subscription session interacting with the local deterministic tool layer.
 * Do not call OpenAI, Anthropic, or other hosted LLM APIs. Do not add LLM SDK/API dependencies, accept API tokens/keys in the CLI or configuration, or read API-credential environment variables.
 * The repository must remain usable without any OpenAI/Anthropic API billing account or API credential. Subscription-session authentication remains outside this repository and must not be captured in logs, metadata, snapshots, or environment inventories.
+* Sanitize automatically collected and agent-submitted dependency provenance before
+  output or persistence. Remove URL user information, query/fragment secrets,
+  credential-valued fields, and identifying local paths without removing package
+  versions, requested VCS revisions, or exact commit IDs.
 
 ---
 ## CPU and parallelization control
