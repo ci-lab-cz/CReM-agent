@@ -6,7 +6,7 @@ import pytest
 
 from crem_agent.config import RunConfig
 from crem_agent.crem_adapter import CReMDatabase
-from crem_agent.docking import EasyDockAdapter, dock_pending
+from crem_agent.docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
 from crem_agent.errors import ChemistryError, ConfigurationError, StateError
 from crem_agent.schema import connect, migrate
 from crem_agent.service import AgentService
@@ -135,7 +135,7 @@ def test_migration_preserves_existing_failed_status(tmp_path):
         assert conn.execute("SELECT docking_status FROM mols WHERE id='x'").fetchone()[0] == "FAILED"
 
 
-def test_streamed_results_survive_later_interruption(repo):
+def test_streamed_results_survive_later_interruption(repo, monkeypatch):
     add_seed(repo); repo.start_iteration()
     first = add_candidate(repo, 1, "CCCO")
     second = add_candidate(repo, 1, "CCCCO")
@@ -150,6 +150,62 @@ def test_streamed_results_survive_later_interruption(repo):
     assert repo.molecule(first)["molecule"]["docking_status"] == "SUCCESS"
     assert repo.molecule(first)["molecule"]["pose_available"] == 0
     assert repo.molecule(second)["molecule"]["docking_status"] == "PENDING"
+    with connect(repo.path, readonly=True) as conn:
+        counts = conn.execute(
+            """SELECT number_docking_successful,number_docking_failed
+               FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (1, 0)
+
+    # Resume repairs counters from mols, including databases written by the
+    # earlier additive implementation. The fixture uses a placeholder DB hash.
+    with connect(repo.path) as conn:
+        conn.execute(
+            """UPDATE agent_iterations SET number_docking_successful=77,
+               number_docking_failed=77 WHERE iteration_id=1"""
+        )
+    monkeypatch.setattr(AgentService, "_verify_current_inputs", lambda self: None)
+    AgentService.resume(repo.path)
+    with connect(repo.path, readonly=True) as conn:
+        counts = conn.execute(
+            """SELECT number_docking_successful,number_docking_failed
+               FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (1, 0)
+
+    class SecondInterruption:
+        def dock(self, db_path, mol_ids, allocation):
+            yield mol_ids[0], None, "molecule failed", False
+            raise RuntimeError("worker pool died again")
+
+    with pytest.raises(RuntimeError, match="died again"):
+        dock_pending(repo, 1, 8, "qvina", SecondInterruption())
+    with connect(repo.path, readonly=True) as conn:
+        counts = conn.execute(
+            """SELECT number_docking_successful,number_docking_failed
+               FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (1, 1)
+    assert repo.molecule(second)["molecule"]["docking_status"] == "FAILED"
+
+    # A no-pending retry is a no-op and cannot add the terminal rows again.
+    dock_pending(repo, 1, 8, "qvina", FakeDockingAdapter())
+    with connect(repo.path) as conn:
+        conn.execute(
+            """UPDATE agent_iterations SET number_docking_successful=99,
+               number_docking_failed=99 WHERE iteration_id=1"""
+        )
+    service = AgentService(repo.path)
+    inspected = service.inspect_run_state()["latest_iteration"]
+    assert (inspected["number_docking_successful"], inspected["number_docking_failed"]) == (1, 1)
+    service.finish_iteration(1, observation="recovered", conclusion="complete",
+                             ranking_method=None, state={"phase": "done"})
+    with connect(repo.path, readonly=True) as conn:
+        counts = conn.execute(
+            """SELECT number_docking_successful,number_docking_failed
+               FROM agent_iterations WHERE iteration_id=1"""
+        ).fetchone()
+    assert tuple(counts) == (1, 1)
 
 
 def test_min_freq_is_agent_controlled_without_duplicate_keyword(monkeypatch):

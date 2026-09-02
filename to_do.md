@@ -29,26 +29,6 @@ affect throughput. Benchmark representative batch sizes and backends.
 budgets; GPU backends; and an assertion that the computed allocation never
 oversubscribes.
 
-### 3. Make docking iteration counters interruption-safe and idempotent
-
-**Problem:** Molecule results are persisted as they arrive, but
-`number_docking_successful` and `number_docking_failed` are incremented only after the
-entire adapter loop finishes. If docking raises after some completed molecules, their
-rows are correct but the iteration counters remain stale. Retrying can then produce
-statistics that disagree with `mols`.
-
-**Minimal fix:** Treat `mols` as authoritative. Recompute the two counters from terminal
-rows for the iteration after each persisted result or whenever state is inspected or
-the iteration is finished. Avoid additive batch-local updates.
-
-**Risks/tradeoffs:** Per-result aggregate queries add small SQLite overhead. A single
-indexed count or a final reconciliation plus exception-path reconciliation should be
-benchmarked.
-
-**Validation:** Interrupt after N of M successes/failures, resume, interrupt again,
-finish, and verify counters exactly equal persisted terminal rows without double
-counting.
-
 ### 4. Do not swallow external docking interruption
 
 **Problem:** `EasyDockAdapter.dock()` catches `KeyboardInterrupt` and `SystemExit`,
@@ -568,6 +548,8 @@ one matching provenance action.
   tracked in item 10a.
 - Docking score presence defines success even when pose conversion is unavailable.
 - Docking results are persisted as EasyDock yields them.
+- Iteration docking success/failure counters are exact derived caches of authoritative
+  `mols` states and remain idempotent across repeated interruption and resume.
 - Site choice, product choice, stereochemistry, fragments, ranking, and analysis policy
   are agent-owned; built-in analysis is optional.
 - Transformation-step and generated-candidate statistics are separate, and duplicate

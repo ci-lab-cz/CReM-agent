@@ -199,13 +199,4 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
             failures += 1
         else:
             successes += 1
-    if iteration != 0:
-        with connect(repo.path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            repo._require_active_run(conn)
-            conn.execute(
-                """UPDATE agent_iterations SET number_docking_successful=number_docking_successful+?,
-                   number_docking_failed=number_docking_failed+? WHERE iteration_id=?""",
-                (successes, failures, iteration),
-            )
     return {"allocation": allocation.__dict__, "successful": successes, "failed": failures, "pending_transient": transient}

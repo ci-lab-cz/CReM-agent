@@ -288,6 +288,7 @@ class AgentService:
                 raise ConfigurationError("CReM DB hash differs from the initialized run")
             if canonical_json(_protonation_config(expected.protonation)) != service.metadata["protonation_config"]:
                 raise ConfigurationError("protonation program/container or container hash differs from the initialized run")
+        service.repo._reconcile_all_iteration_docking_counts()
         return service
 
     def _verify_current_inputs(self) -> None:
@@ -361,6 +362,11 @@ class AgentService:
             seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
             docked_seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
             iteration = conn.execute("SELECT * FROM agent_iterations ORDER BY iteration_id DESC LIMIT 1").fetchone()
+            iteration_state = dict(iteration) if iteration else None
+            if iteration_state is not None:
+                counts = self.repo._iteration_docking_counts(conn, iteration_state["iteration_id"])
+                iteration_state["number_docking_successful"] = counts["successful"]
+                iteration_state["number_docking_failed"] = counts["failed"]
             snapshot = conn.execute("SELECT * FROM agent_state_snapshots ORDER BY iteration_id DESC LIMIT 1").fetchone()
             failures = conn.execute("SELECT COUNT(*) FROM mols WHERE docking_status='FAILED'").fetchone()[0]
             stop_reason = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
@@ -369,7 +375,7 @@ class AgentService:
             ).fetchone()
         return {
             "seeds": seeds, "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),
-            "latest_iteration": dict(iteration) if iteration else None,
+            "latest_iteration": iteration_state,
             "latest_state_snapshot": dict(snapshot) if snapshot else None,
             "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
             "top_status": self.top_status(), "stopped": stop_reason is not None,
@@ -786,6 +792,7 @@ class AgentService:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
             self.repo._require_open_iteration(conn, iteration)
+            self.repo._reconcile_iteration_docking_counts(conn, iteration)
             before = conn.execute("SELECT success_count_before FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
             if before is None:
                 raise StateError(f"unknown iteration: {iteration}")
@@ -850,6 +857,11 @@ class AgentService:
                 raise StateError("BUDGET_EXHAUSTED is invalid while successful-docking budget remains")
             summary = self.summary()
             now = utcnow()
+            for row in conn.execute(
+                """SELECT iteration_id FROM agent_iterations
+                   WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')"""
+            ):
+                self.repo._reconcile_iteration_docking_counts(conn, row[0])
             conn.execute(
                 """UPDATE agent_iterations SET status='ABORTED',end_time=?,
                    iteration_conclusion=? WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')""",

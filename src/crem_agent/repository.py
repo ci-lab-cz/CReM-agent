@@ -289,6 +289,41 @@ class RunRepository:
         with connect(self.path, readonly=True) as conn:
             return [dict(r) for r in conn.execute(sql, args)]
 
+    @staticmethod
+    def _iteration_docking_counts(conn: sqlite3.Connection, iteration: int) -> dict[str, int]:
+        row = conn.execute(
+            """SELECT COALESCE(SUM(CASE WHEN docking_status='SUCCESS' THEN 1 ELSE 0 END),0) AS successful,
+                      COALESCE(SUM(CASE WHEN docking_status='FAILED' THEN 1 ELSE 0 END),0) AS failed
+               FROM mols WHERE iteration=? AND parent_id IS NOT NULL""",
+            (iteration,),
+        ).fetchone()
+        return {"successful": int(row[0]), "failed": int(row[1])}
+
+    @classmethod
+    def _reconcile_iteration_docking_counts(cls, conn: sqlite3.Connection,
+                                            iteration: int) -> dict[str, int]:
+        counts = cls._iteration_docking_counts(conn, iteration)
+        changed = conn.execute(
+            """UPDATE agent_iterations SET number_docking_successful=?,number_docking_failed=?
+               WHERE iteration_id=?""",
+            (counts["successful"], counts["failed"], iteration),
+        ).rowcount
+        if not changed:
+            raise StateError(f"unknown iteration: {iteration}")
+        return counts
+
+    def _reconcile_all_iteration_docking_counts(self) -> dict[int, dict[str, int]]:
+        """Repair derived docking counters from authoritative molecule rows."""
+        with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            iterations = [row[0] for row in conn.execute(
+                "SELECT iteration_id FROM agent_iterations ORDER BY iteration_id"
+            )]
+            return {
+                iteration: self._reconcile_iteration_docking_counts(conn, iteration)
+                for iteration in iterations
+            }
+
     def set_docking_result(self, mol_id: str, result: dict | None, error: str | None = None, transient: bool = False) -> None:
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -325,6 +360,8 @@ class RunRepository:
                 if parent_score and parent_score[0] is not None:
                     delta = optimization_score(result["docking_score"], direction) - optimization_score(parent_score[0], direction)
                 conn.execute("UPDATE agent_actions SET docking_outcome='SUCCESS',score_change=? WHERE final_mol_id=?", (delta, mol_id))
+            if row[1] != 0:
+                self._reconcile_iteration_docking_counts(conn, row[1])
             conn.commit()
 
     @staticmethod
