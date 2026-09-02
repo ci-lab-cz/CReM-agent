@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--docking-config", type=Path)
     init.add_argument("--receptor", type=Path)
     init.add_argument("--protonation")
+    init.add_argument("--agent-provider", choices=("codex", "claude"), default="codex")
     init.add_argument("--agent-model")
     init.add_argument("--seed", type=int)
     init.add_argument("--max-successful-dockings", type=int, default=1000)
@@ -53,11 +54,13 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--compatible-query-timeout-seconds", type=float, default=120.0)
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     init.add_argument("--input-seeds", type=Path)
-    run = sub.add_parser("run", help="start or resume the subscription-authenticated autonomous Codex policy")
+    run = sub.add_parser("run", help="start or resume a subscription-authenticated Codex/Claude policy")
     run.add_argument("--run", required=True, dest="run_id",
                      help="production run ID resolved by the isolated service")
     run.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
-    run.add_argument("--model", help="exact Codex model identifier; preserved across resume")
+    run.add_argument("--agent", choices=("codex", "claude"), default="codex",
+                     help="subscription CLI used as the molecular-search policy")
+    run.add_argument("--model", help="exact provider model identifier; preserved across resume")
     run.add_argument("--workspace", type=Path,
                      help="writable analysis workspace (default: XDG state directory)")
     run.add_argument("--analysis-prefix", type=Path, default=Path(sys.prefix),
@@ -125,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             result = _initialize(config, input_seeds)
         elif args.command == "run":
             result = _run_autonomous(AutonomousConfig(
-                run_id=args.run_id, socket_path=args.socket, model=args.model,
+                run_id=args.run_id, socket_path=args.socket, agent=args.agent, model=args.model,
                 workspace=args.workspace, analysis_prefix=args.analysis_prefix,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,

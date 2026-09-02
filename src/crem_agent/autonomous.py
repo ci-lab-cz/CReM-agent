@@ -90,10 +90,12 @@ _TOOL_NOTES = {
 class AutonomousConfig:
     run_id: str
     socket_path: Path = DEFAULT_SOCKET
+    agent: str = "codex"
     model: str | None = None
     workspace: Path | None = None
     analysis_prefix: Path = Path(sys.prefix)
     codex_executable: Path | None = None
+    claude_executable: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
 
@@ -102,6 +104,8 @@ class AutonomousConfig:
             raise ConfigurationError("run must be a simple 1..128 character run ID")
         if self.model is not None and (not self.model.strip() or len(self.model) > 128):
             raise ConfigurationError("model must be a non-empty string of at most 128 characters")
+        if self.agent not in ("codex", "claude"):
+            raise ConfigurationError("agent must be codex or claude")
         if self.max_agent_turns < 0:
             raise ConfigurationError("max_agent_turns must be non-negative (0 means until terminal)")
         if self.max_stalled_turns <= 0:
@@ -162,7 +166,7 @@ def _sanitize_event(value):
     return value
 
 
-def _contract(run_id: str, call_prefix: str, analysis_prefix: Path) -> str:
+def _contract(run_id: str, call_prefix: str, analysis_prefix: Path, agent_name: str = "Codex") -> str:
     return f"""# Autonomous CReM scientific-agent contract
 
 You are the sole molecular-search policy for authoritative run `{run_id}`. Continue until
@@ -211,7 +215,7 @@ when an iteration is finalized. Persist reasoning needed to resume; conversation
 memory is not authoritative. Dock initial seeds explicitly before iteration 1. Respect
 the successful-docking budget and fixed docking protocol.
 
-Do not end this Codex turn while the run remains active. If the budget is exhausted,
+Do not end this {agent_name} turn while the run remains active. If the budget is exhausted,
 finalize the open iteration as appropriate and call `stop_run` with
 `BUDGET_EXHAUSTED`. If you decide no useful strategy remains, call `stop_run` with
 `NO_VALID_ACTIONS` and a precise, non-global claim. Use `AGENT_STOP` only for your own
@@ -238,7 +242,7 @@ def _atomic_json(path: Path, value: dict) -> None:
 def _load_state(path: Path, config: AutonomousConfig) -> dict:
     socket_path = str(config.socket_path.expanduser().resolve())
     if not path.exists():
-        return {"run_id": config.run_id, "model": config.model, "session_id": None,
+        return {"run_id": config.run_id, "agent": config.agent, "model": config.model, "session_id": None,
                 "service_socket": socket_path, "turn_count": 0, "created_at": utcnow()}
     try:
         value = json.loads(path.read_text())
@@ -248,20 +252,28 @@ def _load_state(path: Path, config: AutonomousConfig) -> dict:
         raise ConfigurationError("autonomous session state belongs to another run")
     if value.get("service_socket", socket_path) != socket_path:
         raise ConfigurationError("autonomous session state belongs to another service socket")
+    if value.get("agent", "codex") != config.agent:
+        raise ConfigurationError("autonomous session state belongs to another agent provider")
+    value["agent"] = config.agent
     value["service_socket"] = socket_path
     session_id = value.get("session_id")
     if session_id is not None and (not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id)):
-        raise ConfigurationError("autonomous session state contains an invalid Codex session ID")
+        raise ConfigurationError("autonomous session state contains an invalid agent session ID")
     stored_model = value.get("model")
     if config.model is not None and stored_model not in (None, config.model):
-        raise ConfigurationError("requested model differs from the persisted Codex session")
+        raise ConfigurationError("requested model differs from the persisted agent session")
     if config.model is None:
         value["model"] = stored_model
     return value
 
 
 def _session_id_from_event(event: object) -> str | None:
-    if not isinstance(event, dict) or event.get("type") not in {"thread.started", "session.started"}:
+    if not isinstance(event, dict):
+        return None
+    event_type = event.get("type")
+    if event_type not in {"thread.started", "session.started"} and not (
+        event_type == "system" and event.get("subtype") == "init"
+    ):
         return None
     for key in ("thread_id", "session_id"):
         value = event.get(key)
@@ -280,11 +292,14 @@ class AutonomousRunner:
         if self.workspace.is_symlink() or not self.workspace.is_dir():
             raise ConfigurationError("autonomous workspace must be a real directory")
         self.state_path = self.workspace / "orchestrator.json"
-        self.event_log = self.workspace / "codex-events.jsonl"
-        executable = config.codex_executable or (Path(found) if (found := shutil.which("codex")) else None)
+        self.event_log = self.workspace / f"{config.agent}-events.jsonl"
+        configured = config.codex_executable if config.agent == "codex" else config.claude_executable
+        executable = configured or (Path(found) if (found := shutil.which(config.agent)) else None)
         if executable is None or not executable.is_file():
-            raise ConfigurationError("Codex CLI executable was not found")
-        self.codex_executable = executable.resolve()
+            raise ConfigurationError(f"{config.agent.title()} CLI executable was not found")
+        self.agent_executable = executable.resolve()
+        # Compatibility for direct callers/tests of the original Codex runner.
+        self.codex_executable = self.agent_executable if config.agent == "codex" else None
         client = shutil.which("crem-agent")
         if client is None:
             raise ConfigurationError("crem-agent client executable was not found")
@@ -292,9 +307,12 @@ class AutonomousRunner:
         self.environment = _child_environment(config.analysis_prefix.resolve())
 
     def _preflight_subscription(self) -> None:
+        if self.config.agent == "claude":
+            self._preflight_claude_subscription()
+            return
         try:
             completed = subprocess.run(
-                [str(self.codex_executable), "login", "status"], env=self.environment,
+                [str(self.agent_executable), "login", "status"], env=self.environment,
                 cwd=self.workspace, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, timeout=30, check=False,
             )
@@ -306,6 +324,24 @@ class AutonomousRunner:
                 "Codex CLI must be logged in through ChatGPT subscription authentication"
             )
 
+    def _preflight_claude_subscription(self) -> None:
+        try:
+            completed = subprocess.run(
+                [str(self.agent_executable), "auth", "status", "--json"], env=self.environment,
+                cwd=self.workspace, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=30, check=False,
+            )
+            status = json.loads(completed.stdout or "{}")
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, TypeError) as exc:
+            raise ConfigurationError("could not verify Claude subscription authentication") from exc
+        if not isinstance(status, dict) or completed.returncode != 0 or not status.get("loggedIn"):
+            raise ConfigurationError("Claude CLI is not logged in")
+        if (status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty"
+                or not status.get("subscriptionType")):
+            raise ConfigurationError(
+                "Claude CLI must be logged in through a Claude.ai subscription, not API or cloud-provider auth"
+            )
+
     def _call_prefix(self) -> str:
         return shlex.join([
             str(self.client_executable), "call", "--run", self.config.run_id,
@@ -314,25 +350,43 @@ class AutonomousRunner:
 
     def _write_contract(self) -> str:
         prefix = self._call_prefix()
-        contract = _contract(self.config.run_id, prefix, self.config.analysis_prefix.resolve())
+        contract = _contract(
+            self.config.run_id, prefix, self.config.analysis_prefix.resolve(),
+            "Claude" if self.config.agent == "claude" else "Codex",
+        )
         (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
         _atomic_json(self.workspace / "tool-manifest.json", _tool_manifest())
         return contract
 
     def _command(self, state: dict) -> list[str]:
+        if self.config.agent == "claude":
+            return self._claude_command(state)
         common = ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
         model = state.get("model") or self.config.model
         model_args = ["--model", model] if model else []
         last_message = str(self.workspace / "last-agent-message.txt")
         if state.get("session_id"):
-            return [str(self.codex_executable), "exec", "resume", *common, *model_args,
+            return [str(self.agent_executable), "exec", "resume", *common, *model_args,
                     "--output-last-message", last_message, state["session_id"], "-"]
         return [
-            str(self.codex_executable), "exec", *common, "--color", "never", *model_args,
+            str(self.agent_executable), "exec", *common, "--color", "never", *model_args,
             "--sandbox", "workspace-write", "--approve-for-me",
             "--cd", str(self.workspace), "--add-dir", str(self.config.analysis_prefix.resolve()),
             "--output-last-message", last_message, "-",
         ]
+
+    def _claude_command(self, state: dict) -> list[str]:
+        model = state.get("model") or self.config.model
+        model_args = ["--model", model] if model else []
+        command = [
+            str(self.agent_executable), "--print", "--output-format", "stream-json", "--verbose",
+            "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--dangerously-skip-permissions", "--add-dir", str(self.config.analysis_prefix.resolve()),
+            *model_args,
+        ]
+        if state.get("session_id"):
+            command.extend(("--resume", state["session_id"]))
+        return command
 
     def _run_turn(self, state: dict, prompt: str, session_callback=None) -> tuple[int, str | None]:
         command = self._command(state)
@@ -343,7 +397,7 @@ class AutonomousRunner:
                 bufsize=1,
             )
         except OSError as exc:
-            raise ConfigurationError("failed to start Codex CLI") from exc
+            raise ConfigurationError(f"failed to start {self.config.agent.title()} CLI") from exc
         discovered_session = None
         try:
             assert process.stdin is not None and process.stdout is not None
@@ -354,7 +408,7 @@ class AutonomousRunner:
                     try:
                         event = json.loads(line)
                     except json.JSONDecodeError:
-                        event = {"type": "codex.output", "text": line.rstrip("\n")[:4000]}
+                        event = {"type": f"{self.config.agent}.output", "text": line.rstrip("\n")[:4000]}
                     session_id = _session_id_from_event(event)
                     if session_id is not None:
                         discovered_session = session_id
@@ -381,12 +435,17 @@ class AutonomousRunner:
             return {"status": "already_terminal", "run_id": self.config.run_id,
                     "summary": rpc_call(self.socket_path, self.config.run_id, "summary", {})}
         recorded_model = initial.get("agent_model")
+        recorded_provider = initial.get("agent_provider", "codex")
+        if recorded_provider != self.config.agent:
+            raise ConfigurationError(
+                f"requested {self.config.agent} agent differs from immutable run provider {recorded_provider}"
+            )
         if recorded_model is None:
             raise ConfigurationError(
-                "run metadata has no agent_model; initialize the run with the exact Codex model"
+                "run metadata has no agent_model; initialize the run with the exact provider model"
             )
         if self.config.model is not None and self.config.model != recorded_model:
-            raise ConfigurationError("requested Codex model differs from immutable run metadata")
+            raise ConfigurationError("requested model differs from immutable run metadata")
 
         lock_path = self.workspace / ".orchestrator.lock"
         with lock_path.open("a+") as lock:
@@ -397,10 +456,10 @@ class AutonomousRunner:
             state = _load_state(self.state_path, self.config)
             protocol = initial.get("docking_protocol_sha256")
             if state.get("docking_protocol_sha256") not in (None, protocol):
-                raise ConfigurationError("persisted Codex session belongs to a different docking protocol")
+                raise ConfigurationError("persisted agent session belongs to a different docking protocol")
             state["docking_protocol_sha256"] = protocol
             if state.get("model") not in (None, recorded_model):
-                raise ConfigurationError("persisted Codex model differs from immutable run metadata")
+                raise ConfigurationError("persisted agent model differs from immutable run metadata")
             state["model"] = recorded_model
             contract = self._write_contract()
             previous_fingerprint = canonical_json(initial)
@@ -408,7 +467,7 @@ class AutonomousRunner:
             while True:
                 turn_count = int(state.get("turn_count", 0))
                 if self.config.max_agent_turns and turn_count >= self.config.max_agent_turns:
-                    raise StateError("maximum Codex turn count reached while the run is still active")
+                    raise StateError("maximum agent turn count reached while the run is still active")
                 prompt = contract if not state.get("session_id") else (
                     "Resume the same autonomous molecular-search run. Read AGENT_CONTRACT.md, "
                     "inspect authoritative run state first, recover the persisted strategy, and continue until "
@@ -417,7 +476,7 @@ class AutonomousRunner:
                 def persist_session(session_id: str) -> None:
                     existing = state.get("session_id")
                     if existing is not None and existing != session_id:
-                        raise StateError("Codex resume returned a different session ID")
+                        raise StateError("agent resume returned a different session ID")
                     if existing is None:
                         state["session_id"] = session_id
                         state["model"] = recorded_model
@@ -427,10 +486,10 @@ class AutonomousRunner:
                 exit_code, discovered = self._run_turn(state, prompt, persist_session)
                 if state.get("session_id") is None:
                     if discovered is None:
-                        raise StateError("Codex did not report a persistent session ID; run cannot be resumed safely")
+                        raise StateError("agent did not report a persistent session ID; run cannot be resumed safely")
                     state["session_id"] = discovered
                 elif discovered is not None and discovered != state["session_id"]:
-                    raise StateError("Codex resume returned a different session ID")
+                    raise StateError("agent resume returned a different session ID")
                 state["turn_count"] = turn_count + 1
                 state["model"] = state.get("model") or self.config.model
                 state["last_exit_code"] = exit_code
@@ -438,7 +497,7 @@ class AutonomousRunner:
                 _atomic_json(self.state_path, state)
                 if exit_code != 0:
                     raise StateError(
-                        f"Codex session exited with status {exit_code}; rerun the same command to resume"
+                        f"{self.config.agent.title()} session exited with status {exit_code}; rerun the same command to resume"
                     )
 
                 current = rpc_call(
@@ -455,7 +514,7 @@ class AutonomousRunner:
                 previous_fingerprint = fingerprint
                 if stalled_turns >= self.config.max_stalled_turns:
                     raise StateError(
-                        "Codex ended repeatedly without changing authoritative run state; session remains resumable"
+                        "agent ended repeatedly without changing authoritative run state; session remains resumable"
                     )
 
 

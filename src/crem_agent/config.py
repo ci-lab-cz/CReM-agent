@@ -25,6 +25,7 @@ class RunConfig:
     docking_config: Path | None = None
     receptor: Path | None = None
     protonation: str | None = None
+    agent_provider: str = "codex"
     agent_model: str | None = None
     seed: int | None = None
     max_successful_dockings: int = 1000
@@ -70,6 +71,8 @@ class RunConfig:
             raise ConfigurationError("compatible_query_memory_mb must be at least 1024")
         if self.docking_score_direction not in (None, "minimize", "maximize"):
             raise ConfigurationError("docking_score_direction must be minimize, maximize, or omitted")
+        if self.agent_provider not in ("codex", "claude"):
+            raise ConfigurationError("agent_provider must be codex or claude")
 
     def serializable(self) -> dict:
         value = asdict(self)

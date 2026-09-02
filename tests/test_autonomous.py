@@ -34,9 +34,13 @@ def _active_state(model="gpt-test"):
 def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, monkeypatch):
     prefix, _codex, _client = _environment(tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-inherited")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-be-inherited")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "must-not-be-inherited")
     monkeypatch.setenv("ARBITRARY_PARENT_VALUE", "must-not-be-inherited")
     environment = _child_environment(prefix)
     assert "OPENAI_API_KEY" not in environment
+    assert "ANTHROPIC_API_KEY" not in environment
+    assert "CLAUDE_CODE_USE_BEDROCK" not in environment
     assert "ARBITRARY_PARENT_VALUE" not in environment
     assert environment["PATH"].split(":", 1)[0] == str(prefix / "bin")
     assert environment["CONDA_PREFIX"] == str(prefix)
@@ -56,6 +60,8 @@ def test_session_id_is_only_accepted_from_start_event():
     session_id = "0199aabb-1234-5678-9abc-0123456789ab"
     assert _session_id_from_event({"type": "thread.started", "thread_id": session_id}) == session_id
     assert _session_id_from_event({"type": "item.completed", "thread_id": session_id}) is None
+    assert _session_id_from_event({"type": "system", "subtype": "init",
+                                   "session_id": session_id}) == session_id
 
 
 def test_codex_event_log_sanitizes_authentication_material():
@@ -210,6 +216,65 @@ def test_subscription_preflight_rejects_non_chatgpt_auth(tmp_path, monkeypatch):
         runner._preflight_subscription()
 
 
+def test_claude_subscription_preflight_requires_claude_ai_subscription(tmp_path, monkeypatch):
+    prefix, claude, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    status = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+              "subscriptionType": "team"}
+    monkeypatch.setattr("crem_agent.autonomous.subprocess.run", lambda *_args, **_kwargs:
+                        SimpleNamespace(returncode=0, stdout=json.dumps(status)))
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", agent="claude", model="sonnet", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, claude_executable=claude,
+    ))
+    runner._preflight_subscription()
+
+    for rejected in (
+        {**status, "authMethod": "apiKey"},
+        {**status, "apiProvider": "bedrock"},
+        {**status, "subscriptionType": None},
+    ):
+        monkeypatch.setattr("crem_agent.autonomous.subprocess.run", lambda *_args, value=rejected,
+                            **_kwargs: SimpleNamespace(returncode=0, stdout=json.dumps(value)))
+        with pytest.raises(ConfigurationError, match="Claude.ai subscription"):
+            runner._preflight_subscription()
+
+
+def test_claude_command_is_noninteractive_pinned_and_resumable(tmp_path, monkeypatch):
+    prefix, claude, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", agent="claude", model="sonnet", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, claude_executable=claude,
+    ))
+    initial = runner._command({"model": "sonnet", "session_id": None})
+    assert initial[0] == str(claude.resolve())
+    assert "--print" in initial and "stream-json" in initial and "--safe-mode" in initial
+    assert initial[initial.index("--model") + 1] == "sonnet"
+    assert "--resume" not in initial
+
+    session_id = "0199aabb-1234-5678-9abc-0123456789ab"
+    resumed = runner._command({"model": "sonnet", "session_id": session_id})
+    assert resumed[resumed.index("--resume") + 1] == session_id
+
+
+def test_runner_rejects_agent_provider_mismatch(tmp_path, monkeypatch):
+    prefix, claude, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.rpc_call", lambda *_args, **_kwargs:
+                        {**_active_state("sonnet"), "agent_provider": "codex"})
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", agent="claude", model="sonnet", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, claude_executable=claude,
+    ))
+    monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
+    with pytest.raises(ConfigurationError, match="immutable run provider"):
+        runner.run()
+
+
 def test_run_cli_builds_autonomous_configuration(tmp_path, monkeypatch, capsys):
     prefix, _codex, _client = _environment(tmp_path)
     captured = {}
@@ -220,9 +285,10 @@ def test_run_cli_builds_autonomous_configuration(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr("crem_agent.cli._run_autonomous", fake)
     assert cli_main([
-        "run", "--run", "run-1", "--model", "gpt-test",
+        "run", "--run", "run-1", "--agent", "claude", "--model", "sonnet",
         "--analysis-prefix", str(prefix), "--workspace", str(tmp_path / "work"),
     ]) == 0
     assert captured["config"].run_id == "run-1"
-    assert captured["config"].model == "gpt-test"
+    assert captured["config"].agent == "claude"
+    assert captured["config"].model == "sonnet"
     assert json.loads(capsys.readouterr().out)["result"]["status"] == "terminal"

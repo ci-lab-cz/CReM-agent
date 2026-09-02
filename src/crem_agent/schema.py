@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -138,6 +138,8 @@ def _create_base(conn: sqlite3.Connection) -> None:
               CHECK (docking_score_direction IN ('minimize','maximize')),
             docking_backend_version TEXT,
             protonation_config TEXT,
+            agent_provider TEXT NOT NULL DEFAULT 'codex'
+              CHECK (agent_provider IN ('codex','claude')),
             agent_model TEXT,
             agent_environment_json TEXT NOT NULL,
             dependency_versions_json TEXT NOT NULL,
@@ -437,6 +439,8 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("ALTER TABLE run_metadata ADD COLUMN tool_source_sha256 TEXT NOT NULL DEFAULT 'UNKNOWN'")
         if "crem_db_identity_json" not in metadata_columns:
             conn.execute("ALTER TABLE run_metadata ADD COLUMN crem_db_identity_json TEXT NOT NULL DEFAULT '{}'")
+        if "agent_provider" not in metadata_columns:
+            conn.execute("ALTER TABLE run_metadata ADD COLUMN agent_provider TEXT NOT NULL DEFAULT 'codex'")
         iteration_columns = _columns(conn, "agent_iterations")
         if "number_transformation_steps" not in iteration_columns:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_transformation_steps INTEGER NOT NULL DEFAULT 0")
