@@ -155,23 +155,6 @@ known affected schema versions.
 unscored `PENDING`, and scored/unscored `FAILED` rows; migrate to current and verify
 only the intended rows change.
 
-### 10f. Return structured JSON for common CLI failures
-
-**Problem:** CLI error handling catches `AgentToolError`, `ValueError`, and `KeyError`,
-but common malformed-call `TypeError`, `sqlite3.Error`, `OSError`, and filesystem
-failures can escape as tracebacks instead of the documented structured JSON response.
-
-**Minimal fix:** Translate expected boundary errors into a structured error envelope
-without hiding programming defects. Catch narrow exceptions at parsing, filesystem,
-and database boundaries rather than one blanket `Exception` in `main()`.
-
-**Risks/tradeoffs:** Overbroad catching can conceal bugs and make debugging difficult.
-Include an error category and safe context, never secrets or full environment dumps.
-
-**Validation:** Missing/extra JSON fields, wrong types, locked/corrupt DB, missing input
-file, permission error, and an intentionally injected programming error that must still
-surface during tests.
-
 ### 10g. Make generation/action statistics automatic rather than optional
 
 **Problem:** CLI generation counters are updated only when the caller supplies an

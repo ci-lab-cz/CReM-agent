@@ -8,12 +8,16 @@ import os
 import pwd
 import socket
 import socketserver
+import sqlite3
 import stat
 import struct
 import threading
 from pathlib import Path
 
 from .boundary import RunStore, _open_regular_readonly, validate_run_id
+from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
+                          safe_message, translate_database_error,
+                          translate_filesystem_error)
 from .config import PropertyLimits, RunConfig
 from .errors import AgentToolError, ConfigurationError
 from .rpc import DEFAULT_SOCKET, encode_message, recv_message
@@ -215,7 +219,7 @@ def _manifest_config(path: Path, output: Path) -> tuple[RunConfig, Path | None]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Isolated deterministic CReM agent service")
+    parser = StructuredArgumentParser(description="Isolated deterministic CReM agent service")
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve")
     serve.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
@@ -234,24 +238,43 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
     try:
+        args = build_parser().parse_args(argv)
         if args.command == "initialize":
-            store = RunStore(args.runs_root)
-            config, seeds = _manifest_config(args.manifest, store.run_dir(args.run, require_exists=False) / "run.sqlite")
-            result = store.initialize(args.run, config, seeds)
+            try:
+                store = RunStore(args.runs_root)
+                config, seeds = _manifest_config(
+                    args.manifest, store.run_dir(args.run, require_exists=False) / "run.sqlite"
+                )
+                result = store.initialize(args.run, config, seeds)
+            except (json.JSONDecodeError, UnicodeError, TypeError) as exc:
+                raise CLIError("InvalidArguments", f"invalid initialization manifest: {safe_message(exc)}") from exc
+            except sqlite3.Error as exc:
+                raise translate_database_error(exc) from exc
+            except OSError as exc:
+                raise translate_filesystem_error(exc) from exc
             print(json.dumps({"ok": True, "result": result}, sort_keys=True, default=str))
             return 0
-        gid = grp.getgrnam(args.socket_group).gr_gid if args.socket_group else None
-        allowed_uids = set(args.allow_uid or [])
-        allowed_uids.update(pwd.getpwnam(name).pw_uid for name in (args.allow_user or []))
-        server = AgentRPCServer(args.socket, RunStore(args.runs_root, args.exports_root, exports_gid=gid),
-                                allowed_uids=allowed_uids or None,
-                                socket_mode=args.socket_mode, socket_gid=gid)
-        server.serve_forever()
+        try:
+            gid = grp.getgrnam(args.socket_group).gr_gid if args.socket_group else None
+            allowed_uids = set(args.allow_uid or [])
+            allowed_uids.update(pwd.getpwnam(name).pw_uid for name in (args.allow_user or []))
+            server = AgentRPCServer(args.socket, RunStore(args.runs_root, args.exports_root, exports_gid=gid),
+                                    allowed_uids=allowed_uids or None,
+                                    socket_mode=args.socket_mode, socket_gid=gid)
+            server.serve_forever()
+        except KeyError as exc:
+            raise CLIError("InvalidArguments", f"unknown Unix user or group: {safe_message(exc)}") from exc
+        except sqlite3.Error as exc:
+            raise translate_database_error(exc) from exc
+        except OSError as exc:
+            raise translate_filesystem_error(exc) from exc
         return 0
-    except (AgentToolError, ValueError, KeyError, TypeError, OSError) as exc:
-        print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}, sort_keys=True))
+    except CLIError as exc:
+        print(json.dumps(error_envelope(exc.category, exc), sort_keys=True))
+        return 2
+    except AgentToolError as exc:
+        print(json.dumps(error_envelope(type(exc).__name__, exc), sort_keys=True))
         return 2
 
 

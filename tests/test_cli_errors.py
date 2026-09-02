@@ -1,0 +1,120 @@
+import json
+import sqlite3
+
+import pytest
+
+from crem_agent.cli import main as cli_main
+from crem_agent.server import main as server_main
+from crem_agent.service import AgentService
+
+
+def _envelope(capsys):
+    return json.loads(capsys.readouterr().out)
+
+
+def _local_args(db, tool, payload):
+    return ["call", "--db", str(db), "--local-dev", tool, "--json", payload]
+
+
+def test_cli_argument_and_json_shape_errors_are_structured(tmp_path, capsys):
+    assert cli_main(["call"]) == 2
+    assert _envelope(capsys)["error"] == "InvalidArguments"
+
+    assert cli_main(_local_args(tmp_path / "unused.db", "summary", "[]")) == 2
+    error = _envelope(capsys)
+    assert error["error"] == "InvalidArguments"
+    assert error["ok"] is False and "Traceback" not in error["message"]
+
+    assert cli_main(_local_args(tmp_path / "unused.db", "summary", "{")) == 2
+    assert _envelope(capsys)["error"] == "InvalidArguments"
+
+
+@pytest.mark.parametrize(
+    "tool,payload",
+    [("get_candidate_properties", {}), ("summary", {"unexpected_parameter": True})],
+)
+def test_cli_missing_and_extra_tool_fields_are_structured(
+    run_db, monkeypatch, capsys, tool, payload,
+):
+    monkeypatch.setattr("crem_agent.cli.AgentService.resume", lambda _path: AgentService(run_db))
+
+    assert cli_main(_local_args(run_db, tool, json.dumps(payload))) == 2
+
+    error = _envelope(capsys)
+    assert error["ok"] is False
+    assert error["error"] == "ConfigurationError"
+    assert "Traceback" not in error["message"]
+
+
+def test_cli_locked_database_error_is_structured(tmp_path, monkeypatch, capsys):
+    def fail(_path):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("crem_agent.cli.AgentService.resume", fail)
+
+    assert cli_main(_local_args(tmp_path / "run.db", "summary", "{}")) == 2
+    error = _envelope(capsys)
+    assert error["error"] == "DatabaseError"
+    assert error["message"] == "database is locked"
+
+
+def test_cli_actual_corrupt_database_error_is_structured(tmp_path, capsys):
+    database = tmp_path / "corrupt.db"
+    database.write_bytes(b"not a SQLite database")
+
+    assert cli_main(_local_args(database, "summary", "{}")) == 2
+
+    error = _envelope(capsys)
+    assert error["error"] == "DatabaseError"
+    assert "not a database" in error["message"]
+
+
+@pytest.mark.parametrize(
+    "failure,category",
+    [
+        (FileNotFoundError("required input is missing"), "FileNotFound"),
+        (PermissionError("input is not readable"), "PermissionDenied"),
+    ],
+)
+def test_cli_expected_filesystem_errors_are_structured(
+    tmp_path, monkeypatch, capsys, failure, category,
+):
+    def fail(_config, _seeds):
+        raise failure
+
+    monkeypatch.setattr("crem_agent.cli.initialize_run", fail)
+    args = [
+        "initialize_run", "--output", str(tmp_path / "run.db"),
+        "--crem-db", str(tmp_path / "crem.db"),
+    ]
+
+    assert cli_main(args) == 2
+    error = _envelope(capsys)
+    assert error["error"] == category
+    assert "Traceback" not in error["message"]
+
+
+def test_cli_unexpected_programming_bug_still_surfaces(run_db, monkeypatch):
+    monkeypatch.setattr("crem_agent.cli.AgentService.resume", lambda _path: AgentService(run_db))
+
+    def programming_bug(_service, _tool, _payload):
+        raise TypeError("intentional programming defect")
+
+    monkeypatch.setattr("crem_agent.cli._call", programming_bug)
+
+    with pytest.raises(TypeError, match="intentional programming defect"):
+        cli_main(_local_args(run_db, "summary", "{}"))
+
+
+def test_server_manifest_argument_type_error_is_structured(tmp_path, capsys):
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"crem_db": str(tmp_path / "crem.db"), "unexpected": True}))
+
+    assert server_main([
+        "initialize", "--run", "test-run", "--manifest", str(manifest),
+        "--runs-root", str(tmp_path / "runs"),
+    ]) == 2
+
+    error = _envelope(capsys)
+    assert error["error"] == "InvalidArguments"
+    assert "unexpected" in error["message"]

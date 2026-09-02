@@ -1535,6 +1535,13 @@ initialization phase must leave no visible partial run and retry must succeed.
 
 Do not expose direct unrestricted SQLite writes to the agent.
 
+CLI argument/JSON validation failures and expected database, filesystem, or RPC boundary
+failures must return a stable structured error envelope with `ok`, `error`, and `message`.
+Translate these failures at their specific parsing/I/O/database boundary; do not wrap
+the whole CLI in `except Exception`. Error messages may contain bounded safe context but
+must not expose secrets or environment dumps. Unexpected programming defects must still
+raise in development and tests.
+
 `apply_multistep_path` must issue a persisted, server-generated candidate token.
 It may extend an earlier unconsumed token so an out-of-bounds but chemically valid
 transient can be continued in a later call. Repeating an identical path before token

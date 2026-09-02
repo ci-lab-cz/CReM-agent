@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
+from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
+                          parse_json_object, translate_database_error,
+                          translate_filesystem_error)
 from .config import RunConfig
 from .errors import AgentToolError
 from .rpc import DEFAULT_SOCKET, call as rpc_call
@@ -13,8 +17,11 @@ from .tool_api import dispatch_tool
 
 
 def _payload(value: str | None) -> dict:
-    text = value if value is not None else sys.stdin.read()
-    return json.loads(text) if text.strip() else {}
+    try:
+        text = value if value is not None else sys.stdin.read()
+    except OSError as exc:
+        raise translate_filesystem_error(exc) from exc
+    return parse_json_object(text)
 
 
 def _print(value) -> None:
@@ -22,7 +29,7 @@ def _print(value) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Deterministic CReM agent tool layer")
+    parser = StructuredArgumentParser(description="Deterministic CReM agent tool layer")
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("initialize_run")
     init.add_argument("--output", type=Path, required=True)
@@ -59,9 +66,28 @@ def _call(service: AgentService, tool: str, p: dict):
     return dispatch_tool(service, tool, p)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def _initialize(config: RunConfig, input_seeds: Path | None):
     try:
+        return initialize_run(config, input_seeds)
+    except sqlite3.Error as exc:
+        raise translate_database_error(exc) from exc
+    except OSError as exc:
+        raise translate_filesystem_error(exc) from exc
+
+
+def _local_call(db: Path, tool: str, payload: dict):
+    try:
+        service = AgentService.resume(db)
+        return _call(service, tool, payload)
+    except sqlite3.Error as exc:
+        raise translate_database_error(exc) from exc
+    except OSError as exc:
+        raise translate_filesystem_error(exc) from exc
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = build_parser().parse_args(argv)
         if args.command == "initialize_run":
             kwargs = vars(args).copy()
             kwargs.pop("command")
@@ -71,21 +97,27 @@ def main(argv: list[str] | None = None) -> int:
             if kwargs.get("ncpu") is None:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
-            result = initialize_run(config, input_seeds)
+            result = _initialize(config, input_seeds)
         else:
             payload = _payload(args.json)
             if args.run:
                 if args.local_dev:
-                    raise ValueError("--local-dev may only be used with --db")
+                    raise CLIError("InvalidArguments", "--local-dev may only be used with --db")
                 result = rpc_call(args.socket, args.run, args.tool, payload)
             else:
                 if not args.local_dev:
-                    raise ValueError("--db is non-isolated development mode; pass --local-dev explicitly")
-                result = _call(AgentService.resume(args.db), args.tool, payload)
+                    raise CLIError(
+                        "InvalidArguments",
+                        "--db is non-isolated development mode; pass --local-dev explicitly",
+                    )
+                result = _local_call(args.db, args.tool, payload)
         _print({"ok": True, "result": result})
         return 0
-    except (AgentToolError, ValueError, KeyError) as exc:
-        _print({"ok": False, "error": type(exc).__name__, "message": str(exc)})
+    except CLIError as exc:
+        _print(error_envelope(exc.category, exc))
+        return 2
+    except AgentToolError as exc:
+        _print(error_envelope(type(exc).__name__, exc))
         return 2
 
 
