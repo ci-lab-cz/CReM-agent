@@ -1,0 +1,463 @@
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .errors import ConfigurationError, StateError
+from .rpc import DEFAULT_SOCKET, call as rpc_call
+from .tool_api import ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS
+from .util import canonical_json, utcnow
+
+
+_SAFE_ENV_NAMES = frozenset({
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "COLORTERM",
+    "LANG", "LANGUAGE", "LC_ALL", "TMPDIR", "TMP", "TEMP", "CODEX_HOME",
+    "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+    "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "VIRTUAL_ENV", "LD_LIBRARY_PATH",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+})
+_SAFE_ENV_PREFIXES = (
+    "CUDA_", "NVIDIA_", "SLURM_", "OMP_", "MKL_", "OPENBLAS_",
+    "APPTAINER_", "SINGULARITY_",
+)
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}$")
+_SENSITIVE_TEXT = (
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+)
+_SENSITIVE_FIELDS = frozenset({"authorization", "credential", "api_key", "access_token", "refresh_token"})
+_TOOL_NOTES = {
+    "select_crem_seeds": (
+        "selections must contain exactly the missing seed count; each item has fragment_id, rationale, "
+        "optional metrics, and optional stereoisomer_smiles"
+    ),
+    "query_compatible_fragments": (
+        "requires an agent-selected replace_ids atom set (and replace_ids_2 for link); parameters are "
+        "CReM constraints such as min_freq/size; timeout is non-authoritative and direct row proposals remain allowed"
+    ),
+    "apply_crem_operation": (
+        "enumerates products for one fragment_row_id and agent-selected site; production requires event_key; "
+        "it does not create a candidate token"
+    ),
+    "apply_multistep_path": (
+        "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
+        "agent product/stereo choices; requires event_key and primary_parent_id unless extending candidate_token; "
+        "returns a server candidate token"
+    ),
+    "record_hypothesis": "references is a JSON value/list describing evidence; returns hypothesis_id",
+    "conclude_hypothesis": "status and conclusion close/update one previously returned hypothesis_id",
+    "record_shortlist": (
+        "candidates are incremental unique rows with candidate_smiles, reason and optional source_mol_ids, path, "
+        "metrics, rank, selected"
+    ),
+    "filter_candidates": (
+        "smiles is a list; optional rejection_contexts is an aligned list carrying event_key/token/hypothesis/path"
+    ),
+    "deduplicate_candidates": (
+        "smiles is a list; optional rejection_contexts is an aligned list carrying event_key/token/hypothesis/path"
+    ),
+    "submit_for_docking": (
+        "consumes one server candidate_token after deterministic replay; stereoisomer_smiles is required when "
+        "the final CReM product has unassigned stereochemistry"
+    ),
+    "dock_seeds": "terminally docks only iteration-0 seed rows with the frozen protocol",
+    "dock_pending": "docks pending rows for the named open iteration with the frozen protocol",
+    "finish_iteration": (
+        "requires no pending rows; observation/conclusion are strings, ranking_method and state are structured JSON; "
+        "persists the authoritative strategy snapshot"
+    ),
+    "record_agent_state": "compatibility alias of finish_iteration with the same required payload",
+    "record_custom_analysis": (
+        "stores bounded agent-generated evidence; parameters/result/provenance are JSON and optional artifact_ids "
+        "refer to separately imported artifacts"
+    ),
+    "stop_run": "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional",
+}
+
+
+@dataclass(frozen=True)
+class AutonomousConfig:
+    run_id: str
+    socket_path: Path = DEFAULT_SOCKET
+    model: str | None = None
+    workspace: Path | None = None
+    analysis_prefix: Path = Path(sys.prefix)
+    codex_executable: Path | None = None
+    max_agent_turns: int = 0
+    max_stalled_turns: int = 3
+
+    def validate(self) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.run_id):
+            raise ConfigurationError("run must be a simple 1..128 character run ID")
+        if self.model is not None and (not self.model.strip() or len(self.model) > 128):
+            raise ConfigurationError("model must be a non-empty string of at most 128 characters")
+        if self.max_agent_turns < 0:
+            raise ConfigurationError("max_agent_turns must be non-negative (0 means until terminal)")
+        if self.max_stalled_turns <= 0:
+            raise ConfigurationError("max_stalled_turns must be positive")
+        if not self.analysis_prefix.is_dir() or not (self.analysis_prefix / "bin" / "python").is_file():
+            raise ConfigurationError("analysis_prefix must be an existing Python environment")
+
+
+def _default_workspace(run_id: str) -> Path:
+    state_home = os.environ.get("XDG_STATE_HOME")
+    root = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    return root / "crem-agent" / "runs" / run_id
+
+
+def _child_environment(analysis_prefix: Path) -> dict[str, str]:
+    """Build an allowlisted environment; hosted-LLM credential variables are never inherited."""
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key in _SAFE_ENV_NAMES or key.startswith(_SAFE_ENV_PREFIXES)
+    }
+    existing_path = environment.get("PATH", os.defpath)
+    environment["PATH"] = os.pathsep.join((str(analysis_prefix / "bin"), existing_path))
+    environment["CONDA_PREFIX"] = str(analysis_prefix)
+    environment["VIRTUAL_ENV"] = str(analysis_prefix)
+    environment["PYTHONNOUSERSITE"] = "1"
+    return environment
+
+
+def _tool_manifest() -> dict:
+    tools = {}
+    for name in sorted(ALLOWED_TOOLS):
+        required, optional = TOOL_PARAM_SCHEMAS[name]
+        tools[name] = {"required": sorted(required), "optional": sorted(optional),
+                       "notes": _TOOL_NOTES.get(name, "read-only inspection or direct typed operation")}
+    tools["import_artifact"] = {
+        "required": ["content_base64", "logical_name"],
+        "optional": ["artifact_type", "metadata", "sha256"],
+        "notes": "copies bounded base64 content into service-owned evidence storage; never accepts a path",
+    }
+    tools["export_readonly_snapshot"] = {
+        "required": [], "optional": [],
+        "notes": "exports a disposable non-authoritative SQLite snapshot for unrestricted analysis",
+    }
+    return {"protocol": "crem-agent typed RPC", "tools": tools}
+
+
+def _sanitize_event(value):
+    if isinstance(value, dict):
+        return {
+            key: "REDACTED" if key.lower() in _SENSITIVE_FIELDS else _sanitize_event(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_event(item) for item in value]
+    if isinstance(value, str):
+        for pattern in _SENSITIVE_TEXT:
+            value = pattern.sub("REDACTED", value)
+    return value
+
+
+def _contract(run_id: str, call_prefix: str, analysis_prefix: Path) -> str:
+    return f"""# Autonomous CReM scientific-agent contract
+
+You are the sole molecular-search policy for authoritative run `{run_id}`. Continue until
+the run is terminal. Begin every new or resumed turn by calling `inspect_run_state` and
+recover strategy from its latest state snapshot and recorded scientific history.
+
+Authoritative tool command prefix:
+
+```text
+{call_prefix}
+```
+
+Append a tool name and `--json '<object>'`. The exact required/optional fields are in
+`tool-manifest.json`. Unknown fields are rejected. Use unique stable `event_key` values
+for production CReM generation attempts and reuse an event key only for an idempotent
+retry of the identical request.
+
+You independently decide parents, atom sites, CReM operations, compatible fragments,
+radii 3--5, operation parameters, multi-step paths, stereoisomers, candidate ranking,
+batch composition, exploration/exploitation, target/pose/ProLIF analyses, hypotheses,
+and when evidence warrants stopping. The infrastructure must not make those choices.
+
+You may:
+
+- inspect the approved CReM database read-only and propose fragment row IDs directly;
+- call `query_compatible_fragments`, whose timeout is only a safety guard;
+- create arbitrary scripts and artifacts under this workspace;
+- install additional scientific packages into `{analysis_prefix}`;
+- use RDKit, ProLIF, MDAnalysis, clustering, fingerprints, pharmacophores, target and
+  pose analyses, or other methods you invent;
+- record custom analyses and their provenance through the typed tools.
+
+Every proposed fragment is finally validated by pinned CReM for the configured set and
+exact environment/site. Every docking candidate must use a server candidate token and
+is replayed and filtered by the deterministic service.
+
+Never directly write or replace the authoritative run database, service files,
+archived inputs, docking protocol, docking script, receptor, protonation setup, or
+pinned service environment. Never invoke hosted LLM APIs or inspect/copy authentication
+material. Do not run another language-model agent. Do not invent docking results,
+scores, poses, molecule provenance, CReM compatibility, or successful tool calls.
+
+Maintain the scientific record as you work: hypotheses, conclusions, shortlist,
+rejections, custom analyses where useful, and a compact `record_agent_state` snapshot
+when an iteration is finalized. Persist reasoning needed to resume; conversational
+memory is not authoritative. Dock initial seeds explicitly before iteration 1. Respect
+the successful-docking budget and fixed docking protocol.
+
+Do not end this Codex turn while the run remains active. If the budget is exhausted,
+finalize the open iteration as appropriate and call `stop_run` with
+`BUDGET_EXHAUSTED`. If you decide no useful strategy remains, call `stop_run` with
+`NO_VALID_ACTIONS` and a precise, non-global claim. Use `AGENT_STOP` only for your own
+scientific decision and `ERROR` only for a genuine unrecoverable failure. Never call
+`stop_run` merely because a single operation, fragment query, or hypothesis failed.
+"""
+
+
+def _atomic_json(path: Path, value: dict) -> None:
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _load_state(path: Path, config: AutonomousConfig) -> dict:
+    socket_path = str(config.socket_path.expanduser().resolve())
+    if not path.exists():
+        return {"run_id": config.run_id, "model": config.model, "session_id": None,
+                "service_socket": socket_path, "turn_count": 0, "created_at": utcnow()}
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError("autonomous session state is unreadable or invalid") from exc
+    if not isinstance(value, dict) or value.get("run_id") != config.run_id:
+        raise ConfigurationError("autonomous session state belongs to another run")
+    if value.get("service_socket", socket_path) != socket_path:
+        raise ConfigurationError("autonomous session state belongs to another service socket")
+    value["service_socket"] = socket_path
+    session_id = value.get("session_id")
+    if session_id is not None and (not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id)):
+        raise ConfigurationError("autonomous session state contains an invalid Codex session ID")
+    stored_model = value.get("model")
+    if config.model is not None and stored_model not in (None, config.model):
+        raise ConfigurationError("requested model differs from the persisted Codex session")
+    if config.model is None:
+        value["model"] = stored_model
+    return value
+
+
+def _session_id_from_event(event: object) -> str | None:
+    if not isinstance(event, dict) or event.get("type") not in {"thread.started", "session.started"}:
+        return None
+    for key in ("thread_id", "session_id"):
+        value = event.get(key)
+        if isinstance(value, str) and _SESSION_ID.fullmatch(value):
+            return value
+    return None
+
+
+class AutonomousRunner:
+    def __init__(self, config: AutonomousConfig):
+        config.validate()
+        self.config = config
+        self.socket_path = config.socket_path.expanduser().resolve()
+        self.workspace = (config.workspace or _default_workspace(config.run_id)).expanduser().resolve()
+        self.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.workspace.is_symlink() or not self.workspace.is_dir():
+            raise ConfigurationError("autonomous workspace must be a real directory")
+        self.state_path = self.workspace / "orchestrator.json"
+        self.event_log = self.workspace / "codex-events.jsonl"
+        executable = config.codex_executable or (Path(found) if (found := shutil.which("codex")) else None)
+        if executable is None or not executable.is_file():
+            raise ConfigurationError("Codex CLI executable was not found")
+        self.codex_executable = executable.resolve()
+        client = shutil.which("crem-agent")
+        if client is None:
+            raise ConfigurationError("crem-agent client executable was not found")
+        self.client_executable = Path(client).resolve()
+        self.environment = _child_environment(config.analysis_prefix.resolve())
+
+    def _preflight_subscription(self) -> None:
+        try:
+            completed = subprocess.run(
+                [str(self.codex_executable), "login", "status"], env=self.environment,
+                cwd=self.workspace, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=30, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ConfigurationError("could not verify Codex subscription authentication") from exc
+        status = completed.stdout or ""
+        if completed.returncode != 0 or "Logged in using ChatGPT" not in status:
+            raise ConfigurationError(
+                "Codex CLI must be logged in through ChatGPT subscription authentication"
+            )
+
+    def _call_prefix(self) -> str:
+        return shlex.join([
+            str(self.client_executable), "call", "--run", self.config.run_id,
+            "--socket", str(self.socket_path),
+        ])
+
+    def _write_contract(self) -> str:
+        prefix = self._call_prefix()
+        contract = _contract(self.config.run_id, prefix, self.config.analysis_prefix.resolve())
+        (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
+        _atomic_json(self.workspace / "tool-manifest.json", _tool_manifest())
+        return contract
+
+    def _command(self, state: dict) -> list[str]:
+        common = ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
+        model = state.get("model") or self.config.model
+        model_args = ["--model", model] if model else []
+        last_message = str(self.workspace / "last-agent-message.txt")
+        if state.get("session_id"):
+            return [str(self.codex_executable), "exec", "resume", *common, *model_args,
+                    "--output-last-message", last_message, state["session_id"], "-"]
+        return [
+            str(self.codex_executable), "exec", *common, "--color", "never", *model_args,
+            "--sandbox", "workspace-write", "--approve-for-me",
+            "--cd", str(self.workspace), "--add-dir", str(self.config.analysis_prefix.resolve()),
+            "--output-last-message", last_message, "-",
+        ]
+
+    def _run_turn(self, state: dict, prompt: str, session_callback=None) -> tuple[int, str | None]:
+        command = self._command(state)
+        try:
+            process = subprocess.Popen(
+                command, cwd=self.workspace, env=self.environment, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                bufsize=1,
+            )
+        except OSError as exc:
+            raise ConfigurationError("failed to start Codex CLI") from exc
+        discovered_session = None
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(prompt)
+            process.stdin.close()
+            with self.event_log.open("a", encoding="utf-8") as log:
+                for line in process.stdout:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        event = {"type": "codex.output", "text": line.rstrip("\n")[:4000]}
+                    session_id = _session_id_from_event(event)
+                    if session_id is not None:
+                        discovered_session = session_id
+                        if session_callback is not None:
+                            session_callback(session_id)
+                    safe_event = _sanitize_event(event)
+                    print(canonical_json(safe_event), flush=True)
+                    log.write(canonical_json({"recorded_at": utcnow(), "event": safe_event}) + "\n")
+                    log.flush()
+            return process.wait(), discovered_session
+        except BaseException:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+            raise
+
+    def run(self) -> dict:
+        self._preflight_subscription()
+        initial = rpc_call(self.socket_path, self.config.run_id, "inspect_run_state", {})
+        if initial["stopped"]:
+            return {"status": "already_terminal", "run_id": self.config.run_id,
+                    "summary": rpc_call(self.socket_path, self.config.run_id, "summary", {})}
+        recorded_model = initial.get("agent_model")
+        if recorded_model is None:
+            raise ConfigurationError(
+                "run metadata has no agent_model; initialize the run with the exact Codex model"
+            )
+        if self.config.model is not None and self.config.model != recorded_model:
+            raise ConfigurationError("requested Codex model differs from immutable run metadata")
+
+        lock_path = self.workspace / ".orchestrator.lock"
+        with lock_path.open("a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise StateError("another autonomous launcher is already active for this workspace") from exc
+            state = _load_state(self.state_path, self.config)
+            protocol = initial.get("docking_protocol_sha256")
+            if state.get("docking_protocol_sha256") not in (None, protocol):
+                raise ConfigurationError("persisted Codex session belongs to a different docking protocol")
+            state["docking_protocol_sha256"] = protocol
+            if state.get("model") not in (None, recorded_model):
+                raise ConfigurationError("persisted Codex model differs from immutable run metadata")
+            state["model"] = recorded_model
+            contract = self._write_contract()
+            previous_fingerprint = canonical_json(initial)
+            stalled_turns = 0
+            while True:
+                turn_count = int(state.get("turn_count", 0))
+                if self.config.max_agent_turns and turn_count >= self.config.max_agent_turns:
+                    raise StateError("maximum Codex turn count reached while the run is still active")
+                prompt = contract if not state.get("session_id") else (
+                    "Resume the same autonomous molecular-search run. Read AGENT_CONTRACT.md, "
+                    "inspect authoritative run state first, recover the persisted strategy, and continue until "
+                    "you call stop_run for a scientifically valid terminal reason.\n"
+                )
+                def persist_session(session_id: str) -> None:
+                    existing = state.get("session_id")
+                    if existing is not None and existing != session_id:
+                        raise StateError("Codex resume returned a different session ID")
+                    if existing is None:
+                        state["session_id"] = session_id
+                        state["model"] = recorded_model
+                        state["updated_at"] = utcnow()
+                        _atomic_json(self.state_path, state)
+
+                exit_code, discovered = self._run_turn(state, prompt, persist_session)
+                if state.get("session_id") is None:
+                    if discovered is None:
+                        raise StateError("Codex did not report a persistent session ID; run cannot be resumed safely")
+                    state["session_id"] = discovered
+                elif discovered is not None and discovered != state["session_id"]:
+                    raise StateError("Codex resume returned a different session ID")
+                state["turn_count"] = turn_count + 1
+                state["model"] = state.get("model") or self.config.model
+                state["last_exit_code"] = exit_code
+                state["updated_at"] = utcnow()
+                _atomic_json(self.state_path, state)
+                if exit_code != 0:
+                    raise StateError(
+                        f"Codex session exited with status {exit_code}; rerun the same command to resume"
+                    )
+
+                current = rpc_call(
+                    self.socket_path, self.config.run_id, "inspect_run_state", {}
+                )
+                if current["stopped"]:
+                    state["terminal_at"] = utcnow()
+                    _atomic_json(self.state_path, state)
+                    return {"status": "terminal", "run_id": self.config.run_id,
+                            "session_id": state["session_id"], "turn_count": state["turn_count"],
+                            "summary": rpc_call(self.socket_path, self.config.run_id, "summary", {})}
+                fingerprint = canonical_json(current)
+                stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint else 0
+                previous_fingerprint = fingerprint
+                if stalled_turns >= self.config.max_stalled_turns:
+                    raise StateError(
+                        "Codex ended repeatedly without changing authoritative run state; session remains resumable"
+                    )
+
+
+def run_autonomous(config: AutonomousConfig) -> dict:
+    return AutonomousRunner(config).run()

@@ -1,0 +1,228 @@
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from crem_agent.autonomous import (
+    AutonomousConfig, AutonomousRunner, _child_environment, _contract,
+    _sanitize_event, _session_id_from_event,
+)
+from crem_agent.cli import main as cli_main
+from crem_agent.errors import ConfigurationError, StateError
+
+
+def _environment(tmp_path):
+    prefix = tmp_path / "analysis"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "bin" / "python").write_text("python")
+    codex = tmp_path / "codex"
+    client = tmp_path / "crem-agent"
+    codex.write_text("codex")
+    client.write_text("client")
+    return prefix, codex, client
+
+
+def _active_state(model="gpt-test"):
+    return {
+        "stopped": False, "agent_model": model, "seeds": 0,
+        "budget": {"remaining": 10}, "latest_iteration": None,
+    }
+
+
+def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, monkeypatch):
+    prefix, _codex, _client = _environment(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-inherited")
+    monkeypatch.setenv("ARBITRARY_PARENT_VALUE", "must-not-be-inherited")
+    environment = _child_environment(prefix)
+    assert "OPENAI_API_KEY" not in environment
+    assert "ARBITRARY_PARENT_VALUE" not in environment
+    assert environment["PATH"].split(":", 1)[0] == str(prefix / "bin")
+    assert environment["CONDA_PREFIX"] == str(prefix)
+
+
+def test_contract_preserves_scientific_autonomy(tmp_path):
+    contract = _contract("run-1", "crem-agent call --run run-1", tmp_path)
+    for choice in ("parents", "atom sites", "CReM operations", "compatible fragments",
+                   "exploration/exploitation", "ProLIF"):
+        assert choice in contract
+    assert "sole molecular-search policy" in contract
+    assert "propose fragment row IDs directly" in contract
+    assert "Never directly write or replace the authoritative run database" in contract
+
+
+def test_session_id_is_only_accepted_from_start_event():
+    session_id = "0199aabb-1234-5678-9abc-0123456789ab"
+    assert _session_id_from_event({"type": "thread.started", "thread_id": session_id}) == session_id
+    assert _session_id_from_event({"type": "item.completed", "thread_id": session_id}) is None
+
+
+def test_codex_event_log_sanitizes_authentication_material():
+    safe = _sanitize_event({
+        "authorization": "Bearer abcdefghijklmnopqrstuvwxyz",
+        "message": "accidentally printed sk-abcdefghijklmnopqrstuvwxyz",
+        "candidate_token": "scientific-token-is-not-an-auth-field",
+    })
+    assert safe["authorization"] == "REDACTED"
+    assert "sk-" not in safe["message"]
+    assert safe["candidate_token"] == "scientific-token-is-not-an-auth-field"
+
+
+def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    workspace = tmp_path / "workspace"
+    calls = []
+    states = iter([
+        _active_state(),
+        {**_active_state(), "stopped": True},
+    ])
+
+    def fake_call(_socket, run_id, tool, params):
+        calls.append((run_id, tool, params))
+        if tool == "inspect_run_state":
+            return next(states)
+        assert tool == "summary"
+        return {"stop_reason": "BUDGET_EXHAUSTED"}
+
+    monkeypatch.setattr("crem_agent.autonomous.rpc_call", fake_call)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", socket_path=tmp_path / "agent.sock", model="gpt-test",
+        workspace=workspace, analysis_prefix=prefix, codex_executable=codex,
+    ))
+    monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
+    monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, callback: (
+        callback("0199aabb-1234-5678-9abc-0123456789ab") or
+        0, "0199aabb-1234-5678-9abc-0123456789ab"
+    ))
+
+    result = runner.run()
+
+    assert result["status"] == "terminal" and result["turn_count"] == 1
+    state = json.loads((workspace / "orchestrator.json").read_text())
+    assert state["session_id"] == result["session_id"]
+    assert state["model"] == "gpt-test" and "terminal_at" in state
+    assert (workspace / "AGENT_CONTRACT.md").is_file()
+    manifest = json.loads((workspace / "tool-manifest.json").read_text())
+    assert "apply_crem_operation" in manifest["tools"]
+    assert calls[-1][1] == "summary"
+
+
+def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path, monkeypatch, capsys):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    session_id = "0199aabb-1234-5678-9abc-0123456789ab"
+
+    class Input(io.StringIO):
+        def close(self):
+            self.saved = self.getvalue()
+
+    class Process:
+        def __init__(self):
+            self.stdin = Input()
+            self.stdout = iter([
+                json.dumps({"type": "thread.started", "thread_id": session_id}) + "\n",
+                json.dumps({"type": "item.completed", "message": "sk-abcdefghijklmnopqrstuvwxyz"}) + "\n",
+            ])
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    process = Process()
+    monkeypatch.setattr("crem_agent.autonomous.subprocess.Popen", lambda *_args, **_kwargs: process)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    observed = []
+    exit_code, discovered = runner._run_turn(
+        {"session_id": None, "model": "gpt-test"}, "contract", observed.append,
+    )
+    assert exit_code == 0 and discovered == session_id and observed == [session_id]
+    assert process.stdin.saved == "contract"
+    output = capsys.readouterr().out
+    assert "sk-" not in output and "REDACTED" in output
+    log = (runner.workspace / "codex-events.jsonl").read_text()
+    assert "sk-" not in log and session_id in log
+
+
+def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    session_id = "0199aabb-1234-5678-9abc-0123456789ab"
+    (workspace / "orchestrator.json").write_text(json.dumps({
+        "run_id": "run-1", "model": "gpt-test", "session_id": session_id,
+        "turn_count": 1, "created_at": "now",
+    }))
+    monkeypatch.setattr("crem_agent.autonomous.rpc_call",
+                        lambda *_args, **_kwargs: _active_state())
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=workspace,
+        analysis_prefix=prefix, codex_executable=codex, max_stalled_turns=1,
+    ))
+    monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
+    monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, _callback: (0, None))
+
+    assert "resume" in runner._command(json.loads((workspace / "orchestrator.json").read_text()))
+    with pytest.raises(StateError, match="without changing authoritative run state"):
+        runner.run()
+    assert json.loads((workspace / "orchestrator.json").read_text())["turn_count"] == 2
+
+
+def test_runner_requires_model_recorded_at_initialization(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.rpc_call",
+                        lambda *_args, **_kwargs: {**_active_state(None), "agent_model": None})
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
+    with pytest.raises(ConfigurationError, match="no agent_model"):
+        runner.run()
+
+
+def test_subscription_preflight_rejects_non_chatgpt_auth(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    monkeypatch.setattr("crem_agent.autonomous.subprocess.run", lambda *_args, **_kwargs:
+                        SimpleNamespace(returncode=0, stdout="Logged in using another method"))
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    with pytest.raises(ConfigurationError, match="ChatGPT subscription"):
+        runner._preflight_subscription()
+
+
+def test_run_cli_builds_autonomous_configuration(tmp_path, monkeypatch, capsys):
+    prefix, _codex, _client = _environment(tmp_path)
+    captured = {}
+
+    def fake(config):
+        captured["config"] = config
+        return {"status": "terminal"}
+
+    monkeypatch.setattr("crem_agent.cli._run_autonomous", fake)
+    assert cli_main([
+        "run", "--run", "run-1", "--model", "gpt-test",
+        "--analysis-prefix", str(prefix), "--workspace", str(tmp_path / "work"),
+    ]) == 0
+    assert captured["config"].run_id == "run-1"
+    assert captured["config"].model == "gpt-test"
+    assert json.loads(capsys.readouterr().out)["result"]["status"] == "terminal"

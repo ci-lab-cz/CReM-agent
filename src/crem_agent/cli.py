@@ -6,6 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .autonomous import AutonomousConfig, run_autonomous
 from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
                           parse_json_object, translate_database_error,
                           translate_filesystem_error)
@@ -52,6 +53,19 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--compatible-query-timeout-seconds", type=float, default=120.0)
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     init.add_argument("--input-seeds", type=Path)
+    run = sub.add_parser("run", help="start or resume the subscription-authenticated autonomous Codex policy")
+    run.add_argument("--run", required=True, dest="run_id",
+                     help="production run ID resolved by the isolated service")
+    run.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    run.add_argument("--model", help="exact Codex model identifier; preserved across resume")
+    run.add_argument("--workspace", type=Path,
+                     help="writable analysis workspace (default: XDG state directory)")
+    run.add_argument("--analysis-prefix", type=Path, default=Path(sys.prefix),
+                     help="writable scientific Python environment used by the search agent")
+    run.add_argument("--max-agent-turns", type=int, default=0,
+                     help="safety cap across resumes; 0 continues until the run is terminal")
+    run.add_argument("--max-stalled-turns", type=int, default=3,
+                     help="fail resumably after this many no-progress Codex turns")
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
     target.add_argument("--run", help="production run ID resolved by the isolated service")
@@ -87,6 +101,15 @@ def _local_call(db: Path, tool: str, payload: dict):
         raise translate_filesystem_error(exc) from exc
 
 
+def _run_autonomous(config: AutonomousConfig):
+    try:
+        return run_autonomous(config)
+    except sqlite3.Error as exc:
+        raise translate_database_error(exc) from exc
+    except OSError as exc:
+        raise translate_filesystem_error(exc) from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
@@ -100,6 +123,13 @@ def main(argv: list[str] | None = None) -> int:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
             result = _initialize(config, input_seeds)
+        elif args.command == "run":
+            result = _run_autonomous(AutonomousConfig(
+                run_id=args.run_id, socket_path=args.socket, model=args.model,
+                workspace=args.workspace, analysis_prefix=args.analysis_prefix,
+                max_agent_turns=args.max_agent_turns,
+                max_stalled_turns=args.max_stalled_turns,
+            ))
         else:
             payload = _payload(args.json)
             if args.run:

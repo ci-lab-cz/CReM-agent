@@ -1,4 +1,3 @@
-"""Deterministic tool layer; the external Codex/Claude session is the search policy."""
+"""Autonomous Codex search policy over an isolated deterministic CReM tool layer."""
 
 __version__ = "0.1.0"
-

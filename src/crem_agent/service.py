@@ -581,6 +581,7 @@ class AgentService:
             ).fetchone()
         return {
             "seeds": seeds, "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),
+            "agent_model": self.metadata["agent_model"],
             "latest_iteration": iteration_state,
             "latest_state_snapshot": dict(snapshot) if snapshot else None,
             "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
