@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .autonomous import AutonomousConfig, run_autonomous
+from .autonomous import AutonomousConfig, local_run_id, run_autonomous
 from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
                           parse_json_object, translate_database_error,
                           translate_filesystem_error)
@@ -55,9 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     init.add_argument("--input-seeds", type=Path)
     run = sub.add_parser("run", help="start or resume a subscription-authenticated Codex/Claude policy")
-    run.add_argument("--run", required=True, dest="run_id",
-                     help="production run ID resolved by the isolated service")
+    run_target = run.add_mutually_exclusive_group(required=True)
+    run_target.add_argument("--run", dest="run_id",
+                            help="production run ID resolved by the isolated service")
+    run_target.add_argument("--db", type=Path,
+                            help="direct same-user development database")
     run.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    run.add_argument("--local-dev", action="store_true",
+                     help="acknowledge that --db has only an advisory, same-user trust boundary")
     run.add_argument("--agent", choices=("codex", "claude"), default="codex",
                      help="subscription CLI used as the molecular-search policy")
     run.add_argument("--model", help="exact provider model identifier; preserved across resume")
@@ -127,8 +132,16 @@ def main(argv: list[str] | None = None) -> int:
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
             result = _initialize(config, input_seeds)
         elif args.command == "run":
+            if args.db is not None and not args.local_dev:
+                raise CLIError(
+                    "InvalidArguments",
+                    "autonomous --db mode is non-isolated; pass --local-dev explicitly",
+                )
+            if args.db is None and args.local_dev:
+                raise CLIError("InvalidArguments", "--local-dev may only be used with --db")
             result = _run_autonomous(AutonomousConfig(
-                run_id=args.run_id, socket_path=args.socket, agent=args.agent, model=args.model,
+                run_id=args.run_id or local_run_id(args.db), socket_path=args.socket,
+                agent=args.agent, model=args.model, db_path=args.db, local_dev=args.local_dev,
                 workspace=args.workspace, analysis_prefix=args.analysis_prefix,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,

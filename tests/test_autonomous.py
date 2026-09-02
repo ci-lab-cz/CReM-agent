@@ -7,7 +7,7 @@ import pytest
 
 from crem_agent.autonomous import (
     AutonomousConfig, AutonomousRunner, _child_environment, _contract,
-    _sanitize_event, _session_id_from_event,
+    _sanitize_event, _session_id_from_event, local_run_id,
 )
 from crem_agent.cli import main as cli_main
 from crem_agent.errors import ConfigurationError, StateError
@@ -50,6 +50,13 @@ def test_autonomous_config_preserves_original_positional_field_order(tmp_path):
     config = AutonomousConfig("run-1", tmp_path / "agent.sock", "gpt-test")
     assert config.agent == "codex"
     assert config.model == "gpt-test"
+
+
+def test_local_run_id_is_stable_and_path_specific(tmp_path):
+    first = local_run_id(tmp_path / "replica.db")
+    assert first == local_run_id(tmp_path / "replica.db")
+    assert first != local_run_id(tmp_path / "other" / "replica.db")
+    assert first.startswith("local-replica-")
 
 
 def test_contract_preserves_scientific_autonomy(tmp_path):
@@ -281,6 +288,37 @@ def test_runner_rejects_agent_provider_mismatch(tmp_path, monkeypatch):
         runner.run()
 
 
+def test_local_autonomous_mode_uses_typed_direct_cli_and_service(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    database = tmp_path / "run.db"
+    database.write_bytes(b"sqlite fixture")
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    service = object()
+    monkeypatch.setattr("crem_agent.autonomous.AgentService.resume",
+                        lambda path: service if path == database.resolve() else None)
+    calls = []
+    monkeypatch.setattr("crem_agent.autonomous.dispatch_tool",
+                        lambda actual, tool, params: calls.append((actual, tool, params)) or {"ok": True})
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id=local_run_id(database), agent="codex", model="gpt-test",
+        workspace=tmp_path / "workspace", analysis_prefix=prefix,
+        codex_executable=codex, db_path=database, local_dev=True,
+    ))
+
+    assert runner._tool_call("inspect_run_state", {}) == {"ok": True}
+    assert calls == [(service, "inspect_run_state", {})]
+    prefix_text = runner._call_prefix()
+    assert "--db" in prefix_text and str(database.resolve()) in prefix_text
+    assert "--local-dev" in prefix_text and "--run" not in prefix_text
+    contract = runner._write_contract()
+    assert "Advisory same-user execution boundary" in contract
+    assert "operating system does\nnot enforce" in contract
+    command = runner._command({"model": "gpt-test", "session_id": None})
+    allowed = [command[index + 1] for index, value in enumerate(command) if value == "--add-dir"]
+    assert str(database.parent) in allowed
+
+
 def test_run_cli_builds_autonomous_configuration(tmp_path, monkeypatch, capsys):
     prefix, _codex, _client = _environment(tmp_path)
     captured = {}
@@ -298,3 +336,31 @@ def test_run_cli_builds_autonomous_configuration(tmp_path, monkeypatch, capsys):
     assert captured["config"].agent == "claude"
     assert captured["config"].model == "sonnet"
     assert json.loads(capsys.readouterr().out)["result"]["status"] == "terminal"
+
+
+def test_run_cli_builds_local_autonomous_configuration(tmp_path, monkeypatch, capsys):
+    prefix, _codex, _client = _environment(tmp_path)
+    database = tmp_path / "run.db"
+    database.write_bytes(b"db")
+    captured = {}
+
+    def fake(config):
+        captured["config"] = config
+        return {"status": "terminal"}
+
+    monkeypatch.setattr("crem_agent.cli._run_autonomous", fake)
+
+    assert cli_main([
+        "run", "--db", str(database), "--local-dev", "--agent", "codex",
+        "--model", "gpt-test", "--analysis-prefix", str(prefix),
+    ]) == 0
+    config = captured["config"]
+    assert config.db_path == database and config.local_dev is True
+    assert config.run_id == local_run_id(database)
+
+
+def test_run_cli_requires_explicit_local_dev_acknowledgement(tmp_path, capsys):
+    assert cli_main(["run", "--db", str(tmp_path / "run.db")]) == 2
+    error = json.loads(capsys.readouterr().out)
+    assert error["error"] == "InvalidArguments"
+    assert "--local-dev" in error["message"]

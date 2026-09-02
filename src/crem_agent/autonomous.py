@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,8 @@ from pathlib import Path
 
 from .errors import ConfigurationError, StateError
 from .rpc import DEFAULT_SOCKET, call as rpc_call
-from .tool_api import ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS
+from .service import AgentService
+from .tool_api import ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS, dispatch_tool
 from .util import canonical_json, utcnow
 
 
@@ -98,6 +100,8 @@ class AutonomousConfig:
     max_stalled_turns: int = 3
     agent: str = "codex"
     claude_executable: Path | None = None
+    db_path: Path | None = None
+    local_dev: bool = False
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.run_id):
@@ -106,6 +110,10 @@ class AutonomousConfig:
             raise ConfigurationError("model must be a non-empty string of at most 128 characters")
         if self.agent not in ("codex", "claude"):
             raise ConfigurationError("agent must be codex or claude")
+        if self.db_path is not None and not self.local_dev:
+            raise ConfigurationError("direct database mode requires explicit local_dev acknowledgement")
+        if self.local_dev and self.db_path is None:
+            raise ConfigurationError("local_dev autonomous mode requires db_path")
         if self.max_agent_turns < 0:
             raise ConfigurationError("max_agent_turns must be non-negative (0 means until terminal)")
         if self.max_stalled_turns <= 0:
@@ -239,23 +247,33 @@ def _atomic_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _authoritative_target(config: AutonomousConfig) -> dict[str, str]:
+    if config.db_path is not None:
+        return {"development_db": str(config.db_path.expanduser().resolve())}
+    return {"service_socket": str(config.socket_path.expanduser().resolve())}
+
+
 def _load_state(path: Path, config: AutonomousConfig) -> dict:
-    socket_path = str(config.socket_path.expanduser().resolve())
+    target = _authoritative_target(config)
     if not path.exists():
         return {"run_id": config.run_id, "agent": config.agent, "model": config.model, "session_id": None,
-                "service_socket": socket_path, "turn_count": 0, "created_at": utcnow()}
+                **target, "turn_count": 0, "created_at": utcnow()}
     try:
         value = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError, TypeError) as exc:
         raise ConfigurationError("autonomous session state is unreadable or invalid") from exc
     if not isinstance(value, dict) or value.get("run_id") != config.run_id:
         raise ConfigurationError("autonomous session state belongs to another run")
-    if value.get("service_socket", socket_path) != socket_path:
-        raise ConfigurationError("autonomous session state belongs to another service socket")
+    unexpected_target = "service_socket" if "development_db" in target else "development_db"
+    if unexpected_target in value:
+        raise ConfigurationError("autonomous session state belongs to another execution mode")
+    for key, expected in target.items():
+        if value.get(key, expected) != expected:
+            raise ConfigurationError("autonomous session state belongs to another authoritative target")
+        value[key] = expected
     if value.get("agent", "codex") != config.agent:
         raise ConfigurationError("autonomous session state belongs to another agent provider")
     value["agent"] = config.agent
-    value["service_socket"] = socket_path
     session_id = value.get("session_id")
     if session_id is not None and (not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id)):
         raise ConfigurationError("autonomous session state contains an invalid agent session ID")
@@ -287,6 +305,9 @@ class AutonomousRunner:
         config.validate()
         self.config = config
         self.socket_path = config.socket_path.expanduser().resolve()
+        self.db_path = config.db_path.expanduser().resolve() if config.db_path is not None else None
+        if self.db_path is not None and (self.db_path.is_symlink() or not self.db_path.is_file()):
+            raise ConfigurationError("development database must be an existing regular non-symlink file")
         self.workspace = (config.workspace or _default_workspace(config.run_id)).expanduser().resolve()
         self.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.workspace.is_symlink() or not self.workspace.is_dir():
@@ -343,6 +364,10 @@ class AutonomousRunner:
             )
 
     def _call_prefix(self) -> str:
+        if self.db_path is not None:
+            return shlex.join([
+                str(self.client_executable), "call", "--db", str(self.db_path), "--local-dev",
+            ])
         return shlex.join([
             str(self.client_executable), "call", "--run", self.config.run_id,
             "--socket", str(self.socket_path),
@@ -354,14 +379,40 @@ class AutonomousRunner:
             self.config.run_id, prefix, self.config.analysis_prefix.resolve(),
             "Claude" if self.config.agent == "claude" else "Codex",
         )
+        if self.db_path is not None:
+            contract += """
+
+## Advisory same-user execution boundary
+
+This run uses explicitly acknowledged same-user local development mode. Treat the
+authoritative run database, deterministic source/environment, docking configuration,
+receptor, protonation setup, and CReM database as logically read-only. Do not open the
+authoritative run database in write mode, issue SQL mutations, replace files, change
+permissions, or patch deterministic code. Make every authoritative mutation only with
+the typed command prefix above. Use exported disposable snapshots for unrestricted SQL
+analysis. These restrictions are experimental instructions; the operating system does
+not enforce them in this mode.
+"""
         (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
         _atomic_json(self.workspace / "tool-manifest.json", _tool_manifest())
         return contract
+
+    def _tool_call(self, tool: str, params: dict) -> dict:
+        if self.db_path is None:
+            return rpc_call(self.socket_path, self.config.run_id, tool, params)
+        return dispatch_tool(AgentService.resume(self.db_path), tool, params)
 
     def _command(self, state: dict) -> list[str]:
         if self.config.agent == "claude":
             return self._claude_command(state)
         common = ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
+        writable_dirs = [self.config.analysis_prefix.resolve()]
+        if self.db_path is not None:
+            writable_dirs.append(self.db_path.parent)
+        access = [
+            "--sandbox", "workspace-write", "--approve-for-me", "--cd", str(self.workspace),
+            *(item for directory in writable_dirs for item in ("--add-dir", str(directory))),
+        ]
         model = state.get("model") or self.config.model
         model_args = ["--model", model] if model else []
         last_message = str(self.workspace / "last-agent-message.txt")
@@ -370,8 +421,7 @@ class AutonomousRunner:
                     "--output-last-message", last_message, state["session_id"], "-"]
         return [
             str(self.agent_executable), "exec", *common, "--color", "never", *model_args,
-            "--sandbox", "workspace-write", "--approve-for-me",
-            "--cd", str(self.workspace), "--add-dir", str(self.config.analysis_prefix.resolve()),
+            *access,
             "--output-last-message", last_message, "-",
         ]
 
@@ -430,10 +480,10 @@ class AutonomousRunner:
 
     def run(self) -> dict:
         self._preflight_subscription()
-        initial = rpc_call(self.socket_path, self.config.run_id, "inspect_run_state", {})
+        initial = self._tool_call("inspect_run_state", {})
         if initial["stopped"]:
             return {"status": "already_terminal", "run_id": self.config.run_id,
-                    "summary": rpc_call(self.socket_path, self.config.run_id, "summary", {})}
+                    "summary": self._tool_call("summary", {})}
         recorded_model = initial.get("agent_model")
         recorded_provider = initial.get("agent_provider", "codex")
         if recorded_provider != self.config.agent:
@@ -500,15 +550,13 @@ class AutonomousRunner:
                         f"{self.config.agent.title()} session exited with status {exit_code}; rerun the same command to resume"
                     )
 
-                current = rpc_call(
-                    self.socket_path, self.config.run_id, "inspect_run_state", {}
-                )
+                current = self._tool_call("inspect_run_state", {})
                 if current["stopped"]:
                     state["terminal_at"] = utcnow()
                     _atomic_json(self.state_path, state)
                     return {"status": "terminal", "run_id": self.config.run_id,
                             "session_id": state["session_id"], "turn_count": state["turn_count"],
-                            "summary": rpc_call(self.socket_path, self.config.run_id, "summary", {})}
+                            "summary": self._tool_call("summary", {})}
                 fingerprint = canonical_json(current)
                 stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint else 0
                 previous_fingerprint = fingerprint
@@ -520,3 +568,10 @@ class AutonomousRunner:
 
 def run_autonomous(config: AutonomousConfig) -> dict:
     return AutonomousRunner(config).run()
+
+
+def local_run_id(path: Path) -> str:
+    resolved = str(path.expanduser().resolve())
+    digest = hashlib.sha256(resolved.encode()).hexdigest()[:12]
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "-", path.stem)[:80] or "run"
+    return f"local-{safe_stem}-{digest}"
