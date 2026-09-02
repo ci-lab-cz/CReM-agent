@@ -24,9 +24,28 @@ python -m pip install -e '.[test,docking,analysis]'
 
 The analysis extra intentionally tracks ProLIF `master` per the experiment requirement. Inspect `run_metadata.dependency_versions_json` for its exact resolved commit. Docking executables and licensed/containerized protonation backends remain backend-specific external requirements.
 
-The autonomous agent may install additional scientifically useful packages into `crem-agent` when needed. It must state the purpose, avoid changing the pinned CReM/EasyDock/ProLIF stack during an active run, and call `record_environment_snapshot` afterward so exact versions and VCS commits are retained in the run DB.
+In isolated production, the autonomous agent installs additional scientific packages only in its writable analysis environment. The pinned service environment is administrator-owned and immutable. In non-isolated development it may install into `crem-agent` when needed, but must avoid changing the pinned stack during an active run and explicitly record whether a snapshot describes the service or analysis environment.
 
-## Initialize and call tools
+## Production isolated service
+
+Production autonomous experiments use separate `search-agent` and
+`crem-agent-svc` Unix identities. The service exclusively owns run databases,
+archived inputs, installed deterministic code, and its pinned environment. The
+search agent calls an explicit typed allowlist over a Unix-domain socket using a
+logical run ID:
+
+```bash
+crem-agent call --run abc123 inspect_crem_db --json '{}'
+crem-agent call --run abc123 query_seed_fragments --json '{"limit":20,"offset":0}'
+```
+
+See [production Unix-identity isolation](docs/production-isolation.md) for
+provisioning, administrator-only run initialization, custom artifacts/analysis,
+systemd hardening, and two-user validation.
+
+## Non-isolated development mode
+
+Direct database paths remain available for unit tests and debugging:
 
 ```bash
 crem-agent initialize_run \
@@ -39,9 +58,12 @@ crem-agent initialize_run \
   --protonation /home/nikonena/projects/gencrem/molgpka.sif \
   --seed 42
 
-crem-agent call --db experiment.agent.db inspect_crem_db --json '{}'
-crem-agent call --db experiment.agent.db query_seed_fragments --json '{"limit":20,"offset":0}'
+crem-agent call --local-dev --db experiment.agent.db inspect_crem_db --json '{}'
+crem-agent call --local-dev --db experiment.agent.db query_seed_fragments --json '{"limit":20,"offset":0}'
 ```
+
+> Same-user direct-library/`--local-dev` mode does not enforce the experimental
+> trust boundary and must not be used for production autonomous-agent runs.
 
 `call` accepts its JSON object from stdin when `--json` is omitted. Every response is a compact JSON object with either `ok: true` or a structured error.
 
@@ -51,10 +73,13 @@ The interface includes:
 - seeds/CReM: `query_seed_fragments`, `select_crem_seeds`, `inspect_crem_db`, `inspect_atoms`, `query_compatible_fragments`, `inspect_fragment`, `apply_crem_operation`, `apply_multistep_path`, `enumerate_stereoisomers`;
 - candidates: `get_candidate_properties`, `filter_candidates`, `deduplicate_candidates`, `record_hypothesis`, `record_rejection`, `record_shortlist`, `submit_for_docking`;
 - docking/results: `dock_seeds`, `dock_pending`, `get_docking_results`, `list_best_molecules`, `inspect_molecule`, `inspect_pose`, `get_budget_status`, `get_top100_status`;
-- optional analysis: `inspect_target`, `analyze_interactions`.
-- environment audit: `record_environment_snapshot` after installing an additional scientific package.
+- optional analysis: `inspect_target`, `analyze_interactions`, `record_custom_analysis`, `import_artifact`, `export_readonly_snapshot`;
+- environment audit: `record_service_environment_snapshot` records the pinned deterministic service;
+  the compatibility alias `record_environment_snapshot` has the same service-only meaning.
+  `record_analysis_environment` records agent-submitted package/provenance data for the writable
+  analysis environment.
 
-Use `AgentService` and the read/query methods of `RunRepository` and `CReMDatabase` for typed orchestration in a persistent agent session. Candidate insertion is intentionally internal and must go through `AgentService.submit_for_docking`, which enforces server-token replay and provenance validation.
+Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-user development/tests only. A production search agent receives neither repository access nor an authoritative DB path and must use the socket tools. Candidate insertion remains internal and goes through `AgentService.submit_for_docking`, which enforces server-token replay and provenance validation.
 
 ## Important semantics
 
@@ -70,11 +95,14 @@ Use `AgentService` and the read/query methods of `RunRepository` and `CReMDataba
 - The actual score-ranked top N is evaluated directly. It is never repaired by diversity substitution.
 - `number_transformation_steps` counts selected path steps; `number_generated_candidates` counts products CReM actually enumerated. A legacy `number_generated` column, if present in an upgraded database, is not written. Duplicate and physicochemical counters are updated only by their filtering tools; `record_rejection` is logging-only.
 - Initial seed docking is explicit through `dock_seeds`; iteration 1 cannot start until every seed is terminal and at least one seed succeeded.
+- `stop_run` is terminal: every optimization/search/docking/environment mutation is rejected afterward. An open iteration becomes `ABORTED`, and an exact repeated stop is idempotent while a different reason/detail is rejected. Read-only inspection remains available; custom analysis is stored with `analysis_scope='POSTHOC'` and cannot change the final run record.
 - The CReM source DB is opened read-only for direct queries. Exact fragment application uses CReM's supported row-ID filtering callback, so RDKit graph editing cannot bypass compatibility.
 
 ## Migrations and restart
 
-`schema_migrations` records idempotent migrations. Existing EasyDock/CReM-opt-compatible `mols` tables are augmented without repurposing raw score or pose fields. On resume, current input hashes are checked against initialization metadata; docking YAML and its referenced files are archived in SQLite. All known SMILES, pending states, successful budget, incomplete iteration, and latest immutable state snapshot are reconstructed from SQLite.
+`schema_migrations` records idempotent migrations. Existing EasyDock/CReM-opt-compatible `mols` tables are augmented without repurposing raw score or pose fields. On resume, current input hashes are checked against initialization metadata. Mutable docking YAML inputs/scripts are copied into service-owned storage. Bare executable names are resolved once with `shutil.which()` and their absolute path, hash, and reported version are recorded; immutable external files are registered and hashed, and OCI images must be digest-pinned. At initialization, each run receives its own frozen docking-protocol manifest covering the backend, score direction, CPU allocation, protonation, archived target/config files, executable/container dependencies, relevant package versions, and deterministic tool source. It is verified before every real docking call. Different runs may deliberately use different protocols for different targets; no global protocol allowlist or cross-run equality requirement is imposed. All known SMILES, pending states, successful budget, incomplete iteration, and latest immutable state snapshot are reconstructed from SQLite.
+
+Databases created before frozen protocol manifests were introduced are migrated structurally but are not silently certified from their current mutable state. Real docking fails closed for such a database; initialize a new isolated run through the trusted administrator path.
 
 ## Reference discrepancies followed deliberately
 

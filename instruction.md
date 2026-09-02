@@ -187,6 +187,12 @@ The agent should accumulate knowledge during that session and adapt its strategy
 
 Do not switch between docking scoring functions or docking protocols during one run.
 
+This immutability is scoped to a single run. Different targets/runs may use
+different administrator-selected docking protocols. At initialization, persist
+a canonical hashed protocol manifest and verify it before every real docking
+call; the agent-facing docking tools must not accept protocol, executable,
+configuration, or path overrides.
+
 Restart/resume support is nevertheless required for interrupted jobs. A resumed agent must reconstruct its previous search state from persistent data rather than begin reasoning from scratch.
 
 The persistent database/state is authoritative; conversational context is not.
@@ -788,6 +794,7 @@ DOCKING
 ANALYZED
 COMPLETE
 FAILED
+ABORTED
 ```
 
 This allows safe restart after interruption.
@@ -1436,6 +1443,19 @@ Do not claim the global CReM chemical space is "exhausted" merely because the cu
 
 If the agent decides to stop before reaching the budget, it must record a concise reason.
 
+Stopping makes optimization state terminal and immutable. Every search, candidate,
+docking, hypothesis, rejection, shortlist, environment-snapshot, iteration-statistic,
+and agent-state mutation must reject a stopped run. If an iteration is still open,
+`stop_run` changes it to `ABORTED`, sets its end timestamp, and records the stop reason
+as its conclusion; it must not mark an incomplete iteration `COMPLETE`.
+
+Repeating `stop_run` is idempotent only for the exact same reason and detail. A later
+attempt to rewrite the terminal record must fail. Read-only inspection remains
+available. Custom scientific analysis may be recorded after stopping only as explicit
+`POSTHOC` evidence and must not change molecules, docking truth, budget, genealogy,
+iterations, or the final run summary. Environment snapshots are not writable after
+stop.
+
 At termination, report whether the asked number of successful candidates and final diversity requirement were satisfied.
 
 ---
@@ -1987,6 +2007,8 @@ The implementation is complete only when all of the following are true:
 * the agent can access poses/PLIF/RDKit/MDAnalysis other analyses when desired;
 * the search strategy is persistently logged in structured form;
 * agent state survives restart;
+* stopped runs reject every optimization-state mutation and abort any open iteration;
+* post-hoc analyses are explicitly classified and cannot change the final run record;
 * the complete CReM path for every docked candidate is reconstructable;
 * final top-100 scaffold/ringless metrics are deterministic and reported;
 * `--max-ringless-fraction` is configurable with default `0.10`;
