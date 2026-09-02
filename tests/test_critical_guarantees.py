@@ -360,10 +360,18 @@ def test_config_rejects_impossible_scaffold_requirement(tmp_path):
                   min_top_scaffolds=11).validate()
 
 
-def test_resume_always_verifies_current_crem_hash(run_db, monkeypatch):
-    monkeypatch.setattr("crem_agent.service.file_sha256", lambda path: "changed")
-    with pytest.raises(ConfigurationError, match="CReM DB"):
+def test_resume_always_verifies_current_crem_identity(run_db, monkeypatch):
+    monkeypatch.setattr("crem_agent.service.file_identity", lambda path: {"st_size": -1})
+    with pytest.raises(ConfigurationError, match="CReM DB filesystem identity"):
         AgentService.resume(run_db)
+
+
+def test_resume_does_not_hash_the_crem_database(run_db, monkeypatch):
+    def unexpected_hash(_path):
+        raise AssertionError("resume must not SHA-256 the CReM database")
+
+    monkeypatch.setattr("crem_agent.service.file_sha256", unexpected_hash)
+    AgentService.resume(run_db)
 
 
 def test_resume_verifies_archived_docking_inputs(run_db, tmp_path, monkeypatch):

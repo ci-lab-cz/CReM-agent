@@ -1,4 +1,6 @@
 import hashlib
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -7,7 +9,7 @@ from crem_agent.service import AgentService, _resolve_score_direction, initializ
 from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError
 from crem_agent.repository import RunRepository
-from crem_agent.util import dependency_provenance, file_sha256
+from crem_agent.util import canonical_json, dependency_provenance, file_identity, file_sha256
 
 
 def test_prolif_is_installed_from_requested_master_commit():
@@ -55,16 +57,31 @@ def test_initialization_persists_external_dependency_records(tmp_path, monkeypat
         def inspect_run_state(self):
             return {"initialized": True}
 
-    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
+    monkeypatch.setattr(
+        "crem_agent.service.CReMDatabase",
+        lambda *_args: SimpleNamespace(info={"version": 2}),
+    )
     monkeypatch.setattr("crem_agent.service.AgentService", InitializedService)
+    real_file_sha256 = file_sha256
+
+    def reject_crem_hash(path):
+        if Path(path) == crem_db:
+            raise AssertionError("the CReM DB must not be SHA-256 hashed")
+        return real_file_sha256(path)
+
+    monkeypatch.setattr("crem_agent.service.file_sha256", reject_crem_hash)
     initialize_run(RunConfig(output_db=output, crem_db=crem_db), external_dependencies=[dependency])
     with connect(output, readonly=True) as conn:
         row = conn.execute("SELECT * FROM run_external_dependencies").fetchone()
         protocol = conn.execute("SELECT * FROM run_docking_protocol WHERE id=1").fetchone()
+        metadata = conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone()
+        metadata_columns = {item[1] for item in conn.execute("PRAGMA table_info(run_metadata)")}
     assert row["role"] == dependency["role"]
     assert row["resolved_reference"] == dependency["resolved_reference"]
     assert row["sha256"] == dependency["sha256"]
     assert len(protocol["manifest_sha256"]) == 64
+    assert metadata["crem_db_identity_json"] == canonical_json(file_identity(crem_db))
+    assert "crem_db_sha256" not in metadata_columns
 
 
 def test_docking_protocol_is_run_scoped_and_frozen(tmp_path, monkeypatch):
@@ -82,7 +99,10 @@ def test_docking_protocol_is_run_scoped_and_frozen(tmp_path, monkeypatch):
                 ).fetchone()[0]
             return {"docking_protocol_sha256": digest}
 
-    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
+    monkeypatch.setattr(
+        "crem_agent.service.CReMDatabase",
+        lambda *_args: SimpleNamespace(info={"version": 2}),
+    )
     monkeypatch.setattr("crem_agent.service.AgentService", InitializedService)
     first = initialize_run(RunConfig(
         output_db=tmp_path / "first.db", crem_db=crem_db,
@@ -107,6 +127,10 @@ def test_docking_protocol_is_run_scoped_and_frozen(tmp_path, monkeypatch):
     service = object.__new__(AgentService)
     service.repo = RunRepository(tmp_path / "first.db")
     service.metadata = service.repo.metadata()
+    service.crem = SimpleNamespace(
+        info={"version": service.metadata["crem_db_schema"]},
+        fragment_set=service.metadata["crem_set"],
+    )
     with pytest.raises(ConfigurationError, match="frozen docking protocol differs"):
         service._verify_docking_protocol()
 

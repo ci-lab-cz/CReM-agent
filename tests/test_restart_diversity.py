@@ -1,13 +1,14 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from crem_agent.errors import ConfigurationError, StateError
+from crem_agent.repository import RunRepository
 from crem_agent.schema import SCHEMA_VERSION, _create_base, connect, migrate
 from crem_agent.service import AgentService
-from crem_agent.util import file_sha256
-from crem_agent.util import utcnow
+from crem_agent.util import file_identity, file_sha256, utcnow
 from conftest import add_candidate, add_seed
 
 
@@ -53,7 +54,7 @@ def test_migrations_are_idempotent(run_db):
         ).fetchone()
 
 
-def test_resume_rejects_changed_external_dependency(run_db, tmp_path, monkeypatch):
+def test_resume_rejects_changed_external_dependency(run_db, tmp_path):
     dependency = tmp_path / "docking-program"
     dependency.write_bytes(b"version-one")
     with connect(run_db) as conn:
@@ -64,15 +65,29 @@ def test_resume_rejects_changed_external_dependency(run_db, tmp_path, monkeypatc
              file_sha256(dependency), "1", "{}", "2026-01-01T00:00:00Z"),
         )
     service = AgentService(run_db)
-    crem_path = Path(service.metadata["crem_db_path"])
-    real_hash = file_sha256
-    monkeypatch.setattr(
-        "crem_agent.service.file_sha256",
-        lambda path: service.metadata["crem_db_sha256"] if Path(path) == crem_path else real_hash(path),
-    )
     service._verify_current_inputs()
     dependency.write_bytes(b"version-two")
     with pytest.raises(ConfigurationError, match="external dependency differs"):
+        service._verify_current_inputs()
+
+
+def test_crem_db_filesystem_identity_detects_in_place_change(run_db, tmp_path):
+    crem_db = tmp_path / "crem.db"
+    crem_db.write_bytes(b"version-one")
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE run_metadata SET crem_db_path=?,crem_db_identity_json=? WHERE id=1",
+            (str(crem_db), json.dumps(file_identity(crem_db), sort_keys=True, separators=(",", ":"))),
+        )
+    service = object.__new__(AgentService)
+    service.repo = RunRepository(run_db)
+    service.metadata = service.repo.metadata()
+    service.crem = SimpleNamespace(info={"version": 2}, fragment_set=service.metadata["crem_set"])
+    service._verify_current_inputs()
+
+    crem_db.write_bytes(b"version-two")
+
+    with pytest.raises(ConfigurationError, match="filesystem identity differs"):
         service._verify_current_inputs()
 
 

@@ -7,10 +7,12 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from crem_agent.boundary import RunStore, _copy_regular, _open_regular_readonly
+from crem_agent.boundary import (RunStore, _copy_regular, _open_regular_readonly,
+                                 _require_immutable_regular)
 from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError
@@ -43,8 +45,23 @@ def test_run_store_rejects_paths_and_symlinked_runs(tmp_path):
         store.run_dir("linked")
 
 
+def test_canonical_crem_db_must_be_administrator_owned_and_read_only(tmp_path):
+    database = tmp_path / "crem.db"
+    database.write_bytes(b"crem")
+    database.chmod(0o444)
+    assert _require_immutable_regular(database, frozenset({os.getuid()})) == database
+
+    database.chmod(0o644)
+    with pytest.raises(ConfigurationError, match="no filesystem write bits"):
+        _require_immutable_regular(database, frozenset({os.getuid()}))
+
+    database.chmod(0o444)
+    with pytest.raises(ConfigurationError, match="not administrator-owned"):
+        _require_immutable_regular(database, frozenset({os.getuid() + 1}))
+
+
 def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, monkeypatch):
-    store = RunStore(tmp_path / "runs")
+    store = RunStore(tmp_path / "runs", administrator_input_uids={os.getuid()})
     canonical = tmp_path / "canonical-crem.db"
     canonical.write_bytes(b"crem")
     canonical.chmod(0o440)
@@ -58,7 +75,12 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     executable.write_text("#!/bin/sh\nexit 0\n")
     executable.chmod(0o500)
     monkeypatch.setattr("crem_agent.boundary.shutil.which", lambda name: str(executable) if name == "qvina" else None)
-    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
+    monkeypatch.setattr(
+        "crem_agent.service.CReMDatabase",
+        lambda _path, fragment_set, *_args: SimpleNamespace(
+            info={"version": 2}, fragment_set=fragment_set
+        ),
+    )
     result = store.initialize("abc123", RunConfig(
         output_db=tmp_path / "agent-selected.db", crem_db=canonical,
         docking_config=docking, receptor=receptor,

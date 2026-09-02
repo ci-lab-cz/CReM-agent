@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +11,10 @@ from crem_agent.repository import RunRepository
 from crem_agent.service import initialize_run
 from crem_agent.util import (acquire_initialization_lock,
                              release_initialization_lock, resolve_run_path)
+
+
+def _fake_crem_database(*_args):
+    return SimpleNamespace(info={"version": 2})
 
 
 def _inputs(tmp_path):
@@ -31,7 +37,7 @@ def test_local_initialization_fault_is_clean_and_retryable(tmp_path, monkeypatch
     crem, receptor, seeds = _inputs(case)
     output = case / "run.db"
     config = RunConfig(output_db=output, crem_db=crem, receptor=receptor)
-    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
+    monkeypatch.setattr("crem_agent.service.CReMDatabase", _fake_crem_database)
 
     def fail(current):
         if current == stage:
@@ -54,7 +60,7 @@ def test_local_seed_failure_cleans_partially_initialized_database(tmp_path, monk
     crem, receptor, seeds = _inputs(tmp_path)
     output = tmp_path / "run.db"
     config = RunConfig(output_db=output, crem_db=crem, receptor=receptor)
-    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
+    monkeypatch.setattr("crem_agent.service.CReMDatabase", _fake_crem_database)
     original = RunRepository.insert_seed
     calls = 0
 
@@ -95,10 +101,10 @@ def test_production_directory_publication_is_atomic(tmp_path, monkeypatch, stage
     executable.write_text("#!/bin/sh\nexit 0\n")
     executable.chmod(0o500)
     docking.write_text(f"protein: {protein}\nscript_file: {executable.name}\n")
-    store = RunStore(case / "runs")
+    store = RunStore(case / "runs", administrator_input_uids={os.getuid()})
     config = RunConfig(output_db=case / "ignored.db", crem_db=crem,
                        receptor=receptor, docking_config=docking)
-    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
+    monkeypatch.setattr("crem_agent.service.CReMDatabase", _fake_crem_database)
 
     def fail(current):
         if current == stage:
@@ -139,9 +145,9 @@ def test_run_owned_path_resolution_rejects_escape_and_symlink(tmp_path):
 def test_active_initialization_lock_blocks_and_stale_lock_is_reused(tmp_path, monkeypatch):
     crem, _receptor, _seeds = _inputs(tmp_path)
     crem.chmod(0o440)
-    store = RunStore(tmp_path / "runs")
+    store = RunStore(tmp_path / "runs", administrator_input_uids={os.getuid()})
     config = RunConfig(output_db=tmp_path / "ignored.db", crem_db=crem)
-    monkeypatch.setattr("crem_agent.service.CReMDatabase", lambda *_args: None)
+    monkeypatch.setattr("crem_agent.service.CReMDatabase", _fake_crem_database)
     lock = store.root / ".init-target.lock"
     lock_fd = acquire_initialization_lock(lock)
     try:

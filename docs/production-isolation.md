@@ -64,12 +64,17 @@ sudo -u crem-agent-svc /opt/crem-agent-service/bin/crem-agent-server initialize 
   --runs-root /var/lib/crem-agent/runs --run abc123 --manifest /srv/run-staging/run.json
 ```
 
-The initializer rejects symlink/non-regular canonical inputs and canonical
-files writable by group/other. It copies the receptor, docking YAML, protein,
+The initializer rejects symlink/non-regular canonical inputs. The CReM DB must
+be root/administrator-owned with no filesystem write bits (for example,
+root:`crem-agent-svc` mode `0440`); this is checked using the production
+`RunStore` default and is not selectable through the manifest or RPC. It copies
+the receptor, docking YAML, protein,
 protein-setup file, local docking script, and optional seed file before calling
 the existing deterministic initializer. The large CReM DB and protonation SIF
-remain immutable canonical inputs. Bare docking commands are resolved through
-the service administrator's `PATH`; initialization fails if resolution fails.
+remain immutable canonical inputs. The CReM DB is identified by path, device,
+inode, size, nanosecond modification/change times, schema version, and selected
+fragment set rather than a full-file SHA-256. Bare docking commands are resolved
+through the service administrator's `PATH`; initialization fails if resolution fails.
 The resolved absolute executable path, SHA-256, and bounded `--version` output
 are stored as dependency provenance. External executables/SIF files must be
 administrator-controlled and non-group/other-writable, and their hashes are

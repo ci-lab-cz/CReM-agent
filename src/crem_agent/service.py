@@ -25,7 +25,7 @@ from .schema import SCHEMA_VERSION, connect, migrate
 from .util import (acquire_initialization_lock, canonical_json,
                    dependency_provenance, dependency_versions,
                    environment_inventory, file_sha256, finalize_sqlite,
-                   fsync_directory, git_commit, relative_run_path,
+                   file_identity, fsync_directory, git_commit, relative_run_path,
                    release_initialization_lock, resolve_run_path,
                    source_tree_sha256, stable_child_seed, utcnow)
 
@@ -221,7 +221,9 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
     score_direction = _resolve_score_direction(config)
     protonation = _protonation_config(config.protonation)
     input_files = _input_files(config, external_dependencies)
-    CReMDatabase(config.crem_db, config.crem_set, config.radius_min, config.radius_max)
+    crem_database = CReMDatabase(
+        config.crem_db, config.crem_set, config.radius_min, config.radius_max
+    )
     migrate(config.output_db, utcnow())
     _initialization_stage("after_migration")
     master_seed = config.seed if config.seed is not None else random.SystemRandom().randrange(1, 2**31)
@@ -238,14 +240,16 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """INSERT INTO run_metadata(id,run_start,tool_git_commit,tool_source_sha256,crem_git_commit,crem_version,crem_db_path,
-               crem_db_sha256,crem_db_schema,crem_set,receptor_sha256,docking_config_sha256,docking_backend,
+               crem_db_identity_json,crem_db_schema,crem_set,receptor_sha256,docking_config_sha256,docking_backend,
                docking_score_direction,
                docking_backend_version,protonation_config,agent_model,agent_environment_json,dependency_versions_json,
                random_seed,property_limits_json,radius_min,radius_max,n_seeds,max_successful_dockings,max_dock_batch,
                top_n,min_top_scaffolds,max_ringless_fraction,store_shortlist,ncpu,config_json)
                VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (utcnow(), _tool_commit(root), tool_source_hash, _crem_commit(versions["crem"] or ""), versions["crem"] or "UNKNOWN",
-             str(config.crem_db.resolve()), file_sha256(config.crem_db), 2, config.crem_set, receptor_hash, dock_hash,
+             str(config.crem_db.resolve()), canonical_json(file_identity(config.crem_db)),
+             crem_database.info["version"], config.crem_set,
+             receptor_hash, dock_hash,
              config.docking_backend, score_direction, versions.get("easydock"), canonical_json(protonation),
              config.agent_model, canonical_json({"python": os.sys.version.split()[0], "platform": os.sys.platform}),
              canonical_json(dependency_metadata), master_seed, canonical_json(config.limits.__dict__), config.radius_min,
@@ -445,8 +449,8 @@ class AgentService:
             mismatches = {k: (service.metadata[k], v) for k, v in comparisons.items() if service.metadata[k] != v}
             if mismatches:
                 raise ConfigurationError(f"restart configuration mismatch: {mismatches}")
-            if file_sha256(expected.crem_db) != service.metadata["crem_db_sha256"]:
-                raise ConfigurationError("CReM DB hash differs from the initialized run")
+            if file_identity(expected.crem_db) != json.loads(service.metadata["crem_db_identity_json"]):
+                raise ConfigurationError("CReM DB filesystem identity differs from the initialized run")
             if canonical_json(_protonation_config(expected.protonation)) != service.metadata["protonation_config"]:
                 raise ConfigurationError("protonation program/container or container hash differs from the initialized run")
         service.repo._reconcile_all_iteration_docking_counts()
@@ -454,8 +458,20 @@ class AgentService:
 
     def _verify_current_inputs(self) -> None:
         crem_path = Path(self.metadata["crem_db_path"])
-        if not crem_path.is_file() or file_sha256(crem_path) != self.metadata["crem_db_sha256"]:
-            raise ConfigurationError("CReM DB is missing or its hash differs from the initialized run")
+        try:
+            current_identity = file_identity(crem_path)
+        except OSError as exc:
+            raise ConfigurationError("CReM DB is missing or is not a regular file") from exc
+        try:
+            recorded_identity = json.loads(self.metadata["crem_db_identity_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ConfigurationError("stored CReM DB filesystem identity is invalid") from exc
+        if current_identity != recorded_identity:
+            raise ConfigurationError("CReM DB filesystem identity differs from the initialized run")
+        if self.crem.info.get("version") != self.metadata["crem_db_schema"]:
+            raise ConfigurationError("CReM DB schema differs from the initialized run")
+        if self.crem.fragment_set != self.metadata["crem_set"]:
+            raise ConfigurationError("CReM fragment set differs from the initialized run")
         with connect(self.db_path, readonly=True) as conn:
             archived = [dict(row) for row in conn.execute(
                 "SELECT role,original_path,sha256 FROM run_input_files ORDER BY role"

@@ -238,8 +238,8 @@ be increasingly expensive.
 **Minimal fix:** Provide a cursor containing per-radius row positions and the bounded
 deduplication state, or a run-local bounded catalog built once for agent inspection.
 
-**Risks/tradeoffs:** A cursor must remain tied to the immutable CReM DB hash and selected
-fragment set.
+**Risks/tradeoffs:** A cursor must remain tied to the immutable CReM DB filesystem
+identity and selected fragment set.
 
 **Validation:** Page concatenation must equal a shallow exhaustive fixture with no
 duplicates; benchmark deep pages on the real DB.
@@ -353,27 +353,6 @@ Prefer a recorded acknowledgement workflow if drift is allowed.
 
 **Validation:** Retain the strict docking tests; additionally test changed CReM,
 ProLIF, and unrelated packages under strict and acknowledged-resume modes.
-
-### 18a. Do not hash the 44 GB CReM DB on every CLI call
-
-**Issue:** Every `crem-agent call` invokes `AgentService.resume()`, which recomputes the
-complete CReM DB SHA-256 before dispatch. With the supplied ~44 GB database this can
-dominate every small inspection/action with minutes of I/O and repeatedly evict useful
-filesystem cache. Large protonation images and other inputs are also rehashed.
-
-**Minimal fix:** Separate a strict verification operation from cheap per-call checks.
-Persist size/mtime/inode (or a platform file identity) alongside the initialization
-hash, use those for normal calls, and recompute the full hash at explicit resume/run
-boundaries or when identity changes. A long-lived local service can verify once per
-session.
-
-**Risks/tradeoffs:** Metadata-only checks cannot detect in-place modification that
-preserves timestamps/size. Keep an explicit strict hash mode and immutable/read-only
-input permissions; the trust-boundary fix in item 0 makes caching safer.
-
-**Validation:** Measure consecutive CLI latency and bytes read; changed size/mtime,
-replaced inode, in-place mutation, strict verification, and a long-lived service
-restart.
 
 ### 18b. Do not rerun write migrations on every read-only CLI call
 

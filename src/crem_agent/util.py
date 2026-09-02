@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -28,6 +29,20 @@ def file_sha256(path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
         while chunk := stream.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def file_identity(path: Path | str) -> dict[str, int]:
+    """Return the cheap authoritative identity used for the large immutable CReM DB."""
+    info = os.stat(path, follow_symlinks=True)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    return {
+        "st_dev": info.st_dev,
+        "st_ino": info.st_ino,
+        "st_size": info.st_size,
+        "st_mtime_ns": info.st_mtime_ns,
+        "st_ctime_ns": info.st_ctime_ns,
+    }
 
 
 def relative_run_path(path: Path, run_root: Path) -> str:

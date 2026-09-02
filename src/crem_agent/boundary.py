@@ -121,11 +121,13 @@ def _hash_fd(fd: int) -> str:
     return digest.hexdigest()
 
 
-def _require_immutable_regular(path: Path) -> Path:
+def _require_immutable_regular(path: Path, administrator_uids: frozenset[int]) -> Path:
     fd, resolved, info = _open_regular_readonly(path)
     os.close(fd)
-    if info.st_mode & 0o022:
-        raise ConfigurationError(f"canonical input is writable by group/other: {resolved}")
+    if info.st_uid not in administrator_uids:
+        raise ConfigurationError(f"canonical CReM DB is not administrator-owned: {resolved}")
+    if info.st_mode & 0o222:
+        raise ConfigurationError(f"canonical CReM DB must have no filesystem write bits: {resolved}")
     return resolved
 
 
@@ -183,7 +185,8 @@ class RunStore:
     """Resolve logical run IDs into service-owned storage without accepting DB paths."""
 
     def __init__(self, root: Path | str, exports_root: Path | str | None = None,
-                 *, enforce_owner: bool = True, exports_gid: int | None = None):
+                 *, enforce_owner: bool = True, exports_gid: int | None = None,
+                 administrator_input_uids: set[int] | None = None):
         requested_root = Path(root).expanduser()
         if requested_root.is_symlink():
             raise ConfigurationError("run storage root may not be a symlink")
@@ -202,6 +205,11 @@ class RunStore:
             os.chown(self.exports_root, -1, exports_gid)
         self.exports_gid = exports_gid
         _require_real_directory(self.exports_root, owner_uid=self.owner_uid)
+        self.administrator_input_uids = frozenset(
+            {0} if administrator_input_uids is None else administrator_input_uids
+        )
+        if not self.administrator_input_uids:
+            raise ConfigurationError("at least one administrator input owner UID is required")
 
     def run_dir(self, run_id: str, *, require_exists: bool = True) -> Path:
         path = self.root / validate_run_id(run_id)
@@ -271,7 +279,7 @@ class RunStore:
                 seeds = inputs / f"input-seeds{suffix}"
                 _copy_regular(input_seeds, seeds)
                 _boundary_initialization_stage("after_seed_archive")
-            crem_db = _require_immutable_regular(config.crem_db)
+            crem_db = _require_immutable_regular(config.crem_db, self.administrator_input_uids)
             protonation = config.protonation
             if protonation and Path(protonation).suffix.lower() == ".sif":
                 dependency = _external_file_dependency(

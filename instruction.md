@@ -1338,7 +1338,12 @@ allowed radii: 3, 4, 5
 
 The agent may inspect and reason about all fragments **within the selected set**, including their frequency, structure, properties, attachment context and other available metadata, but it must not query other sets as alternative chemical sources during that run.
 
-The CReM database file itself remains immutable/read-only.
+The CReM database file itself remains immutable/read-only. Do not compute a full
+SHA-256 of this large database by default. Record and validate its filesystem identity
+(`st_dev`, `st_ino`, `st_size`, `st_mtime_ns`, and `st_ctime_ns`), schema version, and
+configured fragment set. In isolated production mode it must be administrator-owned
+and have no filesystem write bits, so neither the non-root service identity nor the
+search-agent identity can modify it.
 
 ---
 # 30. Restart and recovery
@@ -1385,7 +1390,8 @@ Record:
 * agent selection rationale for automatically selected seeds;
 * configured CReM fragment set;
 * CReM commit;
-* CReM DB hash;
+* CReM DB path and filesystem identity (`st_dev`, `st_ino`, `st_size`, `st_mtime_ns`,
+  `st_ctime_ns`), schema version, and configured fragment set;
 * tool git commit;
 * dependency versions;
 * RDKit version;
