@@ -197,6 +197,35 @@ Restart/resume support is nevertheless required for interrupted jobs. A resumed 
 
 The persistent database/state is authoritative; conversational context is not.
 
+The production CLI must provide `crem-agent run --run <run-id>` as the autonomous
+launcher around the already initialized isolated run. Trusted initialization remains a
+separate administrator/service-identity operation; do not collapse it into the
+search-agent command and thereby grant the agent authoritative filesystem access.
+
+The launcher must use the locally installed Codex CLI through ChatGPT subscription
+authentication, never an SDK or hosted-LLM API credential. It must verify the reported
+authentication mode, preserve the exact `agent_model` fixed in run metadata, create a
+writable analysis workspace, supply a generated scientific contract and exact typed
+tool manifest, and start one persistent non-ephemeral Codex thread. Record its thread ID
+and JSON events only as non-authoritative analysis-workspace state. Persist the thread
+ID as soon as Codex reports it, so external interruption cannot lose resumability.
+
+On launcher restart, resume that same thread. Before every new/resumed turn, require the
+agent to inspect authoritative run state and reconstruct strategy from database history
+and the latest state snapshot. If a successful Codex turn ends while the run remains
+active, resume it with a neutral continuation instruction; do not inject molecular
+choices. Stop automatic continuation after a configurable number of consecutive turns
+with no authoritative state change and leave the run/session resumable. Never infer a
+scientific stop reason in deterministic orchestration.
+
+The Codex child receives an allowlisted environment rooted in the writable analysis
+Python environment. It may install scientific packages and create arbitrary analysis
+scripts/artifacts there, but it cannot mutate the service-owned run DB, frozen docking
+protocol, archived inputs, deterministic code, or service environment. The generated
+contract must preserve freedom to select parents/sites/fragments/operations, inspect
+the read-only CReM DB, use target/pose/ProLIF or invented analyses, and propose fragment
+row IDs directly for official CReM validation.
+
 ---
 
 # 6. Starting molecules

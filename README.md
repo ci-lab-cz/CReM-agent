@@ -1,6 +1,6 @@
 # CReM Agent Tools
 
-This standalone repository is a deterministic scientific tool layer for an external long-running Codex or Claude session. The external agent is the molecular-search policy. This code does not choose parents, sites, operations, fragments, ranking methods, or exploration/exploitation strategies.
+This standalone repository combines a subscription-authenticated autonomous Codex launcher with an isolated deterministic scientific tool layer. Codex is the molecular-search policy. Deterministic code does not choose parents, sites, operations, fragments, ranking methods, or exploration/exploitation strategies.
 
 The agent must be run through the user's interactive Codex/Claude subscription session. This repository does not call hosted LLM APIs, use OpenAI/Anthropic SDKs, accept or read API tokens/keys, or require an API billing account. Subscription authentication stays entirely outside the repository and its run databases.
 
@@ -42,6 +42,45 @@ crem-agent call --run abc123 query_seed_fragments --json '{"limit":20,"offset":0
 See [production Unix-identity isolation](docs/production-isolation.md) for
 provisioning, administrator-only run initialization, custom artifacts/analysis,
 systemd hardening, and two-user validation.
+
+## Autonomous run
+
+Run initialization remains an administrator operation because the search-agent Unix
+identity must not choose or write authoritative paths/protocol files. Set `agent_model`
+to the exact intended Codex model in the initialization manifest. Then, from the
+writable `crem-agent-analysis` environment under the `search-agent` identity:
+
+```bash
+codex login status   # must report: Logged in using ChatGPT
+
+crem-agent run \
+  --run abc123 \
+  --socket /run/crem-agent/agent.sock \
+  --model gpt-5.4-mini
+```
+
+This is the single command that starts the molecular-search agent after trusted run
+creation. It creates a private analysis workspace under
+`$XDG_STATE_HOME/crem-agent/runs/<run-id>` (or `~/.local/state/...`), writes the typed
+tool manifest and scientific contract, launches `codex exec`, and continues/resumes
+the same Codex thread until `stop_run` makes the authoritative run terminal. Repeating
+the exact command after interruption resumes the persisted thread and reconstructs
+strategy from authoritative run state. `--workspace` can select another agent-writable
+location. `--analysis-prefix` defaults to the active Python environment and must be
+writable; Codex may install arbitrary scientific packages there.
+
+The launcher requires ChatGPT subscription authentication, uses no hosted-LLM SDK,
+does not accept API credentials, and gives Codex an allowlisted child environment.
+Codex events and its session ID are stored only in the non-authoritative analysis
+workspace. The deterministic run DB remains accessible only through typed RPC tools.
+The launcher exits resumably on a Codex error or after three completed turns with no
+authoritative state progress; change this liveness guard with `--max-stalled-turns`.
+`--max-agent-turns 0` (the default) means continue until terminal.
+
+See [autonomous runner details](docs/autonomous-runner.md) for lifecycle and failure
+semantics. The administrator initialization and autonomous search invocation are
+intentionally separate identities; combining them into one unprivileged command would
+break the OS-level provenance boundary.
 
 ## Non-isolated development mode
 

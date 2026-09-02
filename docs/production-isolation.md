@@ -55,6 +55,7 @@ readable by the service identity. It contains `RunConfig` fields except
   "docking_config": "/srv/run-staging/qvina.yml",
   "receptor": "/srv/run-staging/receptor.pdbqt",
   "protonation": "/opt/crem-agent-inputs/molgpka.sif",
+  "agent_model": "gpt-5.4-mini",
   "seed": 42,
   "max_successful_dockings": 1000,
   "max_dock_batch": 20,
@@ -129,10 +130,16 @@ either relaxation weakens the example's privilege floor.
 From `search-agent`:
 
 ```bash
-crem-agent call --run abc123 inspect_run_state --json '{}'
-crem-agent call --run abc123 inspect_atoms --json '{"smiles":"CCO"}'
-crem-agent call --run abc123 submit_for_docking --json '{...}'
+conda activate crem-agent-analysis
+codex login status
+crem-agent run --run abc123 --model gpt-5.4-mini
 ```
+
+`crem-agent run` is the normal autonomous interface. The supplied model must equal the
+immutable `agent_model` recorded during administrator initialization. It launches and
+resumes one subscription-authenticated Codex thread, while the agent itself repeatedly
+uses the typed `crem-agent call` operations. Direct calls remain useful for operator
+inspection and debugging.
 
 `--run` is the production interface. It cannot select a database path. The
 server resolves the run ID, checks the DB is a regular service-owned file with
@@ -148,6 +155,13 @@ reflection, server-side file writes, or service filesystem paths. Target and
 interaction tools resolve archived run inputs internally. Candidate submission
 still replays and validates CReM provenance in `AgentService`; the OS boundary
 does not replace scientific validation.
+
+The launcher itself runs as `search-agent`, never as `crem-agent-svc`. Its Codex child
+receives an allowlisted environment with the writable analysis environment first on
+`PATH`; parent credential variables are not inherited. Codex subscription files remain
+outside run metadata/logs. The Codex sandbox is workspace-write with automatic approval
+review, and the writable analysis prefix is added explicitly so package installation
+does not require write access to the immutable service environment.
 
 Every allowlisted tool also has a centralized required/optional parameter schema.
 Missing required fields and every unknown field are rejected before the run is
