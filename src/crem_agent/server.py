@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+import argparse
+import grp
+import json
+import logging
+import os
+import pwd
+import socket
+import socketserver
+import stat
+import struct
+import threading
+from pathlib import Path
+
+from .boundary import RunStore, _open_regular_readonly, validate_run_id
+from .config import PropertyLimits, RunConfig
+from .errors import AgentToolError, ConfigurationError
+from .rpc import DEFAULT_SOCKET, encode_message, recv_message
+from .service import AgentService
+from .tool_api import ALLOWED_TOOLS, dispatch_tool, validate_tool_params
+from .util import source_tree_sha256
+
+
+BOUNDARY_TOOLS = frozenset({"import_artifact", "export_readonly_snapshot"})
+BOUNDARY_PARAM_SCHEMAS = {
+    "import_artifact": (
+        frozenset({"logical_name", "content_base64"}),
+        frozenset({"artifact_type", "sha256", "metadata"}),
+    ),
+    "export_readonly_snapshot": (frozenset(), frozenset()),
+}
+LOGGER = logging.getLogger(__name__)
+
+
+class _ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class AgentRPCServer:
+    def __init__(self, socket_path: Path | str, store: RunStore, *, allowed_uids: set[int] | None = None,
+                 socket_mode: int = 0o660, socket_gid: int | None = None,
+                 service_factory=None):
+        self.socket_path = Path(socket_path)
+        self.store = store
+        self.allowed_uids = allowed_uids
+        if socket_mode & 0o007:
+            raise ConfigurationError("service socket may not grant permissions to other users")
+        self.socket_mode = socket_mode
+        self.socket_gid = socket_gid
+        self.service_factory = service_factory or AgentService.resume
+        repository_root = Path(__file__).resolve().parents[2]
+        source_root = repository_root if (repository_root / "src" / "crem_agent").is_dir() else Path(__file__).resolve().parent
+        self.source_sha256 = source_tree_sha256(source_root)
+        self._locks: dict[str, threading.RLock] = {}
+        self._services: dict[str, AgentService] = {}
+        self._registry_lock = threading.Lock()
+        self._server: _ThreadingUnixServer | None = None
+
+    def _prepare_socket(self) -> None:
+        self.socket_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        parent_info = self.socket_path.parent.lstat()
+        if not stat.S_ISDIR(parent_info.st_mode) or self.socket_path.parent.is_symlink() or parent_info.st_uid != os.geteuid():
+            raise ConfigurationError("socket parent must be a real service-owned directory")
+        if parent_info.st_mode & 0o022:
+            raise ConfigurationError("socket parent may not be writable by group/other")
+        os.chmod(self.socket_path.parent, 0o755)
+        if self.socket_path.exists() or self.socket_path.is_symlink():
+            info = self.socket_path.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+                raise ConfigurationError("refusing to replace a non-socket or foreign-owned socket path")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(str(self.socket_path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                pass
+            else:
+                raise ConfigurationError("another crem-agent server is already listening")
+            finally:
+                probe.close()
+            self.socket_path.unlink()
+
+    def _peer_allowed(self, connection: socket.socket) -> bool:
+        if self.allowed_uids is None:
+            return True
+        if not hasattr(socket, "SO_PEERCRED"):
+            raise ConfigurationError("peer credential checks require Linux SO_PEERCRED")
+        raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", raw)
+        return uid in self.allowed_uids
+
+    def _service_and_lock(self, run_id: str) -> tuple[AgentService, threading.RLock]:
+        validate_run_id(run_id)
+        with self._registry_lock:
+            lock = self._locks.setdefault(run_id, threading.RLock())
+            service = self._services.get(run_id)
+            if service is None:
+                service = self.service_factory(self.store.db_path(run_id))
+                recorded_hash = service.metadata.get("tool_source_sha256")
+                if recorded_hash not in (None, "UNKNOWN", self.source_sha256):
+                    raise ConfigurationError("installed deterministic service source differs from run initialization")
+                self._services[run_id] = service
+        return service, lock
+
+    def dispatch(self, request: dict) -> object:
+        if not isinstance(request, dict):
+            raise ConfigurationError("RPC request must be a JSON object")
+        if set(request) - {"run_id", "tool", "params"}:
+            raise ConfigurationError("RPC request contains unknown top-level fields")
+        run_id = validate_run_id(request.get("run_id"))
+        tool = request.get("tool")
+        params = request.get("params", {})
+        if not isinstance(tool, str) or tool not in ALLOWED_TOOLS | BOUNDARY_TOOLS:
+            raise ConfigurationError(f"unknown or disallowed tool: {tool}")
+        if not isinstance(params, dict):
+            raise ConfigurationError("params must be a JSON object")
+        if tool in BOUNDARY_TOOLS:
+            required, optional = BOUNDARY_PARAM_SCHEMAS[tool]
+            missing = required - params.keys()
+            unknown = params.keys() - required - optional
+            if missing:
+                raise ConfigurationError(f"missing required parameters for {tool}: {sorted(missing)}")
+            if unknown:
+                raise ConfigurationError(f"unknown parameters for {tool}: {sorted(unknown)}")
+        else:
+            validate_tool_params(tool, params, isolated=True)
+        service, lock = self._service_and_lock(run_id)
+        # A per-run lock deliberately serializes reads as well as writes. This is
+        # small and conservative; separate runs remain concurrent.
+        with lock:
+            if tool == "import_artifact":
+                return self.store.import_artifact(service, params)
+            if tool == "export_readonly_snapshot":
+                return self.store.export_snapshot(run_id)
+            return dispatch_tool(service, tool, params, isolated=True)
+
+    def request_response(self, request: object) -> dict:
+        try:
+            result = self.dispatch(request)
+            return {"ok": True, "result": result}
+        except AgentToolError as exc:
+            return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+        except Exception:
+            tool = request.get("tool") if isinstance(request, dict) else None
+            run_id = request.get("run_id") if isinstance(request, dict) else None
+            LOGGER.exception("unhandled RPC failure for tool=%r run_id=%r", tool, run_id)
+            return {
+                "ok": False,
+                "error": "InternalServiceError",
+                "message": "internal deterministic service error",
+            }
+
+    def serve_forever(self) -> None:
+        self._prepare_socket()
+        owner = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                try:
+                    if not owner._peer_allowed(self.request):
+                        raise ConfigurationError("Unix peer identity is not authorized")
+                    response = owner.request_response(recv_message(self.request))
+                except AgentToolError as exc:
+                    response = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+                except Exception:
+                    LOGGER.exception("unhandled RPC boundary failure")
+                    response = {"ok": False, "error": "InternalServiceError",
+                                "message": "internal deterministic service error"}
+                try:
+                    try:
+                        encoded = encode_message(response)
+                    except AgentToolError as exc:
+                        encoded = encode_message({"ok": False, "error": type(exc).__name__, "message": str(exc)})
+                    self.request.sendall(encoded)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self._server = _ThreadingUnixServer(str(self.socket_path), Handler)
+        os.chmod(self.socket_path, self.socket_mode)
+        if self.socket_gid is not None:
+            os.chown(self.socket_path, -1, self.socket_gid)
+        try:
+            self._server.serve_forever(poll_interval=0.2)
+        finally:
+            self._server.server_close()
+            self.socket_path.unlink(missing_ok=True)
+
+    def shutdown(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+
+
+def _octal(value: str) -> int:
+    mode = int(value, 8)
+    if mode & ~0o777:
+        raise argparse.ArgumentTypeError("mode must be an octal permission mode")
+    return mode
+
+
+def _manifest_config(path: Path, output: Path) -> tuple[RunConfig, Path | None]:
+    fd, _resolved, _info = _open_regular_readonly(path)
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        value = json.load(stream)
+    if not isinstance(value, dict):
+        raise ConfigurationError("initialization manifest must be a JSON object")
+    seed_value = value.pop("input_seeds", None)
+    seeds = Path(seed_value) if seed_value else None
+    if "output_db" in value:
+        raise ConfigurationError("manifest may not select output_db; the run store owns that path")
+    limits = PropertyLimits(**value.pop("limits", {}))
+    for name in ("crem_db", "docking_config", "receptor"):
+        if value.get(name) is not None:
+            value[name] = Path(value[name])
+    return RunConfig(output_db=output, limits=limits, **value), seeds
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Isolated deterministic CReM agent service")
+    sub = parser.add_subparsers(dest="command", required=True)
+    serve = sub.add_parser("serve")
+    serve.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    serve.add_argument("--runs-root", type=Path, default=Path("/var/lib/crem-agent/runs"))
+    serve.add_argument("--exports-root", type=Path, default=Path("/var/lib/crem-agent/exports"))
+    serve.add_argument("--allow-uid", type=int, action="append")
+    serve.add_argument("--allow-user", action="append",
+                       help="Unix account authorized by SO_PEERCRED; may be repeated")
+    serve.add_argument("--socket-mode", type=_octal, default=0o660)
+    serve.add_argument("--socket-group")
+    init = sub.add_parser("initialize", help="trusted service-administrator operation; not exposed over RPC")
+    init.add_argument("--run", required=True)
+    init.add_argument("--manifest", type=Path, required=True)
+    init.add_argument("--runs-root", type=Path, default=Path("/var/lib/crem-agent/runs"))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "initialize":
+            store = RunStore(args.runs_root)
+            config, seeds = _manifest_config(args.manifest, store.run_dir(args.run, require_exists=False) / "run.sqlite")
+            result = store.initialize(args.run, config, seeds)
+            print(json.dumps({"ok": True, "result": result}, sort_keys=True, default=str))
+            return 0
+        gid = grp.getgrnam(args.socket_group).gr_gid if args.socket_group else None
+        allowed_uids = set(args.allow_uid or [])
+        allowed_uids.update(pwd.getpwnam(name).pw_uid for name in (args.allow_user or []))
+        server = AgentRPCServer(args.socket, RunStore(args.runs_root, args.exports_root, exports_gid=gid),
+                                allowed_uids=allowed_uids or None,
+                                socket_mode=args.socket_mode, socket_gid=gid)
+        server.serve_forever()
+        return 0
+    except (AgentToolError, ValueError, KeyError, TypeError, OSError) as exc:
+        print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}, sort_keys=True))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

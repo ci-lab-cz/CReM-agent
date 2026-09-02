@@ -1,0 +1,40 @@
+[Unit]
+Description=Isolated deterministic CReM agent service
+After=local-fs.target
+
+[Service]
+Type=simple
+User=crem-agent-svc
+Group=crem-agent-svc
+SupplementaryGroups=crem-agent-client
+UMask=0077
+WorkingDirectory=/var/lib/crem-agent
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONSAFEPATH=1
+RuntimeDirectory=crem-agent
+RuntimeDirectoryMode=0755
+StateDirectory=crem-agent
+StateDirectoryMode=0751
+ExecStart=/opt/crem-agent-service/bin/crem-agent-server serve --runs-root /var/lib/crem-agent/runs --exports-root /var/lib/crem-agent/exports --socket /run/crem-agent/agent.sock --socket-group crem-agent-client --socket-mode 0660 --allow-user search-agent
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=false
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/crem-agent /run/crem-agent
+ReadOnlyPaths=/opt/crem-agent-service /opt/crem-agent-inputs
+
+[Install]
+WantedBy=multi-user.target

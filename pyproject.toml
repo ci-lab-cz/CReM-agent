@@ -30,6 +30,7 @@ docking = [
 
 [project.scripts]
 crem-agent = "crem_agent.cli:main"
+crem-agent-server = "crem_agent.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -37,3 +38,4 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["os_boundary: privileged two-Unix-identity integration tests"]

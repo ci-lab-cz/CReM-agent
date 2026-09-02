@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .analysis import inspect_pose, inspect_target
+from .chemistry import canonical_smiles, filter_reasons, properties, stereoisomers
+from .errors import ConfigurationError
+from .service import AgentService
+
+
+ALLOWED_TOOLS = frozenset({
+    "inspect_run_state", "resume_run", "inspect_crem_db", "query_seed_fragments",
+    "select_crem_seeds", "inspect_fragment", "inspect_atoms", "query_compatible_fragments",
+    "apply_crem_operation", "apply_multistep_path", "get_candidate_properties",
+    "enumerate_stereoisomers", "filter_candidates", "deduplicate_candidates", "start_iteration",
+    "record_hypothesis", "conclude_hypothesis", "record_rejection", "record_shortlist",
+    "record_environment_snapshot", "record_service_environment_snapshot", "record_analysis_environment",
+    "record_custom_analysis", "submit_for_docking", "dock_pending",
+    "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
+    "inspect_molecule", "inspect_pose", "inspect_target", "analyze_interactions",
+    "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
+    "stop_run", "summary",
+})
+
+
+def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], frozenset[str]]:
+    return frozenset(required.split()), frozenset(optional.split())
+
+
+TOOL_PARAM_SCHEMAS = {
+    **{name: _schema() for name in (
+        "inspect_run_state", "resume_run", "inspect_crem_db", "get_budget_status",
+        "get_top100_status", "summary",
+    )},
+    "query_seed_fragments": _schema(optional="limit offset min_frequency"),
+    "select_crem_seeds": _schema("selections"),
+    "inspect_fragment": _schema("fragment_id", "radius"),
+    "inspect_atoms": _schema("smiles"),
+    "query_compatible_fragments": _schema(
+        "operation smiles radius", "second_smiles replace_ids replace_ids_2 parameters limit offset"
+    ),
+    "apply_crem_operation": _schema(
+        "operation smiles radius fragment_row_id",
+        "second_smiles replace_ids replace_ids_2 protected_ids protected_ids_2 parameters max_products offset iteration",
+    ),
+    "apply_multistep_path": _schema(
+        "steps", "primary_parent_id source_mol_ids candidate_token iteration"
+    ),
+    "get_candidate_properties": _schema("smiles"),
+    "enumerate_stereoisomers": _schema("smiles", "limit"),
+    "filter_candidates": _schema("smiles", "iteration"),
+    "deduplicate_candidates": _schema("smiles", "iteration"),
+    "start_iteration": _schema(optional="observation"),
+    "record_hypothesis": _schema("iteration hypothesis expected references"),
+    "conclude_hypothesis": _schema("hypothesis_id status conclusion"),
+    "record_rejection": _schema("iteration reason details", "smiles hypothesis_id"),
+    "record_shortlist": _schema("iteration candidates"),
+    "record_environment_snapshot": _schema("rationale", "iteration"),
+    "record_service_environment_snapshot": _schema("rationale", "iteration"),
+    "record_analysis_environment": _schema("rationale packages provenance", "iteration"),
+    "record_custom_analysis": _schema(
+        "analysis_type parameters result provenance", "mol_id iteration artifact_ids"
+    ),
+    "submit_for_docking": _schema(
+        "iteration hypothesis_id candidate_token rationale expected_effect", "stereoisomer_smiles"
+    ),
+    "dock_pending": _schema("iteration", "fake failures"),
+    "dock_seeds": _schema(optional="fake failures"),
+    "get_docking_results": _schema(optional="limit generated_only offset"),
+    "list_successful_molecules": _schema(optional="limit generated_only offset"),
+    "list_best_molecules": _schema(optional="limit generated_only offset"),
+    "inspect_molecule": _schema("mol_id"),
+    "inspect_pose": _schema("mol_id"),
+    "inspect_target": _schema(optional="receptor"),
+    "analyze_interactions": _schema("mol_id", "interactions iteration receptor"),
+    "finish_iteration": _schema("iteration observation conclusion ranking_method state"),
+    "record_agent_state": _schema("iteration observation conclusion ranking_method state"),
+    "stop_run": _schema("reason", "detail"),
+}
+
+_ALWAYS_MUTATING_TOOLS = frozenset({
+    "select_crem_seeds", "apply_multistep_path", "start_iteration",
+    "record_hypothesis", "conclude_hypothesis", "record_rejection",
+    "record_shortlist", "record_environment_snapshot",
+    "record_service_environment_snapshot", "record_analysis_environment",
+    "submit_for_docking", "dock_pending", "dock_seeds", "finish_iteration",
+    "record_agent_state",
+})
+_ITERATION_STAT_TOOLS = frozenset({
+    "apply_crem_operation", "filter_candidates", "deduplicate_candidates",
+})
+
+
+def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> None:
+    if tool not in ALLOWED_TOOLS:
+        raise ConfigurationError(f"unknown or disallowed tool: {tool}")
+    if not isinstance(params, dict):
+        raise ConfigurationError("params must be a JSON object")
+    required, optional = TOOL_PARAM_SCHEMAS[tool]
+    missing = required - params.keys()
+    unknown = params.keys() - required - optional
+    if missing:
+        raise ConfigurationError(f"missing required parameters for {tool}: {sorted(missing)}")
+    if unknown:
+        raise ConfigurationError(f"unknown parameters for {tool}: {sorted(unknown)}")
+    if isolated:
+        if tool in {"dock_pending", "dock_seeds"} and ({"fake", "failures"} & params.keys()):
+            raise ConfigurationError("isolated docking cannot select fake/test adapters")
+        if tool == "inspect_target" and params:
+            raise ConfigurationError("inspect_target accepts no filesystem path in isolated mode")
+        if tool == "analyze_interactions" and "receptor" in params:
+            raise ConfigurationError("analyze_interactions cannot select a filesystem path in isolated mode")
+
+
+def _owned_input(service: AgentService, role: str) -> Path:
+    from .schema import connect
+
+    with connect(service.db_path, readonly=True) as conn:
+        row = conn.execute("SELECT original_path FROM run_input_files WHERE role=?", (role,)).fetchone()
+    if row is None:
+        raise ConfigurationError(f"run has no archived {role}")
+    path = Path(row[0]).resolve(strict=True)
+    if service.db_path.parent not in path.parents:
+        raise ConfigurationError(f"production {role} is not in service-owned run storage")
+    return path
+
+
+def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: bool = False):
+    validate_tool_params(tool, params, isolated=isolated)
+    if tool in _ALWAYS_MUTATING_TOOLS or (tool in _ITERATION_STAT_TOOLS and params.get("iteration") is not None):
+        service.require_active_run()
+    p = dict(params)
+    if tool in {"inspect_run_state", "resume_run"}:
+        return service.inspect_run_state()
+    if tool == "inspect_crem_db":
+        return service.crem.inspect()
+    if tool == "query_seed_fragments":
+        return service.crem.seed_fragments(**p)
+    if tool == "select_crem_seeds":
+        return service.select_crem_seeds(p["selections"])
+    if tool == "inspect_fragment":
+        return service.crem.inspect_fragment(**p)
+    if tool == "inspect_atoms":
+        return service.crem.inspect_atoms(**p)
+    if tool == "query_compatible_fragments":
+        return service.crem.compatible_fragments(**p)
+    if tool == "apply_crem_operation":
+        iteration = p.pop("iteration", None)
+        result = service.crem.apply(**p)
+        if iteration is not None:
+            service.add_iteration_statistics(iteration, number_generated_candidates=result["returned"],
+                                             number_chemically_valid=result["returned"])
+        return result
+    if tool == "apply_multistep_path":
+        iteration = p.pop("iteration", None)
+        result = service.apply_path(**p)
+        if iteration is not None:
+            service.add_iteration_statistics(
+                iteration, number_transformation_steps=result["executed_transformation_steps"],
+                number_generated_candidates=result["enumerated_products"],
+                number_chemically_valid=result["enumerated_products"],
+            )
+        return result
+    if tool == "get_candidate_properties":
+        return properties(p["smiles"]).to_dict()
+    if tool == "enumerate_stereoisomers":
+        return stereoisomers(p["smiles"], p.get("limit", 32))
+    if tool == "filter_candidates":
+        out = []
+        iteration = p.pop("iteration", None)
+        limits = service._limits()
+        for smi in p["smiles"]:
+            try:
+                can = canonical_smiles(smi)
+                props = properties(can)
+                reasons = filter_reasons(props, limits)
+                out.append({"smiles": can, "properties": props.to_dict(), "accepted": not reasons, "reasons": reasons})
+            except Exception as exc:
+                out.append({"smiles": smi, "accepted": False, "reasons": ["INVALID_STRUCTURE"], "error": str(exc)})
+        if iteration is not None:
+            service.add_iteration_statistics(
+                iteration,
+                number_physchem_failed=sum(not item["accepted"] and "INVALID_STRUCTURE" not in item["reasons"] for item in out),
+            )
+        return out
+    if tool == "deduplicate_candidates":
+        iteration = p.pop("iteration", None)
+        known = service.repo.known_smiles()
+        accepted, duplicates = [], []
+        for smi in p["smiles"]:
+            can = canonical_smiles(smi)
+            (duplicates if can in known or can in accepted else accepted).append(can)
+        if iteration is not None:
+            service.add_iteration_statistics(iteration, duplicate_count=len(duplicates))
+        return {"accepted": accepted, "duplicates": duplicates}
+    if tool == "start_iteration":
+        return service.start_iteration(**p)
+    if tool == "record_hypothesis":
+        return {"hypothesis_id": service.repo.record_hypothesis(**p)}
+    if tool == "conclude_hypothesis":
+        service.repo.conclude_hypothesis(**p)
+        return {"updated": True}
+    if tool == "record_rejection":
+        return {"rejection_id": service.repo.record_rejection(**p)}
+    if tool == "record_shortlist":
+        return {"stored": service.record_shortlist(**p)}
+    if tool == "record_environment_snapshot":
+        return service.record_environment_snapshot(**p)
+    if tool == "record_service_environment_snapshot":
+        return service.record_service_environment_snapshot(**p)
+    if tool == "record_analysis_environment":
+        return service.record_analysis_environment(**p)
+    if tool == "record_custom_analysis":
+        return service.record_custom_analysis(**p)
+    if tool == "submit_for_docking":
+        return {"mol_id": service.submit_for_docking(**p)}
+    if tool == "dock_pending":
+        return service.dock_pending(**p)
+    if tool == "dock_seeds":
+        return service.dock_seeds(**p)
+    if tool == "get_docking_results":
+        return service.repo.best_molecules(**p)
+    if tool in {"list_successful_molecules", "list_best_molecules"}:
+        return service.repo.best_molecules(**p)
+    if tool == "inspect_molecule":
+        return service.repo.molecule(**p)
+    if tool == "inspect_pose":
+        return inspect_pose(service.repo, **p)
+    if tool == "inspect_target":
+        if isolated:
+            if p:
+                raise ConfigurationError("inspect_target accepts no filesystem path in isolated mode")
+            config = json.loads(service.metadata["config_json"])
+            docking_config = _owned_input(service, "docking_config") if config.get("docking_config") else None
+            return inspect_target(_owned_input(service, "receptor"), docking_config)
+        config = json.loads(service.metadata["config_json"])
+        receptor = Path(p.get("receptor") or config.get("receptor") or "")
+        docking_config = Path(config["docking_config"]) if config.get("docking_config") else None
+        return inspect_target(receptor, docking_config)
+    if tool == "analyze_interactions":
+        if isolated and "receptor" in p:
+            raise ConfigurationError("analyze_interactions cannot select a filesystem path in isolated mode")
+        config = json.loads(service.metadata["config_json"])
+        receptor = _owned_input(service, "receptor") if isolated else Path(p.pop("receptor", None) or config.get("receptor") or "")
+        return service.analyze_interactions(receptor=receptor, **p)
+    if tool == "get_budget_status":
+        return service.repo.budget_status()
+    if tool == "get_top100_status":
+        return service.top_status()
+    if tool in {"finish_iteration", "record_agent_state"}:
+        return service.finish_iteration(**p)
+    if tool == "stop_run":
+        return service.stop_run(**p)
+    if tool == "summary":
+        return service.summary()
+    raise AssertionError(f"allowlisted tool lacks a dispatcher: {tool}")

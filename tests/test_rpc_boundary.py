@@ -1,0 +1,286 @@
+import base64
+import os
+import shutil
+import socket
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from crem_agent.boundary import RunStore, _copy_regular, _open_regular_readonly
+from crem_agent.cli import main as cli_main
+from crem_agent.config import RunConfig
+from crem_agent.errors import ConfigurationError
+from crem_agent.rpc import call
+from crem_agent.schema import connect
+from crem_agent.server import AgentRPCServer
+from crem_agent.service import AgentService
+from crem_agent.tool_api import TOOL_PARAM_SCHEMAS, validate_tool_params
+
+
+def _store_with_run(tmp_path, run_db):
+    store = RunStore(tmp_path / "runs", tmp_path / "exports")
+    run_dir = store.create_run_layout("test-run")
+    with sqlite3.connect(run_db) as source, sqlite3.connect(run_dir / "run.sqlite") as target:
+        source.backup(target)
+    os.chmod(run_dir / "run.sqlite", 0o600)
+    return store
+
+
+def test_run_store_rejects_paths_and_symlinked_runs(tmp_path):
+    store = RunStore(tmp_path / "runs")
+    with pytest.raises(ConfigurationError):
+        store.run_dir("../escape", require_exists=False)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (store.root / "linked").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ConfigurationError, match="real directory"):
+        store.run_dir("linked")
+
+
+def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, monkeypatch):
+    store = RunStore(tmp_path / "runs")
+    canonical = tmp_path / "canonical-crem.db"
+    canonical.write_bytes(b"crem")
+    canonical.chmod(0o440)
+    receptor = tmp_path / "receptor.pdbqt"
+    receptor.write_text("RECEPTOR")
+    protein = tmp_path / "protein.pdbqt"
+    protein.write_text("PROTEIN")
+    docking = tmp_path / "dock.yml"
+    docking.write_text(f"protein: {protein}\nscript_file: qvina\n")
+    executable = tmp_path.parent / "admin-installed-qvina"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o500)
+    monkeypatch.setattr("crem_agent.boundary.shutil.which", lambda name: str(executable) if name == "qvina" else None)
+    captured = {}
+
+    def fake_initialize(config, seeds, external_dependencies=None):
+        captured["config"] = config
+        captured["external_dependencies"] = external_dependencies
+        config.output_db.write_bytes(b"sqlite")
+        return {"initialized": True}
+
+    monkeypatch.setattr("crem_agent.boundary.initialize_run", fake_initialize)
+    result = store.initialize("abc123", RunConfig(
+        output_db=tmp_path / "agent-selected.db", crem_db=canonical,
+        docking_config=docking, receptor=receptor,
+    ))
+    config = captured["config"]
+    assert result["run_id"] == "abc123"
+    assert config.output_db == store.root / "abc123" / "run.sqlite"
+    assert config.receptor.parent == store.root / "abc123" / "inputs"
+    assert config.docking_config.parent == store.root / "abc123" / "inputs"
+    assert "agent-selected.db" not in str(config.output_db)
+    assert protein.read_text() == (store.root / "abc123" / "inputs" / "docking-protein.pdbqt").read_text()
+    assert captured["external_dependencies"][0]["resolved_reference"] == str(executable.resolve())
+
+
+def test_cli_requires_explicit_acknowledgement_for_same_user_database(capsys):
+    assert cli_main(["call", "--db", "/tmp/direct.db", "summary", "--json", "{}"]) == 2
+    assert "--local-dev" in capsys.readouterr().out
+
+
+def test_cli_reports_missing_service_as_structured_error(tmp_path, capsys):
+    assert cli_main(["call", "--run", "abc123", "--socket", str(tmp_path / "missing.sock"),
+                     "summary", "--json", "{}"]) == 2
+    output = capsys.readouterr().out
+    assert '"ok": false' in output and "Traceback" not in output
+
+
+def test_server_allowlist_custom_analysis_artifact_and_snapshot(tmp_path, run_db):
+    store = _store_with_run(tmp_path, run_db)
+    server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+
+    for forbidden in ("execute_sql", "eval", "exec", "shell", "arbitrary_method", "call_method"):
+        with pytest.raises(ConfigurationError, match="disallowed"):
+            server.dispatch({"run_id": "test-run", "tool": forbidden, "params": {}})
+    with pytest.raises(ConfigurationError, match="filesystem path"):
+        server.dispatch({"run_id": "test-run", "tool": "analyze_interactions",
+                         "params": {"mol_id": "x", "receptor": "/etc/passwd"}})
+    with pytest.raises(ConfigurationError, match="fake/test"):
+        server.dispatch({"run_id": "test-run", "tool": "dock_pending",
+                         "params": {"iteration": 1, "fake": True}})
+    with pytest.raises(ConfigurationError, match="simple"):
+        server.dispatch({"run_id": "test-run", "tool": "import_artifact", "params": {
+            "logical_name": "../escape", "artifact_type": "CUSTOM_ANALYSIS",
+            "content_base64": base64.b64encode(b"x").decode(),
+        }})
+
+    uploaded = server.dispatch({
+        "run_id": "test-run", "tool": "import_artifact", "params": {
+            "logical_name": "contacts.json", "artifact_type": "CUSTOM_ANALYSIS",
+            "content_base64": base64.b64encode(b'{"contact": true}').decode(),
+            "metadata": {"purpose": "test"},
+        },
+    })
+    analysis = server.dispatch({
+        "run_id": "test-run", "tool": "record_custom_analysis", "params": {
+            "analysis_type": "CUSTOM_CONTACT_ANALYSIS", "parameters": {"cutoff": 4.0},
+            "result": {"contacts": 1}, "provenance": {"script_sha256": "a" * 64, "packages": []},
+            "artifact_ids": [uploaded["artifact_id"]],
+        },
+    })
+    assert analysis["evidence_class"] == "AGENT_GENERATED"
+    with pytest.raises(ConfigurationError, match="invalid JSON"):
+        server.dispatch({
+            "run_id": "test-run", "tool": "record_custom_analysis", "params": {
+                "analysis_type": "CUSTOM_BAD", "parameters": {}, "result": {"value": float("nan")},
+                "provenance": {"packages": []},
+            },
+        })
+    with connect(store.db_path("test-run"), readonly=True) as conn:
+        row = conn.execute("SELECT evidence_class,artifact_ids_json FROM agent_analyses").fetchone()
+    assert row[0] == "AGENT_GENERATED" and uploaded["artifact_id"] in row[1]
+
+    snapshot = server.dispatch({"run_id": "test-run", "tool": "export_readonly_snapshot", "params": {}})
+    copied = tmp_path / "agent-copy.sqlite"
+    shutil.copy2(snapshot["path"], copied)
+    os.chmod(copied, 0o600)
+    with connect(copied) as conn:
+        conn.execute("UPDATE run_metadata SET final_stop_reason='TAMPERED' WHERE id=1")
+    with connect(store.db_path("test-run"), readonly=True) as conn:
+        assert conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0] is None
+
+
+def test_server_rejects_service_source_drift(tmp_path, run_db):
+    store = _store_with_run(tmp_path, run_db)
+    with connect(store.db_path("test-run")) as conn:
+        conn.execute("UPDATE run_metadata SET tool_source_sha256=? WHERE id=1", ("0" * 64,))
+    server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+    with pytest.raises(ConfigurationError, match="source differs"):
+        server.dispatch({"run_id": "test-run", "tool": "summary", "params": {}})
+
+
+def test_all_tool_schemas_reject_unknown_and_missing_parameters():
+    for tool, (required, _optional) in TOOL_PARAM_SCHEMAS.items():
+        params = {name: None for name in required}
+        validate_tool_params(tool, params)
+        with pytest.raises(ConfigurationError, match="unknown parameters"):
+            validate_tool_params(tool, {**params, "unexpected_parameter": True})
+        if required:
+            with pytest.raises(ConfigurationError, match="missing required"):
+                validate_tool_params(tool, {name: None for name in sorted(required)[1:]})
+
+
+def test_boundary_parameter_schema_rejects_before_opening_run(tmp_path):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    with pytest.raises(ConfigurationError, match="unknown parameters"):
+        server.dispatch({"run_id": "not-created", "tool": "export_readonly_snapshot",
+                         "params": {"path": "/tmp/escape"}})
+
+
+def test_unexpected_rpc_exception_is_logged_and_sanitized(tmp_path, monkeypatch, caplog):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+
+    class PrivateFailure(Exception):
+        pass
+
+    def fail(_request):
+        raise PrivateFailure("secret internal detail")
+
+    monkeypatch.setattr(server, "dispatch", fail)
+    with caplog.at_level("ERROR"):
+        response = server.request_response({"run_id": "x", "tool": "summary", "params": {}})
+    assert response == {"ok": False, "error": "InternalServiceError",
+                        "message": "internal deterministic service error"}
+    assert "secret internal detail" not in response["message"]
+    assert "unhandled RPC failure" in caplog.text
+
+
+def test_safe_import_rejects_fifo_without_blocking(tmp_path):
+    fifo = tmp_path / "input.fifo"
+    os.mkfifo(fifo)
+    started = time.monotonic()
+    with pytest.raises(ConfigurationError, match="regular file"):
+        _copy_regular(fifo, tmp_path / "copied")
+    assert time.monotonic() - started < 1
+
+
+def test_safe_open_reads_the_opened_inode_after_path_replacement(tmp_path):
+    source = tmp_path / "input.dat"
+    source.write_bytes(b"trusted")
+    fd, _resolved, _info = _open_regular_readonly(source)
+    replacement = tmp_path / "replacement.dat"
+    replacement.write_bytes(b"changed")
+    os.replace(replacement, source)
+    try:
+        assert os.read(fd, 64) == b"trusted"
+    finally:
+        os.close(fd)
+
+
+def test_docking_archive_rejects_unresolved_bare_executable(tmp_path, monkeypatch):
+    config = tmp_path / "dock.yml"
+    config.write_text("script_file: definitely-missing\n")
+    inputs = tmp_path / "owned"
+    inputs.mkdir()
+    monkeypatch.setattr("crem_agent.boundary.shutil.which", lambda _name: None)
+    with pytest.raises(ConfigurationError, match="not available on PATH"):
+        RunStore._archive_docking_config(config, inputs / "config.yml", inputs, "gnina")
+
+
+def test_server_docking_archives_target_files_and_rejects_mutable_cwd(tmp_path):
+    model = tmp_path / "target-model.bin"
+    model.write_bytes(b"model")
+    config = tmp_path / "server.yml"
+    config.write_text(
+        "script_file: registry.example/dock@sha256:" + "a" * 64 + "\n"
+        "init_server:\n"
+        f"  model: {model}\n"
+    )
+    inputs = tmp_path / "owned"
+    inputs.mkdir()
+    dependencies = RunStore._archive_docking_config(
+        config, inputs / "config.yml", inputs, "server"
+    )
+    import yaml
+    archived = yaml.safe_load((inputs / "config.yml").read_text())
+    assert Path(archived["init_server"]["model"]).parent == inputs
+    assert Path(archived["init_server"]["model"]).read_bytes() == b"model"
+    assert dependencies[0]["dependency_kind"] == "OCI_IMAGE"
+
+    config.write_text(
+        "script_file: registry.example/dock@sha256:" + "a" * 64 + "\n"
+        f"server_cwd: {tmp_path}\n"
+    )
+    with pytest.raises(ConfigurationError, match="server_cwd"):
+        RunStore._archive_docking_config(config, inputs / "other.yml", inputs, "server")
+
+
+def test_unix_socket_round_trip_and_restart(tmp_path, run_db):
+    store = _store_with_run(tmp_path, run_db)
+    socket_path = tmp_path / "agent.sock"
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.bind(str(tmp_path / "probe.sock"))
+    except PermissionError:
+        pytest.skip("Unix-domain socket creation is blocked by the test sandbox")
+    finally:
+        probe.close()
+        (tmp_path / "probe.sock").unlink(missing_ok=True)
+
+    def one_lifecycle():
+        server = AgentRPCServer(socket_path, store, allowed_uids={os.getuid()}, service_factory=AgentService)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        for _ in range(100):
+            if socket_path.exists():
+                break
+            threading.Event().wait(0.01)
+        assert stat_is_socket(socket_path)
+        result = call(socket_path, "test-run", "get_budget_status", {})
+        assert result["maximum"] == 3
+        server.shutdown()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    one_lifecycle()
+    one_lifecycle()
+
+
+def stat_is_socket(path: Path) -> bool:
+    import stat
+    return path.exists() and stat.S_ISSOCK(path.stat().st_mode)
