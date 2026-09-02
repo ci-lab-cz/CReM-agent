@@ -894,6 +894,12 @@ Use `0` to disable.
 
 Store the most relevant undocked candidates that the agent seriously considered during an iteration, up to the configured maximum.
 
+Repeated `record_shortlist` calls incrementally upsert the iteration shortlist. The
+configured maximum applies to the total unique canonical candidate SMILES stored for
+that iteration, not to one call. The upsert, total-limit check, and update of
+`number_shortlisted` from the authoritative stored-row count must be one transaction.
+An empty call preserves existing shortlist rows and reconciles the counter.
+
 Include:
 
 * iteration;

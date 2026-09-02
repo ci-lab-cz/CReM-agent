@@ -155,24 +155,6 @@ known affected schema versions.
 unscored `PENDING`, and scored/unscored `FAILED` rows; migrate to current and verify
 only the intended rows change.
 
-### 10d. Reconcile shortlist statistics with stored shortlist rows
-
-**Problem:** `record_shortlist()` upserts the supplied candidates but never removes
-older candidates from the same iteration, while `number_shortlisted` is set to the
-length of only the latest call. Stored rows and the reported counter can diverge.
-
-**Minimal fix:** Define whether a call replaces the iteration shortlist or incrementally
-updates it. For replacement semantics, delete rows absent from the new set in the same
-transaction. For incremental semantics, derive the counter with `COUNT(*)` after the
-upsert.
-
-**Risks/tradeoffs:** Replacement can discard useful prior agent history; incremental
-semantics may exceed `store_shortlist`. Preserve historical versions separately if
-history is required.
-
-**Validation:** Repeated calls with overlapping, smaller, larger, and empty lists;
-restart and concurrency; stored row count must equal the authoritative statistic.
-
 ### 10e. Make rejection counters authoritative without double counting
 
 **Problem:** Duplicate and physicochemical counters avoid double counting, but they are

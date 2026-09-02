@@ -774,8 +774,6 @@ class AgentService:
         maximum = self.metadata["store_shortlist"]
         if maximum == 0:
             return 0
-        if len(candidates) > maximum:
-            raise ConfigurationError(f"shortlist exceeds configured maximum {maximum}")
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
@@ -790,8 +788,13 @@ class AgentService:
                     (iteration, canonical_json(item.get("source_mol_ids", [])), smi, canonical_json(item.get("path", [])),
                      canonical_json(item.get("metrics", {})), item.get("rank"), item["reason"], int(item.get("selected", False))),
                 )
-            conn.execute("UPDATE agent_iterations SET number_shortlisted=? WHERE iteration_id=?", (len(candidates), iteration))
-        return len(candidates)
+            stored = conn.execute(
+                "SELECT COUNT(*) FROM agent_candidate_shortlist WHERE iteration_id=?", (iteration,)
+            ).fetchone()[0]
+            if stored > maximum:
+                raise ConfigurationError(f"shortlist exceeds configured maximum {maximum}")
+            conn.execute("UPDATE agent_iterations SET number_shortlisted=? WHERE iteration_id=?", (stored, iteration))
+        return stored
 
     @staticmethod
     def _validate_environment_payload(packages: list[dict], provenance: dict) -> tuple[str, str]:
