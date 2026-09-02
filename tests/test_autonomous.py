@@ -315,6 +315,8 @@ def test_local_autonomous_mode_uses_typed_direct_cli_and_service(tmp_path, monke
     assert "Advisory same-user execution boundary" in contract
     assert "operating system does\nnot enforce" in contract
     command = runner._command({"model": "gpt-test", "session_id": None})
+    assert "--approve-for-me" in command
+    assert "--sandbox" not in command
     allowed = [command[index + 1] for index, value in enumerate(command) if value == "--add-dir"]
     assert str(database.parent) in allowed
 

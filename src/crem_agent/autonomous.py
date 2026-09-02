@@ -410,7 +410,7 @@ not enforce them in this mode.
         if self.db_path is not None:
             writable_dirs.append(self.db_path.parent)
         access = [
-            "--sandbox", "workspace-write", "--approve-for-me", "--cd", str(self.workspace),
+            "--approve-for-me", "--cd", str(self.workspace),
             *(item for directory in writable_dirs for item in ("--add-dir", str(directory))),
         ]
         model = state.get("model") or self.config.model
