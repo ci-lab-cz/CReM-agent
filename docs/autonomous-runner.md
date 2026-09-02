@@ -65,3 +65,23 @@ crem-agent run --run abc123 --agent codex --model gpt-5.4-mini \
 
 `--max-agent-turns 0` means no launcher-imposed turn cap. Neither cap chooses chemistry
 or consumes docking budget.
+
+## Same-user PBS/development mode
+
+Where `sudo` and separate service identities are unavailable, initialize a local DB
+and launch it directly:
+
+```bash
+crem-agent run --db /job/run.sqlite --local-dev \
+  --agent codex --model gpt-5.4-mini \
+  --analysis-prefix /path/to/crem-agent-analysis
+```
+
+No `crem-agent-server` is required. The launcher generates a typed direct-CLI prefix
+and the autonomous agent performs the same workflow. `--local-dev` is mandatory so a
+cluster job cannot silently claim the production trust guarantee. The DB directory is
+writable to validated tool subprocesses and therefore also technically writable to
+the same-user agent; the generated contract classifies the DB, deterministic code,
+docking inputs/protocol, CReM DB, and protonation image as logically read-only and
+forbids mutation outside typed tools. This is an advisory experimental boundary, not
+OS enforcement.

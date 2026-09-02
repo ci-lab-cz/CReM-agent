@@ -228,6 +228,21 @@ contract must preserve freedom to select parents/sites/fragments/operations, ins
 the read-only CReM DB, use target/pose/ProLIF or invented analyses, and propose fragment
 row IDs directly for official CReM validation.
 
+When a cluster does not permit `sudo` or separate Unix identities, the launcher may
+also provide an explicitly acknowledged same-user mode:
+
+```text
+crem-agent run --db <initialized-run.sqlite> --local-dev ...
+```
+
+This mode must require the explicit flag, use the same typed tool schemas and
+deterministic validation, and generate instructions declaring the authoritative DB,
+deterministic code/environment, docking protocol and inputs, CReM DB, and protonation
+image logically read-only. The agent must make authoritative mutations only through
+typed tools. Documentation must state clearly that these restrictions are advisory:
+without distinct identities or filesystem permissions, same-user code can technically
+write those files and the production OS-level trust boundary is not enforced.
+
 ---
 
 # 6. Starting molecules

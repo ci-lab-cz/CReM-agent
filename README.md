@@ -117,6 +117,25 @@ crem-agent call --local-dev --db experiment.agent.db inspect_crem_db --json '{}'
 crem-agent call --local-dev --db experiment.agent.db query_seed_fragments --json '{"limit":20,"offset":0}'
 ```
 
+The same mode can launch the complete autonomous policy without `sudo` or a running
+server, which is useful inside a single-user PBS allocation:
+
+```bash
+crem-agent run \
+  --db experiment.agent.db \
+  --local-dev \
+  --agent codex \
+  --model gpt-5.4-mini \
+  --analysis-prefix /path/to/crem-agent-analysis
+```
+
+This supplies the agent with the same generated contract and typed tools, but the
+database and scientific inputs are only *logically* read-only to the agent. Because
+the agent and deterministic tool run as the same Unix identity, filesystem isolation
+is not enforceable without permissions or a separate service identity. The contract
+forbids direct SQL writes, file replacement, permission changes, protocol changes, and
+deterministic-code modification; authoritative mutations must use the typed CLI.
+
 > Same-user direct-library/`--local-dev` mode does not enforce the experimental
 > trust boundary and must not be used for production autonomous-agent runs.
 
