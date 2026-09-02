@@ -234,21 +234,23 @@ def test_streamed_results_survive_later_interruption(repo, monkeypatch):
         ).fetchone()
     assert tuple(counts) == (1, 0)
 
-    # Resume repairs counters from mols, including databases written by the
-    # earlier additive implementation. The fixture uses a placeholder DB hash.
+    # Resume and inspection derive authoritative counts without modifying the
+    # cached iteration row. The next docking mutation reconciles the cache.
     with connect(repo.path) as conn:
         conn.execute(
             """UPDATE agent_iterations SET number_docking_successful=77,
                number_docking_failed=77 WHERE iteration_id=1"""
         )
     monkeypatch.setattr(AgentService, "_verify_current_inputs", lambda self: None)
-    AgentService.resume(repo.path)
+    resumed = AgentService.resume(repo.path)
+    inspected = resumed.inspect_run_state()["latest_iteration"]
+    assert (inspected["number_docking_successful"], inspected["number_docking_failed"]) == (1, 0)
     with connect(repo.path, readonly=True) as conn:
         counts = conn.execute(
             """SELECT number_docking_successful,number_docking_failed
                FROM agent_iterations WHERE iteration_id=1"""
         ).fetchone()
-    assert tuple(counts) == (1, 0)
+    assert tuple(counts) == (77, 77)
 
     class SecondInterruption:
         def dock(self, db_path, mol_ids, allocation):

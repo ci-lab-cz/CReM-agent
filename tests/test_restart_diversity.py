@@ -8,7 +8,7 @@ from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.repository import RunRepository
 from crem_agent.schema import SCHEMA_VERSION, _create_base, connect, migrate
 from crem_agent.service import AgentService
-from crem_agent.util import file_identity, file_sha256, utcnow
+from crem_agent.util import file_identity, file_sha256, finalize_sqlite, utcnow
 from conftest import add_candidate, add_seed
 
 
@@ -52,6 +52,53 @@ def test_migrations_are_idempotent(run_db):
         assert c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_external_dependencies'"
         ).fetchone()
+
+
+def test_resume_of_current_schema_does_not_modify_sqlite_files(run_db, monkeypatch):
+    finalize_sqlite(run_db)
+    before = (run_db.stat().st_mtime_ns, run_db.read_bytes())
+
+    def forbidden_write(*_args, **_kwargs):
+        raise AssertionError("ordinary resume must not run migration or reconciliation writes")
+
+    monkeypatch.setattr("crem_agent.service.migrate", forbidden_write)
+    monkeypatch.setattr(RunRepository, "_reconcile_all_iteration_docking_counts", forbidden_write)
+
+    AgentService.resume(run_db)
+
+    assert (run_db.stat().st_mtime_ns, run_db.read_bytes()) == before
+    wal = Path(str(run_db) + "-wal")
+    assert not wal.exists() or wal.stat().st_size == 0
+
+
+def test_resume_rejects_old_schema_without_modifying_it(run_db):
+    with connect(run_db) as conn:
+        conn.execute("UPDATE schema_migrations SET version=?", (SCHEMA_VERSION - 1,))
+    before = run_db.read_bytes()
+
+    with pytest.raises(ConfigurationError, match="ordinary resume does not perform migrations"):
+        AgentService.resume(run_db)
+
+    assert run_db.read_bytes() == before
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == SCHEMA_VERSION - 1
+
+
+def test_resume_rejects_unversioned_database_without_creating_schema(tmp_path):
+    path = tmp_path / "unversioned.db"
+    with connect(path) as conn:
+        conn.execute("CREATE TABLE marker(value TEXT)")
+    finalize_sqlite(path)
+    before = path.read_bytes()
+
+    with pytest.raises(ConfigurationError, match="run DB schema is unversioned"):
+        AgentService.resume(path)
+
+    assert path.read_bytes() == before
+    with connect(path, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone() is None
 
 
 def test_resume_rejects_changed_external_dependency(run_db, tmp_path):

@@ -33,7 +33,9 @@ def connect(path: Path | str, readonly: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(path, timeout=90)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
-    if not readonly:
+    if readonly:
+        conn.execute("PRAGMA query_only=ON")
+    else:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
     return conn
@@ -41,6 +43,18 @@ def connect(path: Path | str, readonly: bool = False) -> sqlite3.Connection:
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+
+def schema_version(path: Path | str) -> int | None:
+    """Read the agent schema version without creating or modifying the database."""
+    with connect(path, readonly=True) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        if exists is None:
+            return None
+        row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else None
 
 
 def _create_base(conn: sqlite3.Connection) -> None:

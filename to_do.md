@@ -354,23 +354,6 @@ Prefer a recorded acknowledgement workflow if drift is allowed.
 **Validation:** Retain the strict docking tests; additionally test changed CReM,
 ProLIF, and unrelated packages under strict and acknowledged-resume modes.
 
-### 18b. Do not rerun write migrations on every read-only CLI call
-
-**Issue:** `AgentService.resume()` calls `migrate()` for every tool invocation,
-including read-only inspection. This repeatedly executes DDL/index checks, takes a
-write transaction/WAL activity, and amplifies the current migration atomicity risk. It
-can also block concurrent read/analysis work unnecessarily.
-
-**Minimal fix:** Read the schema version first through a read-only connection. Run
-migrations only when the recorded version is absent/older, under an explicit exclusive
-migration path. Normal calls should open the DB without schema writes.
-
-**Risks/tradeoffs:** Legacy unversioned DB detection must remain reliable, and two
-processes must not race to migrate simultaneously.
-
-**Validation:** Trace SQLite writes/locks for repeated read calls, concurrent resume,
-current-version DB, unversioned legacy DB, and an interrupted older-version migration.
-
 ### 18c. Add authoritative DB integrity checks at controlled boundaries
 
 **Issue:** Resume verifies external input hashes but does not systematically check

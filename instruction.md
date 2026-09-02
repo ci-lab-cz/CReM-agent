@@ -1352,7 +1352,8 @@ Restart/resume support is mandatory.
 
 After an interruption:
 
-1. open the existing output DB;
+1. open the existing output DB and verify its schema version without performing an
+   automatic migration or other write;
 2. validate run metadata and configuration compatibility;
 3. identify the latest complete `agent_state_snapshot`;
 4. inspect `agent_iterations` for an incomplete iteration;
@@ -1786,8 +1787,10 @@ Requirements:
 * Use transactions for related DB updates.
 * Do not silently catch scientific/data-integrity errors.
 * Log enough detail to debug failures.
-* Preserve compatibility with the existing CReM-opt output DB wherever possible.
-* Use schema-migration helpers for added columns/tables so restart with an existing agent DB works.
+* Preserve the specified CReM-opt-compatible `mols` layout wherever possible.
+* Before the first experimental run, create the current schema during atomic
+  initialization; ordinary restart must require that exact version and must not
+  perform automatic schema migrations.
 * Do not alter the supplied CReM DB.
 * The search policy must run only through the user's interactive Codex/Claude subscription session interacting with the local deterministic tool layer.
 * Do not call OpenAI, Anthropic, or other hosted LLM APIs. Do not add LLM SDK/API dependencies, accept API tokens/keys in the CLI or configuration, or read API-credential environment variables.

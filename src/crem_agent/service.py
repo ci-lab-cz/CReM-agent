@@ -21,7 +21,7 @@ from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
 from .errors import ChemistryError, ConfigurationError, DuplicateMoleculeError, StateError
 from .repository import RunRepository, optimization_score
-from .schema import SCHEMA_VERSION, connect, migrate
+from .schema import SCHEMA_VERSION, connect, migrate, schema_version
 from .util import (acquire_initialization_lock, canonical_json,
                    dependency_provenance, dependency_versions,
                    environment_inventory, file_sha256, finalize_sqlite,
@@ -436,7 +436,13 @@ class AgentService:
 
     @classmethod
     def resume(cls, db_path: Path | str, expected: RunConfig | None = None) -> "AgentService":
-        migrate(db_path, utcnow())
+        version = schema_version(db_path)
+        if version != SCHEMA_VERSION:
+            found = "unversioned" if version is None else str(version)
+            raise ConfigurationError(
+                f"run DB schema is {found}, expected {SCHEMA_VERSION}; "
+                "ordinary resume does not perform migrations"
+            )
         service = cls(db_path)
         service._verify_current_inputs()
         if expected:
@@ -453,7 +459,6 @@ class AgentService:
                 raise ConfigurationError("CReM DB filesystem identity differs from the initialized run")
             if canonical_json(_protonation_config(expected.protonation)) != service.metadata["protonation_config"]:
                 raise ConfigurationError("protonation program/container or container hash differs from the initialized run")
-        service.repo._reconcile_all_iteration_docking_counts()
         return service
 
     def _verify_current_inputs(self) -> None:
