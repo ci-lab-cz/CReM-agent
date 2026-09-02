@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import os
 import random
 import re
 import hashlib
-import shutil
 import shlex
 from pathlib import Path
 from typing import Any
@@ -25,9 +23,63 @@ from .schema import connect, migrate
 from .util import canonical_json, dependency_provenance, dependency_versions, environment_inventory, file_sha256, git_commit, source_tree_sha256, stable_child_seed, utcnow
 
 
+_DOCKING_DEPENDENCIES = ("rdkit", "easydock", "meeko", "vina", "gemmi")
+_RUN_DEPENDENCIES = ("crem", *_DOCKING_DEPENDENCIES, "prolif", "MDAnalysis")
+
+
+def _tool_source_hash() -> str:
+    root = Path(__file__).resolve().parents[2]
+    source_root = root if (root / "src" / "crem_agent").is_dir() else Path(__file__).resolve().parent
+    return source_tree_sha256(source_root)
+
+
+def _docking_protocol_manifest(metadata: dict, input_rows: list[dict],
+                               external_rows: list[dict], versions: dict,
+                               tool_source_hash: str) -> dict:
+    config = json.loads(metadata["config_json"])
+    inputs = [
+        {"role": row["role"], "sha256": row["sha256"]}
+        for row in input_rows
+        if row["role"] == "receptor" or row["role"].startswith("docking_config")
+    ]
+    external = [
+        {
+            "role": row["role"], "dependency_kind": row["dependency_kind"],
+            "resolved_reference": row["resolved_reference"], "sha256": row["sha256"],
+            "version": row.get("version"),
+        }
+        for row in external_rows
+        if row["role"].startswith("docking_config") or row["role"].startswith("protonation")
+    ]
+    return {
+        "manifest_version": 1,
+        "backend": metadata["docking_backend"],
+        "score_direction": metadata["docking_score_direction"],
+        "ncpu": metadata["ncpu"],
+        "ph": 7.4,
+        "protonation": json.loads(metadata["protonation_config"] or "{}"),
+        "docking_configured": bool(config.get("docking_config")),
+        "inputs": sorted(inputs, key=lambda item: item["role"]),
+        "external_dependencies": sorted(external, key=lambda item: item["role"]),
+        "service": {
+            "tool_source_sha256": tool_source_hash,
+            "python": os.sys.version.split()[0],
+            "dependencies": {name: versions.get(name) for name in _DOCKING_DEPENDENCIES},
+        },
+    }
+
+
 def _crem_commit(version: str) -> str:
     match = re.search(r"\+g([0-9a-f]+)", version)
     return match.group(1) if match else "UNKNOWN"
+
+
+def _tool_commit(root: Path) -> str:
+    commit = git_commit(root)
+    if commit != "UNKNOWN":
+        return commit
+    provenance = dependency_provenance(("crem-agent-tools",)).get("crem-agent-tools") or {}
+    return provenance.get("vcs_info", {}).get("commit_id", "UNKNOWN")
 
 
 def _resolve_score_direction(config: RunConfig) -> str:
@@ -65,8 +117,13 @@ def _protonation_config(value: str | None) -> dict:
     return {"program": str(path), "kind": "apptainer_sif", "sha256": file_sha256(path)}
 
 
-def _input_files(config: RunConfig) -> list[tuple[str, Path]]:
+def _input_files(config: RunConfig, external_dependencies: list[dict] | None = None) -> list[tuple[str, Path]]:
     files: list[tuple[str, Path]] = []
+    external_paths = {
+        str(Path(item["resolved_reference"]).resolve())
+        for item in (external_dependencies or [])
+        if item.get("dependency_kind") in {"EXECUTABLE", "IMMUTABLE_FILE"}
+    }
     if config.docking_config:
         dock_config = config.docking_config.resolve()
         files.append(("docking_config", dock_config))
@@ -75,7 +132,7 @@ def _input_files(config: RunConfig) -> list[tuple[str, Path]]:
             parsed = yaml.safe_load(dock_config.read_text()) or {}
         except Exception as exc:
             raise ConfigurationError(f"cannot archive docking configuration: {exc}") from exc
-        for key in ("protein", "protein_setup", "script_file"):
+        for key in ("protein", "protein_setup"):
             value = parsed.get(key)
             if isinstance(value, str):
                 path = Path(value)
@@ -84,32 +141,60 @@ def _input_files(config: RunConfig) -> list[tuple[str, Path]]:
                     files.append((f"docking_config:{key}", path.resolve()))
                 elif key in ("protein", "protein_setup"):
                     raise ConfigurationError(f"docking configuration {key} does not exist: {path}")
-                elif key == "script_file":
-                    command = shlex.split(value)
-                    executable = shutil.which(command[0]) if command else None
-                    if executable:
-                        files.append(("docking_config:script_executable", Path(executable).resolve()))
+        script = parsed.get("script_file")
+        if isinstance(script, str):
+            command = shlex.split(script)
+            if command:
+                candidate = Path(command[0])
+                candidate = candidate if candidate.is_absolute() else dock_config.parent / candidate
+                if candidate.is_file() and str(candidate.resolve()) not in external_paths:
+                    files.append(("docking_config:script_file", candidate.resolve()))
+        recorded_paths = {str(path) for _role, path in files}
+
+        def collect_references(value):
+            if isinstance(value, dict):
+                for item in value.values():
+                    collect_references(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect_references(item)
+            elif isinstance(value, str):
+                candidate = Path(value)
+                candidate = candidate if candidate.is_absolute() else dock_config.parent / candidate
+                if candidate.is_file():
+                    resolved = str(candidate.resolve())
+                    if resolved not in external_paths and resolved not in recorded_paths:
+                        files.append((f"docking_config:reference:{len(recorded_paths)}", Path(resolved)))
+                        recorded_paths.add(resolved)
+
+        collect_references(parsed)
     if config.receptor:
         files.append(("receptor", config.receptor.resolve()))
     # Deduplicate roles that resolve to the same path while retaining every role.
     return files
 
 
-def initialize_run(config: RunConfig, input_seeds: Path | None = None) -> dict:
+def initialize_run(config: RunConfig, input_seeds: Path | None = None,
+                   external_dependencies: list[dict] | None = None) -> dict:
     config.validate()
     score_direction = _resolve_score_direction(config)
     protonation = _protonation_config(config.protonation)
-    input_files = _input_files(config)
+    external_dependencies = external_dependencies or []
+    input_files = _input_files(config, external_dependencies)
     CReMDatabase(config.crem_db, config.crem_set, config.radius_min, config.radius_max)
     if config.output_db.exists() and config.output_db.stat().st_size:
         raise ConfigurationError(f"output DB already exists; use resume_run: {config.output_db}")
     migrate(config.output_db, utcnow())
     master_seed = config.seed if config.seed is not None else random.SystemRandom().randrange(1, 2**31)
-    versions = dependency_versions()
-    dependencies = {"versions": versions, "direct_urls": dependency_provenance()}
+    versions = dependency_versions(_RUN_DEPENDENCIES)
+    dependency_metadata = {
+        "versions": versions,
+        "direct_urls": dependency_provenance(_RUN_DEPENDENCIES),
+    }
     receptor_hash = file_sha256(config.receptor) if config.receptor else None
     dock_hash = file_sha256(config.docking_config) if config.docking_config else None
     root = Path(__file__).resolve().parents[2]
+    tool_source_hash = _tool_source_hash()
     with connect(config.output_db) as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
@@ -120,11 +205,11 @@ def initialize_run(config: RunConfig, input_seeds: Path | None = None) -> dict:
                random_seed,property_limits_json,radius_min,radius_max,n_seeds,max_successful_dockings,max_dock_batch,
                top_n,min_top_scaffolds,max_ringless_fraction,store_shortlist,ncpu,config_json)
                VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (utcnow(), git_commit(root), source_tree_sha256(root), _crem_commit(versions["crem"] or ""), versions["crem"] or "UNKNOWN",
+            (utcnow(), _tool_commit(root), tool_source_hash, _crem_commit(versions["crem"] or ""), versions["crem"] or "UNKNOWN",
              str(config.crem_db.resolve()), file_sha256(config.crem_db), 2, config.crem_set, receptor_hash, dock_hash,
              config.docking_backend, score_direction, versions.get("easydock"), canonical_json(protonation),
              config.agent_model, canonical_json({"python": os.sys.version.split()[0], "platform": os.sys.platform}),
-             canonical_json(dependencies), master_seed, canonical_json(config.limits.__dict__), config.radius_min,
+             canonical_json(dependency_metadata), master_seed, canonical_json(config.limits.__dict__), config.radius_min,
              config.radius_max, config.n_seeds, config.max_successful_dockings, config.max_dock_batch, config.top_n,
              config.min_top_scaffolds, config.max_ringless_fraction, config.store_shortlist, config.ncpu,
              canonical_json(config.serializable())),
@@ -135,6 +220,33 @@ def initialize_run(config: RunConfig, input_seeds: Path | None = None) -> dict:
                 "INSERT OR REPLACE INTO run_input_files(role,original_path,sha256,content) VALUES (?,?,?,?)",
                 (role, str(path), file_sha256(path), path.read_bytes()),
             )
+        for dependency in external_dependencies:
+            required = {"role", "dependency_kind", "resolved_reference", "sha256"}
+            if required - set(dependency):
+                raise ConfigurationError(f"external dependency is missing fields: {sorted(required - set(dependency))}")
+            conn.execute(
+                """INSERT INTO run_external_dependencies(role,dependency_kind,resolved_reference,sha256,
+                   version,metadata_json,created_at) VALUES (?,?,?,?,?,?,?)""",
+                (dependency["role"], dependency["dependency_kind"], dependency["resolved_reference"],
+                 dependency["sha256"], dependency.get("version"),
+                 canonical_json(dependency.get("metadata", {})), utcnow()),
+            )
+        metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+        inputs = [dict(row) for row in conn.execute(
+            "SELECT role,sha256 FROM run_input_files ORDER BY role"
+        )]
+        external = [dict(row) for row in conn.execute(
+            """SELECT role,dependency_kind,resolved_reference,sha256,version
+               FROM run_external_dependencies ORDER BY role"""
+        )]
+        manifest_json = canonical_json(
+            _docking_protocol_manifest(metadata, inputs, external, versions, tool_source_hash)
+        )
+        conn.execute(
+            """INSERT INTO run_docking_protocol(id,manifest_json,manifest_sha256,created_at)
+               VALUES (1,?,?,?)""",
+            (manifest_json, hashlib.sha256(manifest_json.encode()).hexdigest(), utcnow()),
+        )
         conn.commit()
     service = AgentService(config.output_db)
     if input_seeds:
@@ -153,6 +265,9 @@ class AgentService:
     @property
     def db_path(self) -> Path:
         return self.repo.path
+
+    def require_active_run(self) -> None:
+        self.repo.require_active_run()
 
     @classmethod
     def resume(cls, db_path: Path | str, expected: RunConfig | None = None) -> "AgentService":
@@ -183,10 +298,21 @@ class AgentService:
             archived = [dict(row) for row in conn.execute(
                 "SELECT role,original_path,sha256 FROM run_input_files ORDER BY role"
             )]
+            dependencies = [dict(row) for row in conn.execute(
+                "SELECT role,dependency_kind,resolved_reference,sha256 FROM run_external_dependencies ORDER BY role"
+            )]
         for item in archived:
             path = Path(item["original_path"])
             if not path.is_file() or file_sha256(path) != item["sha256"]:
                 raise ConfigurationError(f"restart input differs from archived {item['role']}: {path}")
+        for item in dependencies:
+            if item["dependency_kind"] in {"EXECUTABLE", "IMMUTABLE_FILE"}:
+                path = Path(item["resolved_reference"])
+                if not path.is_file() or file_sha256(path) != item["sha256"]:
+                    raise ConfigurationError(f"external dependency differs from initialized {item['role']}: {path}")
+            elif item["dependency_kind"] == "OCI_IMAGE":
+                if not item["resolved_reference"].endswith(item["sha256"]):
+                    raise ConfigurationError(f"invalid pinned OCI dependency metadata for {item['role']}")
         archived_roles = {item["role"] for item in archived}
         config = json.loads(self.metadata["config_json"])
         for role, key, hash_key in (("docking_config", "docking_config", "docking_config_sha256"),
@@ -203,6 +329,33 @@ class AgentService:
             if not path.is_file() or file_sha256(path) != protonation.get("sha256"):
                 raise ConfigurationError("protonation container is missing or changed since initialization")
 
+    def _verify_docking_protocol(self) -> None:
+        self._verify_current_inputs()
+        with connect(self.db_path, readonly=True) as conn:
+            protocol = conn.execute("SELECT * FROM run_docking_protocol WHERE id=1").fetchone()
+            inputs = [dict(row) for row in conn.execute(
+                "SELECT role,sha256 FROM run_input_files ORDER BY role"
+            )]
+            external = [dict(row) for row in conn.execute(
+                """SELECT role,dependency_kind,resolved_reference,sha256,version
+                   FROM run_external_dependencies ORDER BY role"""
+            )]
+            metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+        if protocol is None:
+            raise ConfigurationError(
+                "run predates frozen docking protocols; reinitialize it through the trusted service administrator"
+            )
+        stored_json = protocol["manifest_json"]
+        stored_hash = hashlib.sha256(stored_json.encode()).hexdigest()
+        if stored_hash != protocol["manifest_sha256"]:
+            raise ConfigurationError("stored docking protocol manifest hash is invalid")
+        current = _docking_protocol_manifest(
+            metadata, inputs, external, dependency_versions(_DOCKING_DEPENDENCIES),
+            _tool_source_hash(),
+        )
+        if canonical_json(current) != stored_json:
+            raise ConfigurationError("frozen docking protocol differs from run initialization")
+
     def inspect_run_state(self) -> dict:
         with connect(self.db_path, readonly=True) as conn:
             seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
@@ -210,15 +363,21 @@ class AgentService:
             iteration = conn.execute("SELECT * FROM agent_iterations ORDER BY iteration_id DESC LIMIT 1").fetchone()
             snapshot = conn.execute("SELECT * FROM agent_state_snapshots ORDER BY iteration_id DESC LIMIT 1").fetchone()
             failures = conn.execute("SELECT COUNT(*) FROM mols WHERE docking_status='FAILED'").fetchone()[0]
+            stop_reason = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
+            protocol = conn.execute(
+                "SELECT manifest_sha256 FROM run_docking_protocol WHERE id=1"
+            ).fetchone()
         return {
             "seeds": seeds, "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),
             "latest_iteration": dict(iteration) if iteration else None,
             "latest_state_snapshot": dict(snapshot) if snapshot else None,
             "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
-            "top_status": self.top_status(), "stopped": self.metadata["final_stop_reason"] is not None,
+            "top_status": self.top_status(), "stopped": stop_reason is not None,
+            "docking_protocol_sha256": protocol[0] if protocol else None,
         }
 
     def add_user_seeds(self, path: Path) -> list[str]:
+        self.require_active_run()
         candidates = []
         suffix = path.suffix.lower()
         if suffix in {".smi", ".smiles"}:
@@ -253,6 +412,7 @@ class AgentService:
         return inserted
 
     def select_crem_seeds(self, selections: list[dict]) -> list[str]:
+        self.require_active_run()
         remaining = self.metadata["n_seeds"] - self._seed_count()
         if len(selections) != remaining:
             raise ConfigurationError(f"exactly {remaining} autonomous CReM seed selections are required")
@@ -278,6 +438,7 @@ class AgentService:
         return inserted
 
     def start_iteration(self, observation: str | None = None) -> dict:
+        self.require_active_run()
         if self._seed_count() != self.metadata["n_seeds"]:
             raise StateError("all 10 seeds must be selected once before optimization iterations")
         with connect(self.db_path, readonly=True) as conn:
@@ -291,6 +452,7 @@ class AgentService:
 
     def apply_path(self, steps: list[dict], primary_parent_id: str | None = None,
                    source_mol_ids: list[str] | None = None, candidate_token: str | None = None) -> dict:
+        self.require_active_run()
         maximum = json.loads(self.metadata["config_json"]).get("max_path_steps")
         if not steps:
             raise ConfigurationError("a CReM path must contain at least one step")
@@ -342,6 +504,8 @@ class AgentService:
                                         "steps": complete_steps, "path": complete_path})
         token = hashlib.sha256(token_payload.encode()).hexdigest()
         with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
             conn.execute(
                 """INSERT INTO agent_candidate_tokens(token,primary_parent_mol_id,source_mol_ids_json,
                    requested_steps_json,replayed_path_json,final_transient_smiles,created_at)
@@ -359,6 +523,7 @@ class AgentService:
     def submit_for_docking(self, *, iteration: int, hypothesis_id: int | None, candidate_token: str,
                            rationale: str, expected_effect: str,
                            stereoisomer_smiles: str | None = None) -> str:
+        self.require_active_run()
         with connect(self.db_path, readonly=True) as conn:
             row = conn.execute("SELECT * FROM agent_candidate_tokens WHERE token=? AND consumed_at IS NULL",
                                (candidate_token,)).fetchone()
@@ -388,15 +553,20 @@ class AgentService:
             raise
 
     def dock_seeds(self, fake: bool = False, failures: set[str] | None = None) -> dict:
+        self.require_active_run()
         if self._seed_count() != self.metadata["n_seeds"]:
             raise StateError("all seeds must be selected before initial docking")
+        if not fake:
+            self._verify_docking_protocol()
         adapter = FakeDockingAdapter(failures=failures) if fake else self._real_docking_adapter()
         return dock_pending(self.repo, 0, self.metadata["ncpu"], self.metadata["docking_backend"], adapter)
 
     def dock_pending(self, iteration: int, fake: bool = False, failures: set[str] | None = None) -> dict:
+        self.require_active_run()
         if fake:
             adapter = FakeDockingAdapter(failures=failures)
         else:
+            self._verify_docking_protocol()
             adapter = self._real_docking_adapter()
         return dock_pending(self.repo, iteration, self.metadata["ncpu"], self.metadata["docking_backend"], adapter)
 
@@ -409,12 +579,15 @@ class AgentService:
         return EasyDockAdapter(self.metadata["docking_backend"], Path(row[0]), protonation)
 
     def record_shortlist(self, iteration: int, candidates: list[dict]) -> int:
+        self.require_active_run()
         maximum = self.metadata["store_shortlist"]
         if maximum == 0:
             return 0
         if len(candidates) > maximum:
             raise ConfigurationError(f"shortlist exceeds configured maximum {maximum}")
         with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
             self.repo._require_open_iteration(conn, iteration)
             for item in candidates:
                 smi = canonical_smiles(item["candidate_smiles"])
@@ -429,20 +602,147 @@ class AgentService:
             conn.execute("UPDATE agent_iterations SET number_shortlisted=? WHERE iteration_id=?", (len(candidates), iteration))
         return len(candidates)
 
-    def record_environment_snapshot(self, rationale: str, iteration: int | None = None) -> dict:
+    @staticmethod
+    def _validate_environment_payload(packages: list[dict], provenance: dict) -> tuple[str, str]:
+        if not isinstance(packages, list) or len(packages) > 5000 or not isinstance(provenance, dict):
+            raise ConfigurationError("environment packages/provenance must be bounded structured JSON")
+        for package in packages:
+            if (not isinstance(package, dict) or not isinstance(package.get("name"), str)
+                    or not package["name"].strip() or len(package["name"]) > 128
+                    or not isinstance(package.get("version"), (str, type(None)))):
+                raise ConfigurationError("each environment package requires a name and optional string version")
+        try:
+            packages_json = json.dumps(packages, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            provenance_json = json.dumps(provenance, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"environment snapshot contains invalid JSON: {exc}") from exc
+        if len(packages_json.encode()) + len(provenance_json.encode()) > 2_000_000:
+            raise ConfigurationError("environment snapshot exceeds the 2,000,000-byte limit")
+        return packages_json, provenance_json
+
+    def record_service_environment_snapshot(self, rationale: str, iteration: int | None = None) -> dict:
+        self.require_active_run()
         if not rationale.strip():
-            raise ConfigurationError("an installation/environment-change rationale is required")
+            raise ConfigurationError("a service-environment snapshot rationale is required")
         packages = environment_inventory()
+        packages_json, provenance_json = self._validate_environment_payload(
+            packages, {"captured_by": "crem-agent-svc", "authoritative_scope": "deterministic_service"}
+        )
         with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
             cur = conn.execute(
-                """INSERT INTO agent_environment_snapshots(iteration_id,rationale,packages_json,created_at)
-                   VALUES (?,?,?,?)""",
-                (iteration, rationale, canonical_json(packages), utcnow()),
+                """INSERT INTO agent_environment_snapshots(iteration_id,rationale,packages_json,
+                   environment_kind,provenance_json,created_at) VALUES (?,?,?,'SERVICE',?,?)""",
+                (iteration, rationale, packages_json, provenance_json, utcnow()),
             )
             snapshot_id = int(cur.lastrowid)
-        return {"environment_snapshot_id": snapshot_id, "package_count": len(packages), "rationale": rationale}
+        return {"environment_snapshot_id": snapshot_id, "environment_kind": "SERVICE",
+                "package_count": len(packages), "rationale": rationale}
+
+    def record_environment_snapshot(self, rationale: str, iteration: int | None = None) -> dict:
+        """Compatibility alias; this always records the deterministic service environment."""
+        result = self.record_service_environment_snapshot(rationale, iteration)
+        return {**result, "compatibility_alias": "record_service_environment_snapshot"}
+
+    def record_analysis_environment(self, *, rationale: str, packages: list[dict],
+                                    provenance: dict, iteration: int | None = None) -> dict:
+        self.require_active_run()
+        if not rationale.strip():
+            raise ConfigurationError("an analysis-environment snapshot rationale is required")
+        packages_json, provenance_json = self._validate_environment_payload(packages, provenance)
+        with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
+            cur = conn.execute(
+                """INSERT INTO agent_environment_snapshots(iteration_id,rationale,packages_json,
+                   environment_kind,provenance_json,created_at) VALUES (?,?,?,'ANALYSIS',?,?)""",
+                (iteration, rationale, packages_json, provenance_json, utcnow()),
+            )
+            snapshot_id = int(cur.lastrowid)
+        return {"environment_snapshot_id": snapshot_id, "environment_kind": "ANALYSIS",
+                "package_count": len(packages), "rationale": rationale}
+
+    def record_imported_artifact(self, *, artifact_id: str, logical_name: str,
+                                 artifact_type: str, sha256: str, size_bytes: int,
+                                 relative_path: str, metadata: dict) -> dict:
+        """Record a file already copied into service-owned storage by the boundary layer."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", logical_name):
+            raise ConfigurationError("logical_name must be a simple 1..128 character name")
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", artifact_type):
+            raise ConfigurationError("artifact_type must be an uppercase identifier")
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256) or size_bytes < 0:
+            raise ConfigurationError("invalid artifact hash or size")
+        if not relative_path.startswith("artifacts/") or ".." in Path(relative_path).parts:
+            raise ConfigurationError("artifact path is outside service-owned artifact storage")
+        with connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO agent_artifacts(artifact_id,logical_name,artifact_type,sha256,size_bytes,
+                   relative_path,metadata_json,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+                (artifact_id, logical_name, artifact_type, sha256, size_bytes, relative_path,
+                 canonical_json(metadata), utcnow()),
+            )
+        return {"artifact_id": artifact_id, "logical_name": logical_name,
+                "artifact_type": artifact_type, "sha256": sha256, "size_bytes": size_bytes}
+
+    def record_custom_analysis(self, *, analysis_type: str, parameters: dict,
+                               result: dict | list, provenance: dict,
+                               mol_id: str | None = None, iteration: int | None = None,
+                               artifact_ids: list[str] | None = None) -> dict:
+        """Persist agent-generated evidence without interpreting it as canonical truth."""
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", analysis_type):
+            raise ConfigurationError("analysis_type must be an uppercase identifier of 2..64 characters")
+        if not isinstance(parameters, dict) or not isinstance(result, (dict, list)) or not isinstance(provenance, dict):
+            raise ConfigurationError("parameters, result, and provenance must be structured JSON values")
+        artifacts = artifact_ids or []
+        if not isinstance(artifacts, list) or len(artifacts) > 100 or any(not isinstance(x, str) for x in artifacts):
+            raise ConfigurationError("artifact_ids must be a list of at most 100 identifiers")
+        try:
+            for value in (parameters, result, provenance, artifacts):
+                json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"custom analysis contains invalid JSON: {exc}") from exc
+        encoded = [canonical_json(parameters), canonical_json(result), canonical_json(provenance), canonical_json(artifacts)]
+        if sum(len(value.encode("utf-8")) for value in encoded) > 1_000_000:
+            raise ConfigurationError("custom-analysis JSON exceeds the 1,000,000-byte limit")
+        packages = provenance.get("packages", [])
+        if not isinstance(packages, list) or len(packages) > 500:
+            raise ConfigurationError("provenance packages must be a list of at most 500 entries")
+        for package in packages:
+            if (not isinstance(package, dict) or not isinstance(package.get("name"), str)
+                    or not package["name"].strip() or len(package["name"]) > 128
+                    or (package.get("version") is not None
+                        and (not isinstance(package["version"], str) or len(package["version"]) > 256))):
+                raise ConfigurationError("each provenance package requires a bounded name and optional string version")
+        for field in ("script_sha256", "artifact_sha256"):
+            value = provenance.get(field)
+            if value is not None and (not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None):
+                raise ConfigurationError(f"{field} must be a lowercase SHA-256 digest")
+        with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stopped = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
+            analysis_scope = "POSTHOC" if stopped is not None else "IN_RUN"
+            if mol_id is not None and conn.execute("SELECT 1 FROM mols WHERE id=?", (mol_id,)).fetchone() is None:
+                raise StateError(f"unknown molecule: {mol_id}")
+            if iteration is not None and conn.execute(
+                "SELECT 1 FROM agent_iterations WHERE iteration_id=?", (iteration,)
+            ).fetchone() is None:
+                raise StateError(f"unknown iteration: {iteration}")
+            for artifact_id in artifacts:
+                if conn.execute("SELECT 1 FROM agent_artifacts WHERE artifact_id=?", (artifact_id,)).fetchone() is None:
+                    raise StateError(f"unknown imported artifact: {artifact_id}")
+            cur = conn.execute(
+                """INSERT INTO agent_analyses(iteration_id,mol_id,analysis_type,parameters_json,result_json,
+                   provenance_json,artifact_ids_json,evidence_class,analysis_scope,created_at)
+                   VALUES (?,?,?,?,?,?,?,'AGENT_GENERATED',?,?)""",
+                (iteration, mol_id, analysis_type, *encoded, analysis_scope, utcnow()),
+            )
+        return {"analysis_id": int(cur.lastrowid), "analysis_type": analysis_type,
+                "evidence_class": "AGENT_GENERATED", "analysis_scope": analysis_scope,
+                "artifact_ids": artifacts}
 
     def add_iteration_statistics(self, iteration: int, **increments: int) -> None:
+        self.require_active_run()
         allowed = {
             "number_transformation_steps", "number_generated_candidates", "number_chemically_valid",
             "number_physchem_failed", "duplicate_count"
@@ -451,6 +751,8 @@ class AgentService:
             raise ConfigurationError("iteration statistic increments must be non-negative integers for known counters")
         assignments = ",".join(f"{name}={name}+?" for name in increments)
         with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
             self.repo._require_open_iteration(conn, iteration)
             changed = conn.execute(
                 f"UPDATE agent_iterations SET {assignments} WHERE iteration_id=?",
@@ -462,21 +764,28 @@ class AgentService:
     def analyze_interactions(self, mol_id: str, receptor: Path, interactions="all", iteration: int | None = None) -> dict:
         result = calculate_interactions(self.repo, mol_id, receptor, interactions)
         with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stopped = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
+            analysis_scope = "POSTHOC" if stopped is not None else "IN_RUN"
             cur = conn.execute(
-                """INSERT INTO agent_analyses(iteration_id,mol_id,analysis_type,parameters_json,result_json,created_at)
-                   VALUES (?,?,'PROLIF',?,?,?)""",
+                """INSERT INTO agent_analyses(iteration_id,mol_id,analysis_type,parameters_json,result_json,
+                   analysis_scope,created_at) VALUES (?,?,'PROLIF',?,?,?,?)""",
                 (iteration, mol_id, canonical_json({"receptor": str(receptor), "interactions": interactions}),
-                 canonical_json(result), utcnow()),
+                 canonical_json(result), analysis_scope, utcnow()),
             )
             result["analysis_id"] = int(cur.lastrowid)
+            result["analysis_scope"] = analysis_scope
         return result
 
     def finish_iteration(self, iteration: int, *, observation: str, conclusion: str, ranking_method: dict | None, state: dict) -> dict:
+        self.require_active_run()
         if self.repo.pending(iteration):
             raise StateError("cannot finish an iteration while docking rows are PENDING")
         top = self.top_status()
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
+            self.repo._require_open_iteration(conn, iteration)
             before = conn.execute("SELECT success_count_before FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
             if before is None:
                 raise StateError(f"unknown iteration: {iteration}")
@@ -523,18 +832,38 @@ class AgentService:
     def stop_run(self, reason: str, detail: str | None = None) -> dict:
         if reason not in {"BUDGET_EXHAUSTED", "NO_VALID_ACTIONS", "AGENT_STOP", "ERROR"}:
             raise ConfigurationError("invalid stop reason")
-        if reason == "BUDGET_EXHAUSTED" and self.repo.budget_status()["remaining"] != 0:
-            raise StateError("BUDGET_EXHAUSTED is invalid while successful-docking budget remains")
-        summary = self.summary()
         with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT final_stop_reason,final_diversity_json FROM run_metadata WHERE id=1"
+            ).fetchone()
+            if existing[0] is not None:
+                stored = json.loads(existing[1] or "{}")
+                if existing[0] != reason or stored.get("detail") != detail:
+                    raise StateError(
+                        f"run is already stopped with reason {existing[0]}; terminal history cannot be rewritten"
+                    )
+                conn.rollback()
+                summary = self.summary()
+                return {**summary, "stop_reason": reason, "detail": detail, "already_stopped": True}
+            if reason == "BUDGET_EXHAUSTED" and self.repo.budget_status()["remaining"] != 0:
+                raise StateError("BUDGET_EXHAUSTED is invalid while successful-docking budget remains")
+            summary = self.summary()
+            now = utcnow()
+            conn.execute(
+                """UPDATE agent_iterations SET status='ABORTED',end_time=?,
+                   iteration_conclusion=? WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')""",
+                (now, f"Run stopped: {reason}" + (f" — {detail}" if detail else "")),
+            )
             conn.execute(
                 """UPDATE run_metadata SET run_end=?,final_stop_reason=?,final_success_count=?,final_best_score=?,
                    final_diversity_json=? WHERE id=1""",
-                (utcnow(), reason, summary["successfully_docked_generated_molecules"], summary["best_optimization_score"],
+                (now, reason, summary["successfully_docked_generated_molecules"], summary["best_optimization_score"],
                  canonical_json({**summary["top_status"], "detail": detail})),
             )
+            conn.commit()
         self.metadata = self.repo.metadata()
-        return {**summary, "stop_reason": reason, "detail": detail}
+        return {**self.summary(), "stop_reason": reason, "detail": detail}
 
     def summary(self) -> dict:
         top = self.top_status()
@@ -546,13 +875,14 @@ class AgentService:
             failed = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='FAILED'").fetchone()[0]
             success = self.repo.generated_success_count(conn)
             iterations = conn.execute("SELECT COUNT(*) FROM agent_iterations WHERE status='COMPLETE'").fetchone()[0]
+            aborted = conn.execute("SELECT COUNT(*) FROM agent_iterations WHERE status='ABORTED'").fetchone()[0]
         return {
             "seed_molecules": seed_count, "successfully_docked_seeds": seed_success,
             "generated_molecules_submitted": submitted, "generated_docking_failures": failed,
             "successfully_docked_generated_molecules": success,
             "best_raw_docking_score": best[0]["docking_score"] if best else None,
             "best_optimization_score": best[0]["optimization_score"] if best else None,
-            "top_status": top, "total_iterations": iterations,
+            "top_status": top, "total_iterations": iterations, "aborted_iterations": aborted,
         }
 
     def _limits(self):

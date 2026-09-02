@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import shlex
+import shutil
 import sqlite3
 import tempfile
 from dataclasses import dataclass
@@ -113,11 +115,27 @@ class EasyDockAdapter:
                         raise ConfigurationError(f"docking config {key} does not exist: {resolved}")
                     parsed[key] = str(resolved)
             script_file = parsed.get("script_file")
-            if isinstance(script_file, str) and not Path(script_file).is_absolute():
-                local_script = (config_dir / script_file).resolve()
-                # Bare command names such as "gnina" are resolved by PATH.
-                if local_script.is_file():
-                    parsed["script_file"] = str(local_script)
+            if isinstance(script_file, str):
+                command = shlex.split(script_file)
+                if not command:
+                    raise ConfigurationError("docking config script_file may not be empty")
+                if len(command) != 1:
+                    raise ConfigurationError("docking config script_file must identify one executable without shell arguments")
+                executable = Path(command[0])
+                if not executable.is_absolute():
+                    local_script = (config_dir / executable).resolve()
+                    if local_script.is_file():
+                        command[0] = str(local_script)
+                    elif "/" not in command[0]:
+                        resolved = shutil.which(command[0])
+                        if resolved is None:
+                            raise ConfigurationError(
+                                f"docking executable is not available on PATH: {command[0]}"
+                            )
+                        command[0] = str(Path(resolved).resolve())
+                    else:
+                        raise ConfigurationError(f"docking script does not exist: {local_script}")
+                parsed["script_file"] = shlex.join(command)
             if self.backend == "generic":
                 for key, value in (parsed.get("program_args") or {}).items():
                     if isinstance(value, str) and not Path(value).is_absolute():
@@ -156,14 +174,18 @@ class EasyDockAdapter:
 
 
 def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, adapter: DockingAdapter) -> dict:
+    repo.require_active_run()
     pending = repo.pending(iteration)
     mol_ids = [row["id"] for row in pending]
     allocation = allocate_docking_cpus(ncpu, len(mol_ids), backend)
     if iteration != 0:
         with connect(repo.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            repo._require_active_run(conn)
             changed = conn.execute(
                 """UPDATE agent_iterations SET status='DOCKING',n_molecules_to_dock=?,ncpu_total=?,
-                   ncpu_per_complex=?,dock_in_parallel=? WHERE iteration_id=? AND status NOT IN ('COMPLETE','FAILED')""",
+                   ncpu_per_complex=?,dock_in_parallel=? WHERE iteration_id=?
+                   AND status NOT IN ('COMPLETE','FAILED','ABORTED')""",
                 (len(mol_ids), ncpu, allocation.ncpu_per_complex, allocation.dock_in_parallel, iteration),
             ).rowcount
             if not changed:
@@ -179,6 +201,8 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
             successes += 1
     if iteration != 0:
         with connect(repo.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            repo._require_active_run(conn)
             conn.execute(
                 """UPDATE agent_iterations SET number_docking_successful=number_docking_successful+?,
                    number_docking_failed=number_docking_failed+? WHERE iteration_id=?""",

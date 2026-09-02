@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 10
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -42,8 +42,7 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _create_base(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
+    script = """
         CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
             applied_at TEXT NOT NULL
@@ -159,7 +158,7 @@ def _create_base(conn: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS agent_iterations (
             iteration_id INTEGER PRIMARY KEY,
-            status TEXT NOT NULL CHECK (status IN ('STARTED','GENERATING','DOCKING','ANALYZED','COMPLETE','FAILED')),
+            status TEXT NOT NULL CHECK (status IN ('STARTED','GENERATING','DOCKING','ANALYZED','COMPLETE','FAILED','ABORTED')),
             start_time TEXT NOT NULL,
             end_time TEXT,
             success_count_before INTEGER NOT NULL,
@@ -244,6 +243,21 @@ def _create_base(conn: sqlite3.Connection) -> None:
             sha256 TEXT NOT NULL,
             content BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS run_external_dependencies (
+            role TEXT PRIMARY KEY,
+            dependency_kind TEXT NOT NULL,
+            resolved_reference TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            version TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS run_docking_protocol (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            manifest_json TEXT NOT NULL,
+            manifest_sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS agent_rejections (
             rejection_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -279,6 +293,9 @@ def _create_base(conn: sqlite3.Connection) -> None:
             iteration_id INTEGER REFERENCES agent_iterations(iteration_id),
             rationale TEXT NOT NULL,
             packages_json TEXT NOT NULL,
+            environment_kind TEXT NOT NULL DEFAULT 'SERVICE'
+              CHECK (environment_kind IN ('SERVICE','ANALYSIS')),
+            provenance_json TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS agent_analyses (
@@ -288,14 +305,72 @@ def _create_base(conn: sqlite3.Connection) -> None:
             analysis_type TEXT NOT NULL,
             parameters_json TEXT NOT NULL,
             result_json TEXT NOT NULL,
+            provenance_json TEXT NOT NULL DEFAULT '{}',
+            artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+            evidence_class TEXT NOT NULL DEFAULT 'DETERMINISTIC_TOOL'
+              CHECK (evidence_class IN ('DETERMINISTIC_TOOL','AGENT_GENERATED')),
+            analysis_scope TEXT NOT NULL DEFAULT 'IN_RUN'
+              CHECK (analysis_scope IN ('IN_RUN','POSTHOC')),
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_artifacts (
+            artifact_id TEXT PRIMARY KEY,
+            logical_name TEXT NOT NULL,
+            artifact_type TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+            relative_path TEXT NOT NULL UNIQUE,
+            metadata_json TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
         """
+    # sqlite3.Connection.executescript() commits an existing transaction before
+    # running. Execute complete statements individually so migrate() remains one
+    # rollback-safe BEGIN IMMEDIATE transaction.
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise sqlite3.OperationalError("incomplete base-schema statement")
+
+
+def _allow_aborted_iterations(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_iterations'"
+    ).fetchone()
+    if row is None or "'ABORTED'" in row[0]:
+        return
+    old_sql = row[0]
+    status_check = "'STARTED','GENERATING','DOCKING','ANALYZED','COMPLETE','FAILED'"
+    if status_check not in old_sql:
+        raise sqlite3.OperationalError("cannot identify agent_iterations status constraint")
+    columns = [item[1] for item in conn.execute("PRAGMA table_info(agent_iterations)")]
+    dependent_schema = [
+        item[0] for item in conn.execute(
+            """SELECT sql FROM sqlite_master WHERE tbl_name='agent_iterations'
+               AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name"""
+        )
+    ]
+    definitions = old_sql[old_sql.index("("):].replace(
+        status_check, status_check + ",'ABORTED'", 1
     )
+    conn.execute("CREATE TABLE agent_iterations_new " + definitions)
+    names = ",".join('"' + name.replace('"', '""') + '"' for name in columns)
+    conn.execute(f"INSERT INTO agent_iterations_new ({names}) SELECT {names} FROM agent_iterations")
+    conn.execute("DROP TABLE agent_iterations")
+    conn.execute("ALTER TABLE agent_iterations_new RENAME TO agent_iterations")
+    for statement in dependent_schema:
+        conn.execute(statement)
 
 
 def migrate(path: Path | str, now: str) -> None:
     with connect(path) as conn:
+        # Rebuilding a referenced table requires foreign-key enforcement to be
+        # temporarily disabled. Its dependent tables are checked before commit.
+        conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute("BEGIN IMMEDIATE")
         _create_base(conn)
         # Upgrade an EasyDock/CReM-opt mols table without repurposing its columns.
@@ -323,9 +398,37 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_transformation_steps INTEGER NOT NULL DEFAULT 0")
         if "number_generated_candidates" not in iteration_columns:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_generated_candidates INTEGER NOT NULL DEFAULT 0")
+        analysis_columns = _columns(conn, "agent_analyses")
+        if "provenance_json" not in analysis_columns:
+            conn.execute("ALTER TABLE agent_analyses ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'")
+        if "artifact_ids_json" not in analysis_columns:
+            conn.execute("ALTER TABLE agent_analyses ADD COLUMN artifact_ids_json TEXT NOT NULL DEFAULT '[]'")
+        if "evidence_class" not in analysis_columns:
+            conn.execute("ALTER TABLE agent_analyses ADD COLUMN evidence_class TEXT NOT NULL DEFAULT 'DETERMINISTIC_TOOL'")
+        if "analysis_scope" not in analysis_columns:
+            conn.execute("ALTER TABLE agent_analyses ADD COLUMN analysis_scope TEXT NOT NULL DEFAULT 'IN_RUN'")
+        environment_columns = _columns(conn, "agent_environment_snapshots")
+        if "environment_kind" not in environment_columns:
+            conn.execute("ALTER TABLE agent_environment_snapshots ADD COLUMN environment_kind TEXT NOT NULL DEFAULT 'SERVICE'")
+        if "provenance_json" not in environment_columns:
+            conn.execute("ALTER TABLE agent_environment_snapshots ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'")
+        _allow_aborted_iterations(conn)
         conn.execute(
             """INSERT OR IGNORE INTO variables(module,name,value_type,value)
                VALUES ('database','raw_format','str','pdbqt')"""
         )
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?,?)", (SCHEMA_VERSION, now))
+        iteration_children = (
+            "agent_hypotheses", "agent_actions", "agent_rejections",
+            "agent_candidate_shortlist", "agent_state_snapshots",
+            "agent_environment_snapshots", "agent_analyses",
+        )
+        violations = [
+            violation
+            for table in iteration_children
+            for violation in conn.execute(f'PRAGMA foreign_key_check("{table}")').fetchall()
+        ]
+        if violations:
+            raise sqlite3.IntegrityError(f"foreign-key violations after migration: {violations[:5]}")
         conn.commit()
+        conn.execute("PRAGMA foreign_keys=ON")

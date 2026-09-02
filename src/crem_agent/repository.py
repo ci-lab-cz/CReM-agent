@@ -27,6 +27,18 @@ class RunRepository:
                 raise StateError("run metadata is missing")
             return dict(row)
 
+    @staticmethod
+    def _require_active_run(conn: sqlite3.Connection) -> None:
+        row = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()
+        if row is None:
+            raise StateError("run metadata is missing")
+        if row[0] is not None:
+            raise StateError(f"run is stopped ({row[0]}); optimization state is immutable")
+
+    def require_active_run(self) -> None:
+        with connect(self.path, readonly=True) as conn:
+            self._require_active_run(conn)
+
     def known_smiles(self) -> set[str]:
         with connect(self.path, readonly=True) as conn:
             return {row[0] for row in conn.execute("SELECT smi FROM mols")}
@@ -71,6 +83,7 @@ class RunRepository:
         now = utcnow()
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
             if conn.execute("SELECT 1 FROM mols WHERE smi=?", (smi,)).fetchone():
                 raise DuplicateMoleculeError(smi)
             conn.execute(
@@ -90,7 +103,8 @@ class RunRepository:
     def start_iteration(self, observation: str | None = None) -> dict:
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM agent_iterations WHERE status NOT IN ('COMPLETE','FAILED')").fetchone():
+            self._require_active_run(conn)
+            if conn.execute("SELECT 1 FROM agent_iterations WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')").fetchone():
                 raise StateError("an incomplete iteration already exists; resume it")
             md = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
             count = self.generated_success_count(conn)
@@ -107,7 +121,7 @@ class RunRepository:
     @staticmethod
     def _require_open_iteration(conn: sqlite3.Connection, iteration: int) -> str:
         row = conn.execute("SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
-        if row is None or row[0] in ("COMPLETE", "FAILED"):
+        if row is None or row[0] in ("COMPLETE", "FAILED", "ABORTED"):
             raise StateError(f"iteration {iteration} is unknown or already complete")
         return row[0]
 
@@ -116,12 +130,16 @@ class RunRepository:
         if status not in allowed:
             raise StateError(f"invalid iteration status: {status}")
         with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
             changed = conn.execute("UPDATE agent_iterations SET status=? WHERE iteration_id=?", (status, iteration)).rowcount
             if not changed:
                 raise StateError(f"unknown iteration: {iteration}")
 
     def record_hypothesis(self, iteration: int, hypothesis: str, expected: str, references: dict | list) -> int:
         with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
             self._require_open_iteration(conn, iteration)
             cur = conn.execute(
                 "INSERT INTO agent_hypotheses(iteration_id,hypothesis,expected_effect,references_json,created_at) VALUES (?,?,?,?,?)",
@@ -133,6 +151,8 @@ class RunRepository:
         if status not in {"SUPPORTED", "REFUTED", "INCONCLUSIVE", "ABANDONED"}:
             raise StateError("invalid hypothesis conclusion status")
         with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
             changed = conn.execute(
                 "UPDATE agent_hypotheses SET status=?,conclusion=? WHERE hypothesis_id=?",
                 (status, conclusion, hypothesis_id),
@@ -157,6 +177,7 @@ class RunRepository:
         smi = canonical_smiles(final_smiles)
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
             it = conn.execute("SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
             if it is None or it[0] not in ("STARTED", "GENERATING"):
                 raise StateError("candidate submission requires a STARTED/GENERATING iteration")
@@ -244,6 +265,8 @@ class RunRepository:
 
     def record_rejection(self, iteration: int, reason: str, details: dict, smiles: str | None = None, hypothesis_id: int | None = None) -> int:
         with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
             self._require_open_iteration(conn, iteration)
             if hypothesis_id is not None and conn.execute(
                 "SELECT 1 FROM agent_hypotheses WHERE hypothesis_id=? AND iteration_id=?",
@@ -269,6 +292,7 @@ class RunRepository:
     def set_docking_result(self, mol_id: str, result: dict | None, error: str | None = None, transient: bool = False) -> None:
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
             row = conn.execute("SELECT docking_status,iteration FROM mols WHERE id=?", (mol_id,)).fetchone()
             if row is None:
                 raise StateError(f"unknown molecule: {mol_id}")

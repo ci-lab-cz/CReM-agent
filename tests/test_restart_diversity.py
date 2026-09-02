@@ -1,10 +1,12 @@
 import json
+from pathlib import Path
 
 import pytest
 
-from crem_agent.errors import StateError
+from crem_agent.errors import ConfigurationError, StateError
+from crem_agent.schema import SCHEMA_VERSION, _create_base, connect, migrate
 from crem_agent.service import AgentService
-from crem_agent.schema import connect, migrate
+from crem_agent.util import file_sha256
 from crem_agent.util import utcnow
 from conftest import add_candidate, add_seed
 
@@ -42,7 +44,125 @@ def test_budget_reconstructed_from_database(repo):
 def test_migrations_are_idempotent(run_db):
     migrate(run_db, utcnow()); migrate(run_db, utcnow())
     with connect(run_db, readonly=True) as c:
-        assert c.execute("SELECT COUNT(*) FROM schema_migrations WHERE version=6").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)).fetchone()[0] == 1
+        assert {"environment_kind", "provenance_json"} <= {
+            row[1] for row in c.execute("PRAGMA table_info(agent_environment_snapshots)")
+        }
+        assert c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_external_dependencies'"
+        ).fetchone()
+
+
+def test_resume_rejects_changed_external_dependency(run_db, tmp_path, monkeypatch):
+    dependency = tmp_path / "docking-program"
+    dependency.write_bytes(b"version-one")
+    with connect(run_db) as conn:
+        conn.execute(
+            """INSERT INTO run_external_dependencies(role,dependency_kind,resolved_reference,
+               sha256,version,metadata_json,created_at) VALUES (?,?,?,?,?,?,?)""",
+            ("docking_config:script_file", "EXECUTABLE", str(dependency),
+             file_sha256(dependency), "1", "{}", "2026-01-01T00:00:00Z"),
+        )
+    service = AgentService(run_db)
+    crem_path = Path(service.metadata["crem_db_path"])
+    real_hash = file_sha256
+    monkeypatch.setattr(
+        "crem_agent.service.file_sha256",
+        lambda path: service.metadata["crem_db_sha256"] if Path(path) == crem_path else real_hash(path),
+    )
+    service._verify_current_inputs()
+    dependency.write_bytes(b"version-two")
+    with pytest.raises(ConfigurationError, match="external dependency differs"):
+        service._verify_current_inputs()
+
+
+def test_base_schema_creation_stays_inside_caller_transaction(tmp_path):
+    path = tmp_path / "rollback.db"
+    with connect(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _create_base(conn)
+        assert conn.in_transaction
+        conn.rollback()
+    with connect(path, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone() is None
+
+
+def test_migration_failure_rolls_back_base_schema(tmp_path, monkeypatch):
+    path = tmp_path / "failed-migration.db"
+
+    def fail_after_base(*_args):
+        raise RuntimeError("injected migration failure")
+
+    monkeypatch.setattr("crem_agent.schema._columns", fail_after_base)
+    with pytest.raises(RuntimeError, match="injected"):
+        migrate(path, utcnow())
+    with connect(path, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == 0
+
+
+def test_schema_seven_preserves_legacy_analysis_rows(tmp_path):
+    path = tmp_path / "legacy-analysis.db"
+    with connect(path) as conn:
+        conn.execute(
+            """CREATE TABLE agent_analyses(
+               analysis_id INTEGER PRIMARY KEY, iteration_id INTEGER, mol_id TEXT,
+               analysis_type TEXT NOT NULL, parameters_json TEXT NOT NULL,
+               result_json TEXT NOT NULL, created_at TEXT NOT NULL)"""
+        )
+        conn.execute(
+            "INSERT INTO agent_analyses VALUES (1,NULL,NULL,'PROLIF','{}','{}',?)", (utcnow(),)
+        )
+    migrate(path, utcnow())
+    with connect(path, readonly=True) as conn:
+        row = conn.execute(
+            "SELECT provenance_json,artifact_ids_json,evidence_class,analysis_scope "
+            "FROM agent_analyses WHERE analysis_id=1"
+        ).fetchone()
+    assert tuple(row) == ("{}", "[]", "DETERMINISTIC_TOOL", "IN_RUN")
+
+
+def test_migration_adds_aborted_without_losing_iteration_columns_or_children(tmp_path):
+    path = tmp_path / "pre-aborted-status.db"
+    with connect(path) as conn:
+        conn.execute(
+            """CREATE TABLE agent_iterations(
+               iteration_id INTEGER PRIMARY KEY,
+               status TEXT NOT NULL CHECK (status IN
+                 ('STARTED','GENERATING','DOCKING','ANALYZED','COMPLETE','FAILED')),
+               start_time TEXT NOT NULL,
+               success_count_before INTEGER NOT NULL,
+               remaining_budget INTEGER NOT NULL,
+               legacy_counter INTEGER NOT NULL DEFAULT 0)"""
+        )
+        _create_base(conn)
+        conn.execute(
+            """INSERT INTO agent_iterations(iteration_id,status,start_time,success_count_before,
+               remaining_budget,legacy_counter) VALUES (1,'STARTED',?,0,3,17)""",
+            (utcnow(),),
+        )
+        conn.execute(
+            """INSERT INTO agent_hypotheses(iteration_id,hypothesis,expected_effect,
+               references_json,created_at) VALUES (1,'h','e','{}',?)""",
+            (utcnow(),),
+        )
+        conn.execute("CREATE INDEX legacy_iteration_status_idx ON agent_iterations(status)")
+    migrate(path, utcnow())
+    with connect(path) as conn:
+        conn.execute("UPDATE agent_iterations SET status='ABORTED' WHERE iteration_id=1")
+        row = conn.execute(
+            "SELECT status,legacy_counter FROM agent_iterations WHERE iteration_id=1"
+        ).fetchone()
+        child = conn.execute("SELECT iteration_id FROM agent_hypotheses").fetchone()
+        violations = conn.execute("PRAGMA foreign_key_check(agent_hypotheses)").fetchall()
+        index = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='legacy_iteration_status_idx'"
+        ).fetchone()
+    assert tuple(row) == ("ABORTED", 17)
+    assert child[0] == 1
+    assert violations == []
+    assert index is not None
 
 
 def test_top_set_excludes_seeds_and_failed(run_db, repo):

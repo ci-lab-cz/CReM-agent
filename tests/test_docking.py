@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from crem_agent.docking import EasyDockAdapter, FakeDockingAdapter, allocate_docking_cpus, dock_pending
 from crem_agent.errors import StateError
+from crem_agent.service import AgentService
 from conftest import add_candidate, add_seed
 
 
@@ -55,9 +56,41 @@ def test_missing_score_is_failed_in_repository_and_statistics(repo):
     assert repo.molecule(mid)["molecule"]["docking_status"] == "FAILED"
 
 
-def test_bare_easydock_executable_name_is_not_rewritten_as_relative_path(run_db, tmp_path, monkeypatch):
+def test_real_docking_verifies_the_run_scoped_frozen_protocol(monkeypatch):
+    service = object.__new__(AgentService)
+    service.repo = object()
+    service.metadata = {"ncpu": 4, "docking_backend": "qvina"}
+    service.require_active_run = lambda: None
+    verified = []
+    adapter = object()
+    service._verify_docking_protocol = lambda: verified.append(True)
+    service._real_docking_adapter = lambda: adapter
+    monkeypatch.setattr(
+        "crem_agent.service.dock_pending",
+        lambda repo, iteration, ncpu, backend, selected: {
+            "repo": repo, "iteration": iteration, "ncpu": ncpu,
+            "backend": backend, "adapter": selected,
+        },
+    )
+    result = service.dock_pending(7)
+    assert verified == [True]
+    assert result == {
+        "repo": service.repo, "iteration": 7, "ncpu": 4,
+        "backend": "qvina", "adapter": adapter,
+    }
+
+
+def test_bare_easydock_executable_name_is_resolved_from_path(run_db, tmp_path, monkeypatch):
+    protein = tmp_path / "protein.pdbqt"
+    setup = tmp_path / "box.txt"
+    protein.write_text("protein")
+    setup.write_text("setup")
     config = tmp_path / "dock.yml"
-    config.write_text("script_file: gnina\n")
+    config.write_text(f"script_file: gnina\nprotein: {protein.name}\nprotein_setup: {setup.name}\n")
+    executable = tmp_path / "installed-gnina"
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o500)
+    monkeypatch.setattr("crem_agent.docking.shutil.which", lambda name: str(executable) if name == "gnina" else None)
 
     class Database:
         @staticmethod
@@ -67,7 +100,12 @@ def test_bare_easydock_executable_name_is_not_rewritten_as_relative_path(run_db,
     class Runner:
         @staticmethod
         def docking(mols, dock_func, dock_config, ncpu):
-            assert yaml.safe_load(open(dock_config))["script_file"] == "gnina"
+            from easydock.dock import gnina_dock
+
+            parsed = gnina_dock.__dict__["__parse_config"](dock_config)
+            assert parsed["script_file"] == str(executable.resolve())
+            assert parsed["protein"] == str(protein.resolve())
+            assert parsed["protein_setup"] == str(setup.resolve())
             return iter(())
 
     adapter = EasyDockAdapter("gnina", config)
