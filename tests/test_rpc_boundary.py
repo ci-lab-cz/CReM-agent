@@ -16,7 +16,8 @@ from crem_agent.boundary import (RunStore, _copy_regular, _open_regular_readonly
                                  _validate_additional_input_name)
 from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
-from crem_agent.errors import ConfigurationError, DockingBackendError, QueryTooBroadError
+from crem_agent.errors import (ConfigurationError, DockingBackendError,
+                               InvalidArgumentsError, QueryTooBroadError)
 from crem_agent.rpc import call
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
@@ -223,12 +224,32 @@ def test_query_too_broad_rpc_error_preserves_safe_structured_details(tmp_path, r
 def test_all_tool_schemas_reject_unknown_and_missing_parameters():
     for tool, (required, _optional) in TOOL_PARAM_SCHEMAS.items():
         params = {name: None for name in required}
+        if tool == "get_candidate_properties":
+            params["smiles"] = "C"
         validate_tool_params(tool, params)
         with pytest.raises(ConfigurationError, match="unknown parameters"):
             validate_tool_params(tool, {**params, "unexpected_parameter": True})
         if required:
             with pytest.raises(ConfigurationError, match="missing required"):
                 validate_tool_params(tool, {name: None for name in sorted(required)[1:]})
+
+
+def test_candidate_properties_rejects_non_string_before_rdkit(run_db):
+    with pytest.raises(InvalidArgumentsError, match="single SMILES string"):
+        validate_tool_params("get_candidate_properties", {"smiles": ["CC", "CCC"]})
+
+    store = _store_with_run(run_db.parent / "rpc", run_db)
+    server = AgentRPCServer(run_db.parent / "agent.sock", store, service_factory=AgentService)
+    response = server.request_response({
+        "run_id": "test-run",
+        "tool": "get_candidate_properties",
+        "params": {"smiles": ["CC", "CCC"]},
+    })
+    assert response == {
+        "ok": False,
+        "error": "InvalidArguments",
+        "message": "get_candidate_properties.smiles must be a single SMILES string",
+    }
 
 
 def test_boundary_parameter_schema_rejects_before_opening_run(tmp_path):

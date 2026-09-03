@@ -6,6 +6,10 @@ class ConfigurationError(AgentToolError):
     pass
 
 
+class InvalidArgumentsError(AgentToolError):
+    error_code = "InvalidArguments"
+
+
 class StateError(AgentToolError):
     pass
 

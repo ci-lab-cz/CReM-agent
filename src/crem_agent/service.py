@@ -1283,8 +1283,13 @@ class AgentService:
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT final_stop_reason,final_diversity_json FROM run_metadata WHERE id=1"
+                "SELECT final_stop_reason,final_diversity_json,max_successful_dockings "
+                "FROM run_metadata WHERE id=1"
             ).fetchone()
+            successful = self.repo.generated_success_count(conn)
+            remaining = max(existing["max_successful_dockings"] - successful, 0)
+            if remaining == 0:
+                reason = "BUDGET_EXHAUSTED"
             if existing[0] is not None:
                 stored = json.loads(existing[1] or "{}")
                 if existing[0] != reason or stored.get("detail") != detail:
@@ -1294,7 +1299,7 @@ class AgentService:
                 conn.rollback()
                 summary = self.summary()
                 return {**summary, "stop_reason": reason, "detail": detail, "already_stopped": True}
-            if reason == "BUDGET_EXHAUSTED" and self.repo.budget_status()["remaining"] != 0:
+            if reason == "BUDGET_EXHAUSTED" and remaining != 0:
                 raise StateError("BUDGET_EXHAUSTED is invalid while successful-docking budget remains")
             summary = self.summary()
             now = utcnow()

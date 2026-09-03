@@ -85,7 +85,7 @@ _TOOL_NOTES = {
     ),
     "apply_crem_operation": (
         "enumerates products for one fragment_row_id and agent-selected site; production requires event_key; "
-        "it does not create a candidate token"
+        "it does not create a candidate token; scope is IN_RUN or POSTHOC, while CReM constraints belong in parameters"
     ),
     "apply_multistep_path": (
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
@@ -104,6 +104,9 @@ _TOOL_NOTES = {
     "deduplicate_candidates": (
         "smiles is a list; optional rejection_contexts is an aligned list carrying event_key/token/hypothesis/path"
     ),
+    "get_candidate_properties": (
+        "smiles is exactly one SMILES string; call once per molecule, never pass a list"
+    ),
     "submit_for_docking": (
         "consumes one server candidate_token after deterministic replay; stereoisomer_smiles is required when "
         "the final CReM product has unassigned stereochemistry"
@@ -119,7 +122,10 @@ _TOOL_NOTES = {
         "stores bounded agent-generated evidence; parameters/result/provenance are JSON and optional artifact_ids "
         "refer to separately imported artifacts"
     ),
-    "stop_run": "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional",
+    "stop_run": (
+        "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
+        "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED"
+    ),
 }
 
 
@@ -269,7 +275,10 @@ the successful-docking budget and fixed docking protocol.
 
 Do not end this {agent_name} turn while the run remains active. If the budget is exhausted,
 finalize the open iteration as appropriate and call `stop_run` with
-`BUDGET_EXHAUSTED`. If you decide no useful strategy remains, call `stop_run` with
+`BUDGET_EXHAUSTED`. Specifically, after each docking batch call `get_budget_status`; if
+its `remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`, never `AGENT_STOP`,
+`NO_VALID_ACTIONS`, or `ERROR`. If you decide no useful strategy remains while budget
+still remains, call `stop_run` with
 `NO_VALID_ACTIONS` and a precise, non-global claim. Use `AGENT_STOP` only for your own
 scientific decision and `ERROR` only for a genuine unrecoverable failure. Never call
 `stop_run` merely because a single operation, fragment query, or hypothesis failed.

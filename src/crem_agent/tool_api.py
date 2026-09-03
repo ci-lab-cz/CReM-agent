@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .analysis import inspect_pose, inspect_target
 from .chemistry import canonical_smiles, filter_reasons, properties, stereoisomers
-from .errors import ConfigurationError
+from .errors import ConfigurationError, InvalidArgumentsError
 from .service import AgentService
 from .util import resolve_run_path
 
@@ -110,6 +110,8 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         raise ConfigurationError(f"missing required parameters for {tool}: {sorted(missing)}")
     if unknown:
         raise ConfigurationError(f"unknown parameters for {tool}: {sorted(unknown)}")
+    if tool == "get_candidate_properties" and not isinstance(params["smiles"], str):
+        raise InvalidArgumentsError("get_candidate_properties.smiles must be a single SMILES string")
     if isolated:
         if tool in {"apply_crem_operation", "apply_multistep_path"} and not params.get("event_key"):
             raise ConfigurationError(f"{tool} requires event_key in isolated production mode")

@@ -69,6 +69,7 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "Never directly write or replace the authoritative run database" in contract
     assert "DockingBackendError" in contract
     assert "do not repeat the\nidentical docking call" in contract
+    assert "remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`" in contract
 
 
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
@@ -92,6 +93,8 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "development_db" not in contract
     manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
     assert "export_readonly_snapshot" not in manifest["tools"]
+    assert "exactly one SMILES string" in manifest["tools"]["get_candidate_properties"]["notes"]
+    assert "scope is IN_RUN or POSTHOC" in manifest["tools"]["apply_crem_operation"]["notes"]
 
 
 def test_session_id_is_only_accepted_from_start_event():

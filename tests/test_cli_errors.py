@@ -47,6 +47,23 @@ def test_cli_missing_and_extra_tool_fields_are_structured(
     assert "Traceback" not in error["message"]
 
 
+def test_cli_candidate_properties_wrong_type_is_invalid_arguments(
+    run_db, monkeypatch, capsys,
+):
+    monkeypatch.setattr("crem_agent.cli.AgentService.resume", lambda _path: AgentService(run_db))
+
+    assert cli_main(_local_args(
+        run_db, "get_candidate_properties", json.dumps({"smiles": ["CC", "CCC"]}),
+    )) == 2
+
+    error = _envelope(capsys)
+    assert error == {
+        "ok": False,
+        "error": "InvalidArguments",
+        "message": "get_candidate_properties.smiles must be a single SMILES string",
+    }
+
+
 def test_cli_locked_database_error_is_structured(tmp_path, monkeypatch, capsys):
     def fail(_path):
         raise sqlite3.OperationalError("database is locked")
