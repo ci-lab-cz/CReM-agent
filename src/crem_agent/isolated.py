@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import venv
 from dataclasses import dataclass
@@ -724,6 +725,8 @@ def _write_client(tool_bin: Path) -> None:
     destination = tool_bin / "crem-agent"
     content = (
         "#!/workspace/tool/env/bin/python\n"
+        "import sys\n"
+        "sys.path.insert(0, '/workspace/tool/python')\n"
         "from crem_agent.cli import main\n"
         "raise SystemExit(main())\n"
     ).encode("utf-8")
@@ -734,6 +737,25 @@ def _write_client(tool_bin: Path) -> None:
     fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
     with os.fdopen(fd, "wb") as stream:
         stream.write(content)
+
+
+def _create_service_socket_directory() -> Path:
+    """Create a private short-lived host directory for the Unix socket.
+
+    AF_UNIX pathnames have a small platform limit (108 bytes on Linux), so this
+    path must not inherit the length of a user-selected workspace root. The
+    directory is mounted at the stable sandbox path ``/workspace/service`` and
+    contains no persistent run state.
+    """
+    try:
+        directory = Path(tempfile.mkdtemp(prefix=f"crem-agent-{os.getuid()}-", dir="/tmp"))
+    except OSError as exc:
+        raise ConfigurationError("could not create private service runtime directory") from exc
+    socket_path = directory / "agent.sock"
+    if len(os.fsencode(socket_path)) >= 108:
+        shutil.rmtree(directory)
+        raise ConfigurationError("automatic service socket path exceeds the AF_UNIX limit")
+    return directory
 
 
 def _write_runtime_identity(runtime: Path) -> None:
@@ -998,10 +1020,11 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     workspace_root = _ensure_directory(config.workspace_root)
     sandbox = _ensure_directory(workspace_root / f"crem-agent-{config.run_id}")
     for name in (
-        "work", "state", "tool-bin", "analysis-env", "provider-home", "runtime",
+        "work", "state", "analysis-env", "provider-home", "runtime",
     ):
         _ensure_directory(sandbox / name)
     _reset_private_directory(sandbox / "tmp")
+    _reset_private_directory(sandbox / "tool-bin")
     _prepare_analysis_environment(sandbox / "analysis-env")
     _write_client(sandbox / "tool-bin")
     _write_runtime_identity(sandbox / "runtime")
@@ -1047,8 +1070,6 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     inputs = store.run_dir(config.run_id) / "inputs"
     snapshot = sandbox / "state" / "run.sqlite3"
     refresh_snapshot(store.db_path(config.run_id), snapshot)
-    socket_path = sandbox / "service-host" / "agent.sock"
-    _reset_private_directory(socket_path.parent)
     aliases = {
         str(store.db_path(config.run_id)): "/workspace/run.sqlite3",
         str(config.run_config.crem_db.resolve()): "/workspace/crem-db/v2.db",
@@ -1056,14 +1077,18 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         str(run_dir): "/workspace",
     }
     aliases.update(_external_path_aliases(store.db_path(config.run_id)))
-    process = multiprocessing.get_context("spawn").Process(
-        target=_serve_job,
-        args=(socket_path, state_root, state_root / ".exports", config.run_id, snapshot, aliases,
-              os.getpid(), progress_path, config.agent, session_state),
-        daemon=False,
-    )
+    socket_directory = _create_service_socket_directory()
+    socket_path = socket_directory / "agent.sock"
+    process = None
     started = False
     try:
+        process = multiprocessing.get_context("spawn").Process(
+            target=_serve_job,
+            args=(socket_path, state_root, state_root / ".exports", config.run_id,
+                  snapshot, aliases, os.getpid(), progress_path, config.agent,
+                  session_state),
+            daemon=False,
+        )
         _print_lifecycle(config.run_id, "start-service", **progress_context)
         process.start()
         started = True
@@ -1081,9 +1106,9 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         _print_lifecycle(config.run_id, "agent-complete", **progress_context)
         return result
     finally:
-        if started:
+        if started and process is not None:
             _terminate_process_group(process)
         socket_path.unlink(missing_ok=True)
-        if socket_path.parent.is_dir() and not socket_path.parent.is_symlink():
-            shutil.rmtree(socket_path.parent)
+        if socket_directory.is_dir() and not socket_directory.is_symlink():
+            shutil.rmtree(socket_directory)
         _print_lifecycle(config.run_id, "cleanup-complete", **progress_context)

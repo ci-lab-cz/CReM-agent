@@ -16,6 +16,7 @@ from crem_agent.isolated import (
     IsolatedRunConfig,
     ProviderRuntime,
     _PathAliases,
+    _create_service_socket_directory,
     _report_service_progress,
     _run_child,
     _terminate_process_group,
@@ -97,6 +98,32 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     assert "CREM_AGENT_FILESYSTEM_ISOLATED" in command
     assert "CREM_AGENT_PROTEIN_H_PATH" in command
     assert command[-2:] != [] and "/workspace/work" in command
+
+
+def test_service_socket_runtime_path_is_private_short_and_workspace_independent(tmp_path):
+    long_workspace = tmp_path / ("very-long-workspace-component-" * 5)
+    long_workspace.mkdir()
+
+    directory = _create_service_socket_directory()
+    try:
+        socket_path = directory / "agent.sock"
+        assert directory.parent == Path("/tmp")
+        assert len(os.fsencode(socket_path)) < 108
+        assert directory.stat().st_mode & 0o777 == 0o700
+        assert not socket_path.is_relative_to(long_workspace)
+    finally:
+        directory.rmdir()
+
+
+def test_isolated_client_bootstraps_mounted_source_without_environment(tmp_path):
+    from crem_agent.isolated import _write_client
+
+    tool_bin = tmp_path / "tool-bin"
+    _write_client(tool_bin)
+
+    content = (tool_bin / "crem-agent").read_text(encoding="utf-8")
+    assert "sys.path.insert(0, '/workspace/tool/python')" in content
+    assert content.index("sys.path.insert") < content.index("from crem_agent.cli import main")
 
 
 def test_snapshot_backup_includes_committed_wal_state(tmp_path):
