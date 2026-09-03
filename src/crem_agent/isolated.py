@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import multiprocessing
 import os
 import re
@@ -11,7 +10,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import venv
 from dataclasses import dataclass
@@ -30,7 +28,6 @@ from .util import file_sha256
 
 SANDBOX_ROOT = Path("/workspace")
 ISOLATION_POLICY_VERSION = 1
-LOGGER = logging.getLogger(__name__)
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
@@ -137,49 +134,69 @@ def _reset_private_directory(path: Path) -> Path:
 
 def _copy_auth_file(source: Path, destination: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    temporary = None
+    if destination.name in {"", ".", ".."}:
+        raise ConfigurationError("provider subscription destination name is invalid")
+    temporary_name = f".{destination.name}.{os.getpid()}.{time.time_ns()}"
     completed = False
+    source_fd = -1
+    destination_directory_fd = -1
     try:
-        source_fd = os.open(source, flags)
-    except FileNotFoundError as exc:
-        raise ConfigurationError("selected provider subscription state was not found") from exc
-    try:
+        try:
+            source_fd = os.open(source, flags)
+        except FileNotFoundError as exc:
+            raise ConfigurationError("selected provider subscription state was not found") from exc
         info = os.fstat(source_fd)
         if not stat.S_ISREG(info.st_mode):
             raise ConfigurationError("selected provider subscription state is not a regular file")
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        destination_fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
-        temporary = Path(name)
+        directory_flags = (
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+        destination_directory_fd = os.open(destination.parent, directory_flags)
+        destination_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        destination_fd = os.open(temporary_name, destination_flags, 0o600,
+                                 dir_fd=destination_directory_fd)
         os.fchmod(destination_fd, 0o600)
         with os.fdopen(source_fd, "rb") as src, os.fdopen(destination_fd, "wb") as dst:
             source_fd = -1
             shutil.copyfileobj(src, dst, 1024 * 1024)
             dst.flush()
             os.fsync(dst.fileno())
-        os.replace(temporary, destination)
-        temporary = None
+        os.replace(
+            temporary_name, destination.name,
+            src_dir_fd=destination_directory_fd, dst_dir_fd=destination_directory_fd,
+        )
+        os.fsync(destination_directory_fd)
         completed = True
     finally:
         if source_fd >= 0:
             os.close(source_fd)
-        if not completed and temporary is not None:
-            temporary.unlink(missing_ok=True)
+        if not completed and destination_directory_fd >= 0:
+            try:
+                os.unlink(temporary_name, dir_fd=destination_directory_fd)
+            except FileNotFoundError:
+                pass
+        if destination_directory_fd >= 0:
+            os.close(destination_directory_fd)
+
+
+def _prepare_provider_directory(path: Path) -> None:
+    if path.is_symlink():
+        path.unlink()
+    elif path.exists() and not path.is_dir():
+        raise ConfigurationError("provider state path must be a directory")
+    path.mkdir(mode=0o700, exist_ok=True)
 
 
 def prepare_provider_home(agent: str, destination: Path) -> None:
     if destination.parent.is_symlink() or not destination.parent.is_dir():
         raise ConfigurationError("provider-home parent must be a real directory")
-    if destination.is_symlink():
-        destination.unlink()
-    elif destination.exists():
-        if not destination.is_dir():
-            raise ConfigurationError("provider home must be a directory")
-        shutil.rmtree(destination)
-    destination.mkdir(mode=0o700)
+    _prepare_provider_directory(destination)
     host_home = Path.home()
     if agent == "codex":
+        _prepare_provider_directory(destination / ".codex")
         _copy_auth_file(host_home / ".codex" / "auth.json", destination / ".codex" / "auth.json")
         return
+    _prepare_provider_directory(destination / ".claude")
     _copy_auth_file(
         host_home / ".claude" / ".credentials.json",
         destination / ".claude" / ".credentials.json",
@@ -371,9 +388,9 @@ def _set_parent_death_signal(signum: int) -> None:
 
 
 def _terminate_process_group(process: multiprocessing.Process, timeout: float = 10) -> None:
-    """Terminate the service and all docking descendants in its process group."""
+    """Gracefully stop the service, then kill its group if active work does not finish."""
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.kill(process.pid, signal.SIGTERM)
     except ProcessLookupError:
         if process.is_alive():
             process.terminate()
@@ -646,7 +663,3 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         socket_path.unlink(missing_ok=True)
         if socket_path.parent.is_dir() and not socket_path.parent.is_symlink():
             shutil.rmtree(socket_path.parent)
-        try:
-            _reset_private_directory(sandbox / "provider-home")
-        except Exception:
-            LOGGER.exception("could not remove the temporary provider credential copy")

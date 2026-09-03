@@ -82,14 +82,16 @@ TOOL_PARAM_SCHEMAS = {
     "stop_run": _schema("reason", "detail"),
 }
 
-MUTATING_TOOLS = frozenset({
-    "select_crem_seeds", "apply_crem_operation", "apply_multistep_path", "start_iteration",
+_ACTIVE_RUN_REQUIRED_TOOLS = frozenset({
+    "select_crem_seeds", "apply_multistep_path", "start_iteration",
     "record_hypothesis", "conclude_hypothesis", "record_rejection",
     "record_shortlist", "record_environment_snapshot",
     "record_service_environment_snapshot", "record_analysis_environment",
-    "record_custom_analysis", "analyze_interactions", "submit_for_docking",
-    "dock_pending", "dock_seeds", "finish_iteration", "record_agent_state",
-    "stop_run",
+    "submit_for_docking", "dock_pending", "dock_seeds", "finish_iteration",
+    "record_agent_state",
+})
+MUTATING_TOOLS = _ACTIVE_RUN_REQUIRED_TOOLS | frozenset({
+    "apply_crem_operation", "record_custom_analysis", "analyze_interactions", "stop_run",
 })
 _ITERATION_STAT_TOOLS = frozenset({
     "apply_crem_operation", "filter_candidates", "deduplicate_candidates",
@@ -153,7 +155,9 @@ def _owned_input(service: AgentService, role: str) -> Path:
 
 def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: bool = False):
     validate_tool_params(tool, params, isolated=isolated)
-    if tool in MUTATING_TOOLS or (tool in _ITERATION_STAT_TOOLS and params.get("iteration") is not None):
+    if tool in _ACTIVE_RUN_REQUIRED_TOOLS or (
+        tool in _ITERATION_STAT_TOOLS and params.get("iteration") is not None
+    ):
         service.require_active_run()
     p = dict(params)
     if tool in {"inspect_run_state", "resume_run"}:

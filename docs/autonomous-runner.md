@@ -44,12 +44,12 @@ installation require it. This is a filesystem/provenance boundary, not network
 containment or hostile multi-tenant isolation.
 
 For authentication, the launcher copies only the selected provider's required
-subscription file(s) into a freshly recreated private sandbox home. It never mounts both
-provider directories or the full host home. The client may update its private copy
-during the invocation, and the model process can necessarily read credentials required
-by its own client. The private copy is removed during normal launcher cleanup and is
-never reused as the destination of a later host-side credential copy. No API credential
-is persisted in authoritative metadata, generated contracts, or event logs.
+subscription file(s) into the selected provider's private sandbox home. It never mounts
+both provider directories or the full host home. Provider session/cache state persists
+there so Codex or Claude can resume its local conversation. Credential replacement uses
+verified directory descriptors and never follows agent-created destination symlinks.
+The model process can necessarily read credentials required by its own client. No API
+credential is persisted in authoritative metadata, generated contracts, or event logs.
 
 The authoritative boundary manifest distinguishes this mode as
 `same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported

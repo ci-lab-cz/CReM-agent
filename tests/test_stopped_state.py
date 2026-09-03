@@ -114,6 +114,17 @@ def test_posthoc_analysis_is_allowed_and_cannot_change_final_summary(run_db, rep
     assert stale_service_instance.inspect_run_state()["stopped"] is True
     assert service.summary()["aborted_iterations"] == 1
 
+    dispatched = dispatch_tool(service, "record_custom_analysis", {
+        "analysis_type": "POSTHOC_DISPATCH", "parameters": {}, "result": {"clusters": 1},
+        "provenance": {"packages": []}, "iteration": 1,
+    }, isolated=True)
+    assert dispatched["analysis_scope"] == "POSTHOC"
+    repeated_stop = dispatch_tool(
+        service, "stop_run", {"reason": "AGENT_STOP", "detail": "analysis follows"},
+        isolated=True,
+    )
+    assert repeated_stop["already_stopped"] is True
+
 
 def test_mutating_cli_tools_fail_at_dispatch_boundary_after_stop(run_db, repo):
     iteration = _open_iteration(repo)

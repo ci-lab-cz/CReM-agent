@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,11 +151,14 @@ def test_provider_home_copies_only_selected_provider_state(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
 
     destination = tmp_path / "sandbox-home"
+    (destination / ".codex" / "sessions").mkdir(parents=True)
+    (destination / ".codex" / "sessions" / "resume.jsonl").write_text("session")
     prepare_provider_home("codex", destination)
 
     assert (destination / ".codex" / "auth.json").is_file()
     assert not (destination / ".claude").exists()
     assert not (destination / ".codex" / "config.toml").exists()
+    assert (destination / ".codex" / "sessions" / "resume.jsonl").read_text() == "session"
 
 
 def test_provider_home_discards_agent_controlled_nested_symlinks(tmp_path, monkeypatch):
@@ -202,7 +206,7 @@ def test_child_rejects_success_without_valid_result_envelope(output):
         _run_child(["/bin/sh", "-c", f"printf %s {json.dumps(output)}"])
 
 
-def test_service_cleanup_targets_the_process_group(monkeypatch):
+def test_service_cleanup_signals_service_before_process_group(monkeypatch):
     calls = []
 
     class Process:
@@ -214,10 +218,34 @@ def test_service_cleanup_targets_the_process_group(monkeypatch):
         def join(self, timeout=None):
             calls.append(("join", timeout))
 
-    monkeypatch.setattr("crem_agent.isolated.os.killpg", lambda pid, sig: calls.append((pid, sig)))
+    monkeypatch.setattr("crem_agent.isolated.os.kill", lambda pid, sig: calls.append((pid, sig)))
     _terminate_process_group(Process(), timeout=2)
     assert calls[0][0] == 12345
     assert calls[1] == ("join", 2)
+
+
+def test_service_cleanup_kills_process_group_after_deadline(monkeypatch):
+    calls = []
+
+    class Process:
+        pid = 12345
+
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            calls.append(("join", timeout))
+
+        def kill(self):
+            raise AssertionError("process-group kill should be available")
+
+    monkeypatch.setattr("crem_agent.isolated.os.kill", lambda pid, sig: calls.append((pid, sig)))
+    monkeypatch.setattr("crem_agent.isolated.os.killpg", lambda pid, sig: calls.append((pid, sig)))
+    _terminate_process_group(Process(), timeout=2)
+    assert calls == [
+        (12345, signal.SIGTERM), ("join", 2),
+        (12345, signal.SIGKILL), ("join", 2),
+    ]
 
 
 def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
