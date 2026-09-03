@@ -75,6 +75,10 @@ def validate_subscription_status(agent: str, returncode: int, output: str) -> No
 
 
 _TOOL_NOTES = {
+    "inspect_run_state": (
+        "reports authoritative seeds, required_seeds, and missing_seeds; use missing_seeds to size the initial "
+        "select_crem_seeds request without a probing mutation"
+    ),
     "select_crem_seeds": (
         "selections must contain exactly the missing seed count; each item has fragment_id, rationale, "
         "optional metrics, and either optional stereoisomer_smiles or "
@@ -299,6 +303,10 @@ rejections, custom analyses where useful, and a compact `record_agent_state` sna
 when an iteration is finalized. Persist reasoning needed to resume; conversational
 memory is not authoritative. Dock initial seeds explicitly before iteration 1. Respect
 the successful-docking budget and fixed docking protocol.
+
+During initial seeding, read `missing_seeds` from `inspect_run_state` and submit exactly
+that many selections. Never use an empty `select_crem_seeds` call to discover the
+required count.
 
 For each iteration, create hypotheses owned by that iteration, generate candidate
 tokens, and submit the complete intended candidate batch while the iteration is still

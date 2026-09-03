@@ -583,18 +583,25 @@ class AgentService:
                 iteration_state["number_transformation_steps"] = generation_counts["transformation_steps"]
             snapshot = conn.execute("SELECT * FROM agent_state_snapshots ORDER BY iteration_id DESC LIMIT 1").fetchone()
             failures = conn.execute("SELECT COUNT(*) FROM mols WHERE docking_status='FAILED'").fetchone()[0]
-            stop_reason = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
+            run_state = conn.execute(
+                "SELECT n_seeds,final_stop_reason FROM run_metadata WHERE id=1"
+            ).fetchone()
+            if run_state is None:
+                raise ConfigurationError("run metadata is missing")
             protocol = conn.execute(
                 "SELECT manifest_sha256 FROM run_docking_protocol WHERE id=1"
             ).fetchone()
         return {
-            "seeds": seeds, "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),
+            "seeds": seeds,
+            "required_seeds": int(run_state["n_seeds"]),
+            "missing_seeds": max(int(run_state["n_seeds"]) - int(seeds), 0),
+            "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),
             "agent_provider": self.metadata["agent_provider"],
             "agent_model": self.metadata["agent_model"],
             "latest_iteration": iteration_state,
             "latest_state_snapshot": dict(snapshot) if snapshot else None,
             "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
-            "top_status": self.top_status(), "stopped": stop_reason is not None,
+            "top_status": self.top_status(), "stopped": run_state["final_stop_reason"] is not None,
             "docking_protocol_sha256": protocol[0] if protocol else None,
         }
 
@@ -602,7 +609,7 @@ class AgentService:
         """Return a compact, read-only status for launcher progress reporting."""
         with connect(self.db_path, readonly=True) as conn:
             metadata = conn.execute(
-                """SELECT max_successful_dockings,docking_score_direction,final_stop_reason
+                """SELECT max_successful_dockings,docking_score_direction,final_stop_reason,n_seeds
                    FROM run_metadata WHERE id=1"""
             ).fetchone()
             if metadata is None:
@@ -644,6 +651,8 @@ class AgentService:
             "successful_generated_dockings": successful,
             "failed_generated_dockings": int(molecules[5] or 0),
             "seed_molecules": int(molecules[0] or 0),
+            "required_seeds": int(metadata["n_seeds"]),
+            "missing_seeds": max(int(metadata["n_seeds"]) - int(molecules[0] or 0), 0),
             "successfully_docked_seeds": int(molecules[1] or 0),
             "best_raw_docking_score": best,
             "score_direction": metadata["docking_score_direction"],

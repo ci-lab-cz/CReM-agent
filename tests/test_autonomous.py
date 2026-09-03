@@ -77,6 +77,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     )
     assert "Do not join them with `&&`" in contract
     assert "Seed\ndockings do not count" in contract
+    assert "read `missing_seeds` from `inspect_run_state`" in contract
+    assert "Never use an empty `select_crem_seeds` call" in contract
     assert "Docking scores are model outputs, not measured binding affinities" in contract
     assert "submit the complete intended candidate batch" in contract
     assert "Never submit against a hypothesis from another iteration" in contract

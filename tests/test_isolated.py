@@ -32,6 +32,8 @@ from crem_agent.isolated import (
     run_isolated,
 )
 from crem_agent.server import AgentRPCServer
+from crem_agent.service import AgentService
+from conftest import add_seed
 
 
 def _isolated_config(tmp_path, *, agent="codex"):
@@ -513,6 +515,8 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
         "successful_generated_dockings": 7,
         "failed_generated_dockings": 1,
         "seed_molecules": 10,
+        "required_seeds": 10,
+        "missing_seeds": 0,
         "successfully_docked_seeds": 9,
         "best_raw_docking_score": -9.1256,
         "score_direction": "minimize",
@@ -529,7 +533,7 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
     assert "task='dock candidate batch' iteration=2 status=started" in output
     assert "iteration=2 phase=DOCKING generated=37 submitted=10" in output
     assert "docked=7 failed=1 pending=2 best_score=-9.126 direction=minimize" in output
-    assert "remaining=43/50 seeds=9/10" in output
+    assert "remaining=43/50 seeds=10/10 docked_seeds=9/10" in output
 
 
 def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
@@ -542,6 +546,8 @@ def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
         "successful_generated_dockings": 19,
         "failed_generated_dockings": 2,
         "seed_molecules": 10,
+        "required_seeds": 10,
+        "missing_seeds": 0,
         "successfully_docked_seeds": 10,
         "best_raw_docking_score": -10.25,
         "score_direction": "minimize",
@@ -566,8 +572,22 @@ def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
     assert "task='dock candidate batch' iteration=3 status=started" in lines[0]
     assert "generated=42 submitted=10 docked=19" in lines[1]
     assert "best_score=-10.250" in lines[1]
+    assert "seeds=10/10 docked_seeds=10/10" in lines[1]
     assert all("provider=claude session=session-1234" in line for line in lines)
     assert progress_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_completed_progress_queries_seed_state_after_commit(run_db, repo, capsys):
+    service = AgentService(run_db)
+    add_seed(repo, score=None)
+
+    _report_service_progress(
+        "completed", "lta4h-r0", "select_crem_seeds", {}, service, None,
+    )
+
+    output = capsys.readouterr().out
+    assert "task='select seeds' status=completed" in output
+    assert "seeds=1/10 docked_seeds=0/1" in output
 
 
 def test_server_progress_callback_observes_dispatch_boundaries(tmp_path, monkeypatch):

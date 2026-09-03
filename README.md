@@ -128,6 +128,11 @@ best raw docking score, remaining docking budget, and seed-docking progress. "Ge
 means candidates actually materialized by recorded in-run generation events; it is not
 an estimate of the full compatible CReM space.
 
+The seed fields distinguish selection from docking: `seeds=selected/required` and
+`docked_seeds=successful/selected`. `inspect_run_state` likewise reports `seeds`,
+`required_seeds`, and `missing_seeds`, so autonomous clients can select the required
+batch without a probing mutation.
+
 After initialization, the same concise lines are appended and immediately flushed to
 `<state-root>/<run-id>/logs/progress.log`. The persistent file survives batch-job and
 agent-session restarts and includes the selected provider plus the current provider

@@ -67,6 +67,8 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         "successful_generated_dockings": 0,
         "failed_generated_dockings": 0,
         "seed_molecules": 1,
+        "required_seeds": 10,
+        "missing_seeds": 9,
         "successfully_docked_seeds": 1,
         "best_raw_docking_score": -5.25,
         "score_direction": "minimize",
@@ -74,6 +76,16 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         "maximum_budget": 3,
         "stopped": False,
     }
+
+
+def test_inspect_run_state_exposes_authoritative_seed_requirements(run_db, repo):
+    service = AgentService(run_db)
+    initial = service.inspect_run_state()
+    assert (initial["seeds"], initial["required_seeds"], initial["missing_seeds"]) == (0, 10, 10)
+
+    add_seed(repo)
+    updated = service.inspect_run_state()
+    assert (updated["seeds"], updated["required_seeds"], updated["missing_seeds"]) == (1, 10, 9)
 
 
 def test_generation_event_key_cannot_be_reused_for_another_request(run_db, repo, monkeypatch):
