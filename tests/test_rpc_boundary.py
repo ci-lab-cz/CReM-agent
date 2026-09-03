@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from crem_agent.boundary import (RunStore, _copy_regular, _open_regular_readonly,
-                                 _require_immutable_regular)
+                                 _require_immutable_regular,
+                                 _validate_additional_input_name)
 from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError, QueryTooBroadError
@@ -43,6 +44,23 @@ def test_run_store_rejects_paths_and_symlinked_runs(tmp_path):
     (store.root / "linked").symlink_to(outside, target_is_directory=True)
     with pytest.raises(ConfigurationError, match="real directory"):
         store.run_dir("linked")
+
+
+def test_bwrap_run_store_does_not_change_existing_root_permissions(tmp_path):
+    root = tmp_path / "same-user-runs"
+    root.mkdir(mode=0o775)
+    before = root.stat().st_mode
+    RunStore(
+        root, root / ".exports", administrator_input_uids={os.getuid()},
+        strict_external_inputs=False, manage_permissions=False,
+    )
+    assert root.stat().st_mode == before
+
+
+@pytest.mark.parametrize("name", ("../escape", "/absolute", "a/../../b", "a\\b"))
+def test_additional_input_logical_names_cannot_escape_run_inputs(name):
+    with pytest.raises(ConfigurationError):
+        _validate_additional_input_name(name)
 
 
 def test_canonical_crem_db_must_be_administrator_owned_and_read_only(tmp_path):

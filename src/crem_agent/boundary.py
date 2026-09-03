@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import uuid
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import RunConfig
 from .errors import ConfigurationError, StateError
@@ -57,13 +57,25 @@ def validate_run_id(run_id: str) -> str:
     return run_id
 
 
-def _require_real_directory(path: Path, *, owner_uid: int | None = None) -> None:
+def _validate_additional_input_name(value: str) -> Path:
+    if not isinstance(value, str) or not value or "\\" in value:
+        raise ConfigurationError("additional input name must be a non-empty relative POSIX path")
+    relative = PurePosixPath(value)
+    if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+        raise ConfigurationError("additional input name must not be absolute or contain traversal")
+    if len(relative.parts) > 16 or len(value) > 240:
+        raise ConfigurationError("additional input name is too deep or long")
+    return Path(*relative.parts)
+
+
+def _require_real_directory(path: Path, *, owner_uid: int | None = None,
+                            require_private_mode: bool = True) -> None:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or path.is_symlink():
         raise ConfigurationError(f"service storage is not a real directory: {path}")
     if owner_uid is not None and info.st_uid != owner_uid:
         raise ConfigurationError(f"service storage has unexpected owner: {path}")
-    if info.st_mode & 0o022:
+    if require_private_mode and info.st_mode & 0o022:
         raise ConfigurationError(f"service storage is writable by group/other: {path}")
 
 
@@ -88,10 +100,11 @@ def _require_controlled_path(path: Path) -> None:
             raise ConfigurationError(f"input parent is not controlled by root/service identity: {current}")
 
 
-def _open_regular_readonly(path: Path) -> tuple[int, Path, os.stat_result]:
+def _open_regular_readonly(path: Path, *, require_controlled_path: bool = True) -> tuple[int, Path, os.stat_result]:
     """Open once relative to a pinned directory FD, then validate the opened object."""
     path = _absolute_path(path)
-    _require_controlled_path(path)
+    if require_controlled_path:
+        _require_controlled_path(path)
     parent = path.parent.resolve(strict=True)
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     directory_fd = os.open(parent, directory_flags)
@@ -131,8 +144,11 @@ def _require_immutable_regular(path: Path, administrator_uids: frozenset[int]) -
     return resolved
 
 
-def _copy_regular(source: Path, destination: Path, *, require_executable: bool = False) -> None:
-    source_fd, source, info = _open_regular_readonly(source)
+def _copy_regular(source: Path, destination: Path, *, require_executable: bool = False,
+                  require_controlled_path: bool = True) -> None:
+    source_fd, source, info = _open_regular_readonly(
+        source, require_controlled_path=require_controlled_path
+    )
     if require_executable and not (info.st_mode & 0o111):
         os.close(source_fd)
         raise ConfigurationError(f"docking executable is not executable: {source}")
@@ -163,10 +179,13 @@ def _executable_version(path: Path) -> str | None:
     return text[:1024] or None
 
 
-def _external_file_dependency(path: Path, *, role: str, kind: str) -> dict:
-    fd, resolved, info = _open_regular_readonly(path)
+def _external_file_dependency(path: Path, *, role: str, kind: str,
+                              require_immutable: bool = True) -> dict:
+    fd, resolved, info = _open_regular_readonly(
+        path, require_controlled_path=require_immutable
+    )
     try:
-        if info.st_mode & 0o022:
+        if require_immutable and info.st_mode & 0o022:
             raise ConfigurationError(f"external dependency is writable by group/other: {resolved}")
         if kind == "EXECUTABLE" and not (info.st_mode & 0o111):
             raise ConfigurationError(f"external docking program is not executable: {resolved}")
@@ -182,39 +201,61 @@ def _external_file_dependency(path: Path, *, role: str, kind: str) -> dict:
 
 
 class RunStore:
-    """Resolve logical run IDs into service-owned storage without accepting DB paths."""
+    """Resolve logical run IDs into service-owned storage without accepting DB paths.
+
+    ``strict_external_inputs=False`` and ``manage_permissions=False`` are only for the
+    same-user Bubblewrap launcher: it safely copies/pins host inputs first and then
+    removes their host paths from the model's namespace. The two-identity production
+    service keeps both defaults enabled.
+    """
 
     def __init__(self, root: Path | str, exports_root: Path | str | None = None,
                  *, enforce_owner: bool = True, exports_gid: int | None = None,
-                 administrator_input_uids: set[int] | None = None):
+                 administrator_input_uids: set[int] | None = None,
+                 strict_external_inputs: bool = True,
+                 manage_permissions: bool = True):
         requested_root = Path(root).expanduser()
         if requested_root.is_symlink():
             raise ConfigurationError("run storage root may not be a symlink")
         self.root = requested_root.resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.root, 0o700)
+        if manage_permissions:
+            os.chmod(self.root, 0o700)
         self.owner_uid = os.geteuid() if enforce_owner else None
-        _require_real_directory(self.root, owner_uid=self.owner_uid)
+        self.require_private_mode = manage_permissions
+        _require_real_directory(
+            self.root, owner_uid=self.owner_uid, require_private_mode=self.require_private_mode
+        )
         requested_exports = Path(exports_root).expanduser() if exports_root else self.root.parent / "exports"
         if requested_exports.is_symlink():
             raise ConfigurationError("snapshot export root may not be a symlink")
         self.exports_root = requested_exports.resolve()
         self.exports_root.mkdir(mode=0o750, parents=True, exist_ok=True)
-        os.chmod(self.exports_root, 0o750)
+        if manage_permissions:
+            os.chmod(self.exports_root, 0o750)
         if exports_gid is not None:
+            if not manage_permissions:
+                raise ConfigurationError("exports_gid requires managed service permissions")
             os.chown(self.exports_root, -1, exports_gid)
         self.exports_gid = exports_gid
-        _require_real_directory(self.exports_root, owner_uid=self.owner_uid)
+        _require_real_directory(
+            self.exports_root, owner_uid=self.owner_uid,
+            require_private_mode=self.require_private_mode,
+        )
         self.administrator_input_uids = frozenset(
             {0} if administrator_input_uids is None else administrator_input_uids
         )
         if not self.administrator_input_uids:
             raise ConfigurationError("at least one administrator input owner UID is required")
+        self.strict_external_inputs = strict_external_inputs
 
     def run_dir(self, run_id: str, *, require_exists: bool = True) -> Path:
         path = self.root / validate_run_id(run_id)
         if require_exists:
-            _require_real_directory(path, owner_uid=self.owner_uid)
+            _require_real_directory(
+                path, owner_uid=self.owner_uid,
+                require_private_mode=self.require_private_mode,
+            )
         return path
 
     def db_path(self, run_id: str) -> Path:
@@ -239,7 +280,8 @@ class RunStore:
         for name in ("inputs", "metadata", "artifacts"):
             (path / name).mkdir(mode=0o700)
 
-    def initialize(self, run_id: str, config: RunConfig, input_seeds: Path | None = None) -> dict:
+    def initialize(self, run_id: str, config: RunConfig, input_seeds: Path | None = None,
+                   additional_inputs: dict[str, Path] | None = None) -> dict:
         """Trusted administrator entry point; it is deliberately not an RPC method."""
         run_id = validate_run_id(run_id)
         final_dir = self.run_dir(run_id, require_exists=False)
@@ -263,30 +305,58 @@ class RunStore:
             receptor = None
             if config.receptor:
                 receptor = inputs / "receptor"
-                _copy_regular(config.receptor, receptor)
+                _copy_regular(
+                    config.receptor, receptor,
+                    require_controlled_path=self.strict_external_inputs,
+                )
                 _boundary_initialization_stage("after_receptor")
             docking_config = None
             external_dependencies: list[dict] = []
             if config.docking_config:
                 docking_config = inputs / "docking-config.yml"
                 external_dependencies.extend(self._archive_docking_config(
-                    config.docking_config, docking_config, inputs, config.docking_backend
+                    config.docking_config, docking_config, inputs, config.docking_backend,
+                    require_immutable_external=self.strict_external_inputs,
                 ))
                 _boundary_initialization_stage("after_docking_config")
             seeds = None
             if input_seeds:
                 suffix = input_seeds.suffix.lower()
                 seeds = inputs / f"input-seeds{suffix}"
-                _copy_regular(input_seeds, seeds)
+                _copy_regular(
+                    input_seeds, seeds,
+                    require_controlled_path=self.strict_external_inputs,
+                )
                 _boundary_initialization_stage("after_seed_archive")
-            crem_db = _require_immutable_regular(config.crem_db, self.administrator_input_uids)
+            if self.strict_external_inputs:
+                crem_db = _require_immutable_regular(config.crem_db, self.administrator_input_uids)
+            else:
+                fd, crem_db, _info = _open_regular_readonly(
+                    config.crem_db, require_controlled_path=False
+                )
+                os.close(fd)
             protonation = config.protonation
             if protonation and Path(protonation).suffix.lower() == ".sif":
                 dependency = _external_file_dependency(
-                    Path(protonation), role="protonation:container", kind="IMMUTABLE_FILE"
+                    Path(protonation), role="protonation:container", kind="IMMUTABLE_FILE",
+                    require_immutable=self.strict_external_inputs,
                 )
                 external_dependencies.append(dependency)
                 protonation = dependency["resolved_reference"]
+            extra_manifest = []
+            for logical_name, source in sorted((additional_inputs or {}).items()):
+                relative = _validate_additional_input_name(logical_name)
+                target = inputs / "analysis" / relative
+                _copy_regular(
+                    source, target,
+                    require_controlled_path=self.strict_external_inputs,
+                )
+                extra_manifest.append({
+                    "logical_name": relative.as_posix(),
+                    "sandbox_path": f"/workspace/inputs/analysis/{relative.as_posix()}",
+                    "sha256": file_sha256(target),
+                })
+                _boundary_initialization_stage(f"after_additional_input:{relative.as_posix()}")
             owned = replace(config, output_db=staging / "run.sqlite", crem_db=crem_db,
                             receptor=receptor, docking_config=docking_config, protonation=protonation)
             result = initialize_run(
@@ -295,7 +365,10 @@ class RunStore:
             _boundary_initialization_stage("after_database")
             os.chmod(owned.output_db, 0o600)
             finalize_sqlite(owned.output_db)
-            manifest = {"run_id": run_id, "database": "run.sqlite", "isolation_mode": "unix-service"}
+            manifest = {
+                "run_id": run_id, "database": "run.sqlite",
+                "isolation_mode": "unix-service", "analysis_inputs": extra_manifest,
+            }
             (staging / "metadata" / "boundary.json").write_text(
                 json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8"
             )
@@ -324,12 +397,14 @@ class RunStore:
 
     @staticmethod
     def _archive_docking_config(source: Path, destination: Path, inputs: Path,
-                                backend: str) -> list[dict]:
+                                backend: str, *, require_immutable_external: bool = True) -> list[dict]:
         dependencies: list[dict] = []
         backend = backend.lower()
         try:
             import yaml
-            fd, source, _info = _open_regular_readonly(source)
+            fd, source, _info = _open_regular_readonly(
+                source, require_controlled_path=require_immutable_external
+            )
             with os.fdopen(fd, "r", encoding="utf-8") as stream:
                 parsed = yaml.safe_load(stream) or {}
         except Exception as exc:
@@ -343,7 +418,10 @@ class RunStore:
                 if not referenced.is_absolute():
                     referenced = source.parent / referenced
                 target = inputs / f"docking-{key}{referenced.suffix}"
-                _copy_regular(referenced, target)
+                _copy_regular(
+                    referenced, target,
+                    require_controlled_path=require_immutable_external,
+                )
                 parsed[key] = target.name
                 _boundary_initialization_stage(f"archive:docking:{key}")
 
@@ -381,6 +459,7 @@ class RunStore:
                         _copy_regular(
                             referenced, target,
                             require_executable=referenced.suffix.lower() != ".sif",
+                            require_controlled_path=require_immutable_external,
                         )
                         os.chmod(target, 0o500)
                         command[0] = target.name
@@ -389,6 +468,7 @@ class RunStore:
                         dependency = _external_file_dependency(
                             referenced, role="docking_config:script_file",
                             kind="IMMUTABLE_FILE" if referenced.suffix.lower() == ".sif" else "EXECUTABLE",
+                            require_immutable=require_immutable_external,
                         )
                         dependencies.append(dependency)
                         command[0] = dependency["resolved_reference"]
@@ -399,6 +479,7 @@ class RunStore:
                     dependency = _external_file_dependency(
                         Path(resolved).resolve(strict=True), role="docking_config:script_file",
                         kind="EXECUTABLE",
+                        require_immutable=require_immutable_external,
                     )
                     dependencies.append(dependency)
                     command[0] = dependency["resolved_reference"]
@@ -422,7 +503,10 @@ class RunStore:
                 if not referenced.is_file():
                     continue
                 target = inputs / f"docking-arg-{index}{referenced.suffix}"
-                _copy_regular(referenced, target)
+                _copy_regular(
+                    referenced, target,
+                    require_controlled_path=require_immutable_external,
+                )
                 program_args[key] = target.name
                 _boundary_initialization_stage(f"archive:docking:program_arg:{key}")
 
@@ -449,7 +533,10 @@ class RunStore:
                 if referenced.is_file():
                     target = inputs / f"docking-server-input-{counter[0]}{referenced.suffix}"
                     counter[0] += 1
-                    _copy_regular(referenced, target)
+                    _copy_regular(
+                        referenced, target,
+                        require_controlled_path=require_immutable_external,
+                    )
                     _boundary_initialization_stage(
                         f"archive:docking:server_input:{counter[0] - 1}"
                     )

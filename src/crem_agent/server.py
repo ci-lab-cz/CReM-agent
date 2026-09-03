@@ -44,7 +44,8 @@ class _ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamS
 class AgentRPCServer:
     def __init__(self, socket_path: Path | str, store: RunStore, *, allowed_uids: set[int] | None = None,
                  socket_mode: int = 0o660, socket_gid: int | None = None,
-                 service_factory=None):
+                 service_factory=None, after_dispatch=None, response_transform=None,
+                 disabled_tools: set[str] | None = None):
         self.socket_path = Path(socket_path)
         self.store = store
         self.allowed_uids = allowed_uids
@@ -53,6 +54,9 @@ class AgentRPCServer:
         self.socket_mode = socket_mode
         self.socket_gid = socket_gid
         self.service_factory = service_factory or AgentService.resume
+        self.after_dispatch = after_dispatch
+        self.response_transform = response_transform
+        self.disabled_tools = frozenset(disabled_tools or ())
         repository_root = Path(__file__).resolve().parents[2]
         source_root = repository_root if (repository_root / "src" / "crem_agent").is_dir() else Path(__file__).resolve().parent
         self.source_sha256 = source_tree_sha256(source_root)
@@ -116,6 +120,8 @@ class AgentRPCServer:
         params = request.get("params", {})
         if not isinstance(tool, str) or tool not in ALLOWED_TOOLS | BOUNDARY_TOOLS:
             raise ConfigurationError(f"unknown or disallowed tool: {tool}")
+        if tool in self.disabled_tools:
+            raise ConfigurationError(f"tool is unavailable in this execution mode: {tool}")
         if not isinstance(params, dict):
             raise ConfigurationError("params must be a JSON object")
         if tool in BOUNDARY_TOOLS:
@@ -133,20 +139,32 @@ class AgentRPCServer:
         # small and conservative; separate runs remain concurrent.
         with lock:
             if tool == "import_artifact":
-                return self.store.import_artifact(service, params)
-            if tool == "export_readonly_snapshot":
-                return self.store.export_snapshot(run_id)
-            return dispatch_tool(service, tool, params, isolated=True)
+                result = self.store.import_artifact(service, params)
+            elif tool == "export_readonly_snapshot":
+                result = self.store.export_snapshot(run_id)
+            else:
+                result = dispatch_tool(service, tool, params, isolated=True)
+            if self.after_dispatch is not None:
+                self.after_dispatch(run_id, tool, params)
+            if self.response_transform is not None:
+                result = self.response_transform(result)
+            return result
 
     def request_response(self, request: object) -> dict:
         try:
             result = self.dispatch(request)
             return {"ok": True, "result": result}
         except AgentToolError as exc:
+            message = str(exc)
+            if self.response_transform is not None:
+                message = self.response_transform(message)
             response = {"ok": False, "error": getattr(exc, "error_code", type(exc).__name__),
-                        "message": str(exc)}
+                        "message": message}
             if hasattr(exc, "details"):
-                response["details"] = exc.details
+                response["details"] = (
+                    self.response_transform(exc.details)
+                    if self.response_transform is not None else exc.details
+                )
             return response
         except Exception:
             tool = request.get("tool") if isinstance(request, dict) else None
