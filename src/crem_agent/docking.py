@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import uuid
 from contextlib import contextmanager
@@ -113,6 +114,94 @@ class EasyDockAdapter:
             raise ConfigurationError("EasyDock is unavailable; install the 'docking' extra in crem-agent") from exc
         return database, run_dock, dock_module
 
+    def _protonate_file_container(self, eadb, db_path: Path, mol_ids: list[str]) -> set[str]:
+        """Run the EasyDock 1.2 file-based SIF protocol and return omitted molecule IDs."""
+        if self.pH != 7.4:
+            raise ConfigurationError(
+                "the legacy MolGpKa SIF protocol supports only its fixed pH 7.4"
+            )
+        runtime = shutil.which("apptainer") or shutil.which("singularity")
+        if runtime is None:
+            raise RuntimeError("neither apptainer nor singularity is available")
+
+        placeholders = ",".join("?" for _ in mol_ids)
+        with connect(db_path, readonly=True) as conn:
+            rows = conn.execute(
+                f"""SELECT smi,id || '_' || stereo_id
+                    FROM mols
+                    WHERE smi IS NOT NULL AND docking_score IS NULL
+                      AND smi_protonated IS NULL AND docking_status='PENDING'
+                      AND id IN ({placeholders})
+                    ORDER BY rowid""",
+                mol_ids,
+            ).fetchall()
+        if not rows:
+            return set()
+
+        expected_names = {name for _, name in rows}
+        name_to_id = {name: name.rsplit("_", 1)[0] for name in expected_names}
+        with tempfile.TemporaryDirectory(prefix="crem-agent-protonation-") as directory:
+            directory_path = Path(directory)
+            input_path = directory_path / "input.smi"
+            output_path = directory_path / "output.smi"
+            input_path.write_text(
+                "".join(f"{smiles}\t{name}\n" for smiles, name in rows),
+                encoding="utf-8",
+            )
+            command = [
+                runtime,
+                "run",
+                "--bind",
+                f"{directory_path}:{directory_path}",
+                str(Path(self.protonation).resolve()),
+                "protonate",
+                "-i",
+                str(input_path),
+                "-o",
+                str(output_path),
+            ]
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            if completed.returncode != 0:
+                stderr = completed.stderr.strip() or "<empty stderr>"
+                raise RuntimeError(
+                    f"MolGpKa container exited with code {completed.returncode}: {stderr}"
+                )
+            if not output_path.is_file():
+                raise RuntimeError("MolGpKa container did not create its output file")
+
+            items: list[tuple[str, str]] = []
+            returned_names: set[str] = set()
+            for line_number, line in enumerate(output_path.read_text(encoding="utf-8").splitlines(), 1):
+                fields = line.split()
+                if len(fields) < 2:
+                    raise RuntimeError(f"malformed MolGpKa output at line {line_number}")
+                smiles, name = fields[:2]
+                if name not in expected_names:
+                    raise RuntimeError(f"MolGpKa returned unexpected molecule ID {name!r}")
+                if name in returned_names:
+                    raise RuntimeError(f"MolGpKa returned duplicate molecule ID {name!r}")
+                if Chem.MolFromSmiles(smiles) is None:
+                    raise RuntimeError(f"MolGpKa returned invalid SMILES for molecule {name!r}")
+                returned_names.add(name)
+                items.append((smiles, name))
+
+        if not items:
+            raise RuntimeError("MolGpKa returned no protonated molecules")
+        with connect(db_path) as conn:
+            eadb.update_db_protonated_smiles(conn, items)
+        with connect(db_path, readonly=True) as conn:
+            persisted_names = {
+                row[0]
+                for row in conn.execute(
+                    f"""SELECT id || '_' || stereo_id FROM mols
+                        WHERE smi_protonated IS NOT NULL AND id IN ({placeholders})""",
+                    mol_ids,
+                )
+            }
+        return {name_to_id[name] for name in expected_names - returned_names} | (
+            {name_to_id[name] for name in returned_names - persisted_names}
+        )
+
     def dock(self, db_path: Path, mol_ids: list[str], allocation: CPUAllocation):
         eadb, run_dock, dock_module = self._imports(self.backend)
         placeholders = ",".join("?" for _ in mol_ids)
@@ -123,12 +212,22 @@ class EasyDockAdapter:
         # EasyDock appends add_sql directly to a base query without inserting
         # whitespace, so this fragment must include its own leading separator.
         add_sql = f" AND docking_status='PENDING' AND id IN ({quoted})"
+        protonation_failures: set[str] = set()
         if self.protonation:
-            with _docking_backend_stage("protonation-selection", self.backend):
-                eadb.add_protonation(
-                    str(db_path), program=self.protonation, tautomerize=False, add_sql=add_sql,
-                    ncpu=allocation.ncpu_total, pH=self.pH,
-                )
+            if Path(self.protonation).suffix.lower() == ".sif":
+                with _docking_backend_stage("protonation-execution", self.backend):
+                    # TODO: retire this EasyDock 1.2 compatibility path after the
+                    # production SIF implements EasyDock 1.3's streaming protocol and
+                    # file/streaming protonation outputs have been proven equivalent.
+                    protonation_failures = self._protonate_file_container(
+                        eadb, db_path, mol_ids
+                    )
+            else:
+                with _docking_backend_stage("protonation-selection", self.backend):
+                    eadb.add_protonation(
+                        str(db_path), program=self.protonation, tautomerize=False,
+                        add_sql=add_sql, ncpu=allocation.ncpu_total, pH=self.pH,
+                    )
         with _docking_backend_stage("molecule-selection", self.backend):
             with connect(db_path) as conn:
                 mols = list(eadb.select_mols_to_dock(conn, add_sql=add_sql))
@@ -223,7 +322,12 @@ class EasyDockAdapter:
                         yield base_id, None, "EasyDock produced no docking score", False
             for mol_id in mol_ids:
                 if mol_id not in returned:
-                    yield mol_id, None, "EasyDock returned no result", False
+                    error = (
+                        "MolGpKa produced no protonated structure"
+                        if mol_id in protonation_failures
+                        else "EasyDock returned no result"
+                    )
+                    yield mol_id, None, error, False
         finally:
             if "tmp" in locals():
                 tmp.unlink(missing_ok=True)

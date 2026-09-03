@@ -173,6 +173,97 @@ def test_easydock_backend_error_is_safe_non_retryable_and_exact_error_is_logged(
     assert f"incident_id={error.details['incident_id']}" in caplog.text
 
 
+def test_sif_protonation_uses_easydock_12_file_protocol(repo, tmp_path, monkeypatch):
+    easydock_database = pytest.importorskip("easydock.database")
+    first = add_seed(repo, mol_id="seed-01", smiles="CCO", score=None)
+    second = add_seed(repo, mol_id="seed-02", smiles="CCN", score=None)
+    image = tmp_path / "molgpka.sif"
+    image.write_bytes(b"SIF")
+    config = tmp_path / "dock.yml"
+    config.write_text("script_file: /bin/true\n")
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append((command, kwargs))
+        input_path = Path(command[command.index("-i") + 1])
+        output_path = Path(command[command.index("-o") + 1])
+        input_rows = input_path.read_text().splitlines()
+        assert input_rows == ["CCO\tseed-01_0", "CCN\tseed-02_0"]
+        output_path.write_text("CC[O-]\tseed-01_0\n")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    class Runner:
+        @staticmethod
+        def docking(mols, dock_func, dock_config, ncpu):
+            assert len(list(mols)) == 1
+            return iter(())
+
+    monkeypatch.setattr(
+        "crem_agent.docking.shutil.which",
+        lambda name: "/usr/bin/apptainer" if name == "apptainer" else None,
+    )
+    monkeypatch.setattr("crem_agent.docking.subprocess.run", run)
+    adapter = EasyDockAdapter("qvina", config, protonation=str(image))
+    monkeypatch.setattr(
+        adapter,
+        "_imports",
+        lambda backend: (easydock_database, Runner, SimpleNamespace(mol_dock=None)),
+    )
+
+    results = list(adapter.dock(repo.path, [first, second], allocate_docking_cpus(2, 2, "qvina")))
+
+    command, kwargs = commands[0]
+    assert command[:2] == ["/usr/bin/apptainer", "run"]
+    assert command[4:] == [
+        str(image.resolve()), "protonate", "-i", command[7], "-o", command[9]
+    ]
+    assert "--pH" not in command
+    assert kwargs == {"capture_output": True, "text": True, "check": False}
+    with connect(repo.path, readonly=True) as conn:
+        protonated = dict(conn.execute("SELECT id,smi_protonated FROM mols ORDER BY id"))
+    assert protonated == {first: "CC[O-]", second: None}
+    assert results == [
+        (first, None, "EasyDock returned no result", False),
+        (second, None, "MolGpKa produced no protonated structure", False),
+    ]
+
+
+def test_sif_protonation_failure_is_backend_error_and_leaves_pending(
+    repo, tmp_path, monkeypatch, caplog
+):
+    mol_id = add_seed(repo, score=None)
+    image = tmp_path / "molgpka.sif"
+    image.write_bytes(b"SIF")
+    config = tmp_path / "dock.yml"
+    config.write_text("script_file: /bin/true\n")
+
+    monkeypatch.setattr(
+        "crem_agent.docking.shutil.which",
+        lambda name: "/usr/bin/apptainer" if name == "apptainer" else None,
+    )
+    monkeypatch.setattr(
+        "crem_agent.docking.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=2, stdout="", stderr="exact molgpka argument failure"
+        ),
+    )
+    adapter = EasyDockAdapter("qvina", config, protonation=str(image))
+    monkeypatch.setattr(
+        adapter,
+        "_imports",
+        lambda backend: (SimpleNamespace(), SimpleNamespace(), SimpleNamespace(mol_dock=None)),
+    )
+
+    with caplog.at_level("ERROR"), pytest.raises(DockingBackendError) as captured:
+        list(adapter.dock(repo.path, [mol_id], allocate_docking_cpus(2, 1, "qvina")))
+
+    assert captured.value.details["stage"] == "protonation-execution"
+    assert "exact molgpka argument failure" in caplog.text
+    molecule = repo.molecule(mol_id)["molecule"]
+    assert molecule["docking_status"] == "PENDING"
+    assert molecule["smi_protonated"] is None
+
+
 def test_server_run_owned_inputs_resolve_relative_to_archived_config(run_db, tmp_path, monkeypatch):
     model = tmp_path / "target-model.bin"
     model.write_bytes(b"model")
