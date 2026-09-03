@@ -16,18 +16,29 @@ Run metadata records exact installed versions, VCS provenance when available, in
 
 ## Install
 
-The supplied environment has already been populated during implementation. To reproduce it in another environment:
+The supplied environment has already been populated during implementation. Create the
+complete Conda environment from the repository root:
+
+```bash
+conda env create -f env.yml
+conda activate crem-agent
+```
+
+Alternatively, use an editable installation in an existing development environment:
 
 ```bash
 python -m pip install -e '.[test,docking,analysis]'
 ```
 
+The Conda environment includes Bubblewrap. The Linux kernel must still permit
+unprivileged user namespaces; `crem-agent isolated-run` checks this before creating
+authoritative run state.
+
 The analysis extra intentionally tracks ProLIF `master` per the experiment requirement. Inspect `run_metadata.dependency_versions_json` for its exact resolved commit. Docking executables and licensed/containerized protonation backends remain backend-specific external requirements.
 
-Automatic same-user filesystem isolation additionally requires Linux Bubblewrap. Install
-the `bubblewrap` package in the deployed OS/Conda environment; `isolated-run` locates it
-and performs a real unprivileged-user-namespace preflight before creating run state. It
-never silently falls back if Bubblewrap or kernel support is unavailable.
+When using the alternative pip installation, install Linux Bubblewrap separately in the
+deployed OS/Conda environment. `isolated-run` locates it and never silently falls back
+if Bubblewrap or kernel support is unavailable.
 
 In isolated production, the autonomous agent installs additional scientific packages only in its writable analysis environment. The pinned service environment is administrator-owned and immutable. In non-isolated development it may install into `crem-agent` when needed, but must avoid changing the pinned stack during an active run and explicitly record whether a snapshot describes the service or analysis environment.
 
