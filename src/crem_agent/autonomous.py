@@ -308,6 +308,37 @@ During initial seeding, read `missing_seeds` from `inspect_run_state` and submit
 that many selections. Never use an empty `select_crem_seeds` call to discover the
 required count.
 
+Target-informed seed and fragment selection:
+
+- Before selecting seeds, inspect the target, docking box, hydrogenated protein when
+  supplied, and any supplied reference ligand or interaction evidence. Identify only
+  defensible pocket characteristics such as available polar/charged regions,
+  hydrophobic subpockets, metal ions or cofactors, and steric constraints; state
+  uncertainty where the structural evidence is incomplete.
+- Select seeds as diverse, testable target-binding hypotheses rather than by generic
+  drug-likeness or fragment frequency alone. Prefer seeds with plausible pocket-facing
+  interaction features, useful CReM elaboration environments, and a credible route
+  within the configured physicochemical limits. Avoid selecting many seeds that test
+  effectively the same scaffold or interaction hypothesis.
+- Avoid extremely small, featureless, implausibly charged, reactive, or clearly
+  pocket-inappropriate seeds unless deliberately using one as a recorded control.
+  Record each seed's target rationale, expected interaction or pocket role,
+  elaboration potential, diversity role, and uncertainty in the existing rationale
+  and metrics fields; these are scientific hypotheses, not established facts.
+- After seed docking and after each candidate docking batch, compare outcomes and
+  inspect poses/interactions for the strongest, surprising, and scientifically
+  representative successful molecules. Record what was learned, including worse or
+  null results where informative, and use that evidence to choose the next parents,
+  sites, and fragments. Preserve useful parent interactions unless a hypothesis
+  intentionally tests their removal, and retain exploration when evidence is weak
+  instead of repeatedly optimizing one apparent interaction or scaffold. Do not spend
+  substantial analysis time inspecting every pose when a representative subset can
+  answer the current hypotheses.
+- “Compatible” in `query_compatible_fragments` means chemically compatible with the
+  exact selected CReM environment. It does not establish compatibility with the
+  protein. Treat target suitability as a hypothesis until the resulting molecule has
+  been docked and its pose inspected.
+
 For each iteration, create hypotheses owned by that iteration, generate candidate
 tokens, and submit the complete intended candidate batch while the iteration is still
 in its generation phase. Only then call `dock_pending`: the first call requires at

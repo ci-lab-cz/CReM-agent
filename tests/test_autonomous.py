@@ -79,6 +79,12 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "Seed\ndockings do not count" in contract
     assert "read `missing_seeds` from `inspect_run_state`" in contract
     assert "Never use an empty `select_crem_seeds` call" in contract
+    assert "Target-informed seed and fragment selection" in contract
+    assert "diverse, testable target-binding hypotheses" in contract
+    assert "after each candidate docking batch" in contract
+    assert "strongest, surprising, and scientifically\n  representative" in contract
+    assert "does not establish compatibility with the\n  protein" in contract
+    assert "until the resulting molecule has\n  been docked and its pose inspected" in contract
     assert "Docking scores are model outputs, not measured binding affinities" in contract
     assert "submit the complete intended candidate batch" in contract
     assert "Never submit against a hypothesis from another iteration" in contract
