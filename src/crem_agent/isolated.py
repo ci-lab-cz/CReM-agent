@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import multiprocessing
 import os
 import re
@@ -32,6 +33,7 @@ from .util import file_sha256, utcnow
 
 SANDBOX_ROOT = Path("/workspace")
 ISOLATION_POLICY_VERSION = 2
+LOGGER = logging.getLogger(__name__)
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
@@ -509,29 +511,79 @@ def _format_progress_value(value) -> str:
     return str(value)
 
 
-def _print_lifecycle(run_id: str, stage: str) -> None:
-    print(f"[{utcnow()}] CREM-AGENT run={run_id} stage={stage}", flush=True)
+def _progress_session_id(session_state: Path | None) -> str | None:
+    if session_state is None:
+        return None
+    try:
+        state = json.loads(session_state.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None
+    session_id = state.get("session_id") if isinstance(state, dict) else None
+    if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}", session_id):
+        return None
+    return session_id
+
+
+def _append_progress_line(progress_path: Path, line: str, provider: str,
+                          session_state: Path | None) -> None:
+    logs = progress_path.parent
+    logs.mkdir(mode=0o700, exist_ok=True)
+    if logs.is_symlink() or not logs.is_dir():
+        raise OSError("progress log directory is not a real directory")
+    session_id = _progress_session_id(session_state) or "n/a"
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(progress_path, flags, 0o600)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(f"{line} provider={provider} session={session_id}\n")
+        stream.flush()
+
+
+def _emit_progress(line: str, *, progress_path: Path | None = None,
+                   provider: str | None = None, session_state: Path | None = None) -> None:
+    print(line, flush=True)
+    if progress_path is None or provider is None:
+        return
+    try:
+        _append_progress_line(progress_path, line, provider, session_state)
+    except OSError:
+        LOGGER.exception("persistent user progress log could not be updated")
+
+
+def _print_lifecycle(run_id: str, stage: str, *, progress_path: Path | None = None,
+                     provider: str | None = None, session_state: Path | None = None) -> None:
+    _emit_progress(
+        f"[{utcnow()}] CREM-AGENT run={run_id} stage={stage}",
+        progress_path=progress_path,
+        provider=provider,
+        session_state=session_state,
+    )
 
 
 def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
-                             service: AgentService, error: Exception | None) -> None:
+                             service: AgentService, error: Exception | None, *,
+                             progress_path: Path | None = None,
+                             provider: str | None = None,
+                             session_state: Path | None = None) -> None:
     task = _PROGRESS_TASKS.get(tool)
     if task is None:
         return
     requested_iteration = params.get("iteration")
     iteration_text = f" iteration={requested_iteration}" if requested_iteration is not None else ""
     if phase == "started":
-        print(
+        _emit_progress(
             f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text} status=started",
-            flush=True,
+            progress_path=progress_path, provider=provider, session_state=session_state,
         )
         return
     if phase == "failed":
         error_name = type(error).__name__ if error is not None else "unknown"
-        print(
+        _emit_progress(
             f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text} "
             f"status=failed error={error_name}",
-            flush=True,
+            progress_path=progress_path, provider=provider, session_state=session_state,
         )
         return
     status = service.progress_status()
@@ -552,7 +604,10 @@ def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
         f"remaining={status['remaining_budget']}/{status['maximum_budget']}",
         f"seeds={status['successfully_docked_seeds']}/{status['seed_molecules']}",
     ]
-    print(" ".join(fields), flush=True)
+    _emit_progress(
+        " ".join(fields), progress_path=progress_path, provider=provider,
+        session_state=session_state,
+    )
 
 
 def _validate_manifest_relative_input(value) -> Path:
@@ -565,7 +620,8 @@ def _validate_manifest_relative_input(value) -> Path:
 
 
 def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: str,
-               snapshot: Path, aliases: dict[str, str], launcher_pid: int) -> None:
+               snapshot: Path, aliases: dict[str, str], launcher_pid: int,
+               progress_path: Path, provider: str, session_state: Path) -> None:
     os.setsid()
     _set_parent_death_signal(signal.SIGTERM)
     if os.getppid() != launcher_pid:
@@ -580,7 +636,12 @@ def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: s
         after_dispatch=_SnapshotRefresh(store.db_path(run_id), snapshot),
         response_transform=_PathAliases(aliases),
         disabled_tools={"export_readonly_snapshot"},
-        progress_callback=_report_service_progress,
+        progress_callback=lambda phase, actual_run_id, tool, params, service, error:
+            _report_service_progress(
+                phase, actual_run_id, tool, params, service, error,
+                progress_path=progress_path, provider=provider,
+                session_state=session_state,
+            ),
     )
     stopping = False
 
@@ -957,12 +1018,14 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     )
     run_dir = store.run_dir(config.run_id, require_exists=False)
     if run_dir.exists():
+        state_action = "resume"
         _print_lifecycle(config.run_id, "resume-run")
         _verify_requested_protein_h(run_dir, config.scientific_inputs)
         service = AgentService.resume(store.db_path(config.run_id), expected=config.run_config)
         if service.metadata["agent_provider"] != config.agent or service.metadata["agent_model"] != config.model:
             raise ConfigurationError("requested agent/model differs from the existing authoritative run")
     else:
+        state_action = "initialize"
         _print_lifecycle(config.run_id, "initialize-run")
         store.initialize(
             config.run_id, config.run_config, config.input_seeds,
@@ -972,6 +1035,15 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         )
     _verify_isolation_manifest(store.run_dir(config.run_id), bwrap_provenance)
     _verify_analysis_inputs(store.run_dir(config.run_id))
+    run_dir = store.run_dir(config.run_id)
+    progress_path = run_dir / "logs" / "progress.log"
+    session_state = sandbox / "work" / "orchestrator.json"
+    progress_context = {
+        "progress_path": progress_path,
+        "provider": config.agent,
+        "session_state": session_state,
+    }
+    _print_lifecycle(config.run_id, f"{state_action}-complete", **progress_context)
     inputs = store.run_dir(config.run_id) / "inputs"
     snapshot = sandbox / "state" / "run.sqlite3"
     refresh_snapshot(store.db_path(config.run_id), snapshot)
@@ -987,16 +1059,16 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     process = multiprocessing.get_context("spawn").Process(
         target=_serve_job,
         args=(socket_path, state_root, state_root / ".exports", config.run_id, snapshot, aliases,
-              os.getpid()),
+              os.getpid(), progress_path, config.agent, session_state),
         daemon=False,
     )
     started = False
     try:
-        _print_lifecycle(config.run_id, "start-service")
+        _print_lifecycle(config.run_id, "start-service", **progress_context)
         process.start()
         started = True
         _wait_for_service(socket_path, config.run_id, process)
-        _print_lifecycle(config.run_id, "launch-agent")
+        _print_lifecycle(config.run_id, "launch-agent", **progress_context)
         command = build_bwrap_command(
             config, sandbox, socket_path, snapshot, inputs, provider_home,
             provider_runtime, bwrap,
@@ -1006,7 +1078,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             raise StateError(f"isolated autonomous agent exited with status {exit_code}")
         if result is None:
             raise StateError("isolated autonomous child returned no result")
-        _print_lifecycle(config.run_id, "agent-complete")
+        _print_lifecycle(config.run_id, "agent-complete", **progress_context)
         return result
     finally:
         if started:
@@ -1014,4 +1086,4 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         socket_path.unlink(missing_ok=True)
         if socket_path.parent.is_dir() and not socket_path.parent.is_symlink():
             shutil.rmtree(socket_path.parent)
-        _print_lifecycle(config.run_id, "cleanup-complete")
+        _print_lifecycle(config.run_id, "cleanup-complete", **progress_context)

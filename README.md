@@ -122,6 +122,13 @@ best raw docking score, remaining docking budget, and seed-docking progress. "Ge
 means candidates actually materialized by recorded in-run generation events; it is not
 an estimate of the full compatible CReM space.
 
+After initialization, the same concise lines are appended and immediately flushed to
+`<state-root>/<run-id>/logs/progress.log`. The persistent file survives batch-job and
+agent-session restarts and includes the selected provider plus the current provider
+session ID when available. It intentionally excludes prompts, credentials, molecule
+payloads, and host environment details, so it can be followed with `tail -f` while the
+complete provider event stream remains in the disposable agent workspace.
+
 The older two-identity service deployment below remains the strongest administrative
 boundary and is appropriate where those identities are available.
 

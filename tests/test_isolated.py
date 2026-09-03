@@ -503,6 +503,44 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
     assert "remaining=43/50 seeds=9/10" in output
 
 
+def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
+    status = {
+        "iteration": 3,
+        "iteration_status": "DOCKING",
+        "generated_candidates": 42,
+        "submitted_molecules": 10,
+        "pending_molecules": 1,
+        "successful_generated_dockings": 19,
+        "failed_generated_dockings": 2,
+        "seed_molecules": 10,
+        "successfully_docked_seeds": 10,
+        "best_raw_docking_score": -10.25,
+        "score_direction": "minimize",
+        "remaining_budget": 31,
+        "maximum_budget": 50,
+        "stopped": False,
+    }
+    service = SimpleNamespace(progress_status=lambda: status)
+    (tmp_path / "run").mkdir()
+    progress_path = tmp_path / "run" / "logs" / "progress.log"
+    session_state = tmp_path / "orchestrator.json"
+    session_state.write_text(json.dumps({"session_id": "session-1234"}))
+
+    for phase in ("started", "completed"):
+        _report_service_progress(
+            phase, "lta4h-r0", "dock_pending", {"iteration": 3}, service, None,
+            progress_path=progress_path, provider="claude", session_state=session_state,
+        )
+
+    lines = progress_path.read_text().splitlines()
+    assert len(lines) == 2
+    assert "task='dock candidate batch' iteration=3 status=started" in lines[0]
+    assert "generated=42 submitted=10 docked=19" in lines[1]
+    assert "best_score=-10.250" in lines[1]
+    assert all("provider=claude session=session-1234" in line for line in lines)
+    assert progress_path.stat().st_mode & 0o777 == 0o600
+
+
 def test_server_progress_callback_observes_dispatch_boundaries(tmp_path, monkeypatch):
     class Store:
         def db_path(self, _run_id):
