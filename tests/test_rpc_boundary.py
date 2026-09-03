@@ -277,6 +277,47 @@ def test_unexpected_rpc_exception_is_logged_and_sanitized(tmp_path, monkeypatch,
     assert "unhandled RPC failure" in caplog.text
 
 
+def test_docking_backend_failure_is_persisted_with_private_diagnostics(
+    tmp_path, run_db, monkeypatch,
+):
+    store = _store_with_run(tmp_path, run_db)
+    server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+
+    def fail(*_args, **_kwargs):
+        try:
+            raise RuntimeError("precise protonation failure /private/model password=hunter2")
+        except RuntimeError as cause:
+            raise DockingBackendError(
+                "Docking backend failed during protonation selection.",
+                stage="protonation-selection", incident_id="b" * 32, backend="qvina",
+            ) from cause
+
+    monkeypatch.setattr("crem_agent.server.dispatch_tool", fail)
+    response = server.request_response({
+        "run_id": "test-run", "tool": "dock_seeds", "params": {},
+    })
+
+    assert response == {
+        "ok": False,
+        "error": "DockingBackendError",
+        "message": "Docking backend failed during protonation selection.",
+        "details": {
+            "stage": "protonation-selection", "retryable": False,
+            "incident_id": "b" * 32,
+        },
+    }
+    diagnostic_path = store.db_path("test-run").parent / "logs" / "backend-errors.log"
+    diagnostic = diagnostic_path.read_text()
+    assert "incident_id=" + "b" * 32 in diagnostic
+    assert "stage=protonation-selection backend=qvina" in diagnostic
+    assert "exception_type=RuntimeError" in diagnostic
+    assert "precise protonation failure /private/model" in diagnostic
+    assert "Traceback (most recent call last)" in diagnostic
+    assert "hunter2" not in diagnostic
+    assert "password=REDACTED" in diagnostic
+    assert diagnostic_path.stat().st_mode & 0o777 == 0o600
+
+
 def test_safe_import_rejects_fifo_without_blocking(tmp_path):
     fifo = tmp_path / "input.fifo"
     os.mkfifo(fifo)

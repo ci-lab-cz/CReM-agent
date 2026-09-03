@@ -6,12 +6,14 @@ import json
 import logging
 import os
 import pwd
+import re
 import socket
 import socketserver
 import sqlite3
 import stat
 import struct
 import threading
+import traceback
 from pathlib import Path
 
 from .boundary import RunStore, _open_regular_readonly, validate_run_id
@@ -19,11 +21,11 @@ from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
                           safe_message, translate_database_error,
                           translate_filesystem_error)
 from .config import PropertyLimits, RunConfig
-from .errors import AgentToolError, ConfigurationError
+from .errors import AgentToolError, ConfigurationError, DockingBackendError
 from .rpc import DEFAULT_SOCKET, encode_message, recv_message
 from .service import AgentService
 from .tool_api import ALLOWED_TOOLS, dispatch_tool, tool_mutates, validate_tool_params
-from .util import source_tree_sha256
+from .util import source_tree_sha256, utcnow
 
 
 BOUNDARY_TOOLS = frozenset({"import_artifact", "export_readonly_snapshot"})
@@ -35,6 +37,45 @@ BOUNDARY_PARAM_SCHEMAS = {
     "export_readonly_snapshot": (frozenset(), frozenset()),
 }
 LOGGER = logging.getLogger(__name__)
+
+_DIAGNOSTIC_CREDENTIAL = re.compile(
+    r"(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|password|passwd|secret)"
+    r"(\s*[:=]\s*)([^\s,;'\")\]}]+)"
+)
+_DIAGNOSTIC_URL_USERINFO = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@")
+
+
+def _sanitize_backend_diagnostic(value: str) -> str:
+    """Redact recognizable credentials without hiding scientific diagnostics."""
+    value = _DIAGNOSTIC_URL_USERINFO.sub(r"\1REDACTED@", value)
+    return _DIAGNOSTIC_CREDENTIAL.sub(r"\1\2REDACTED", value)
+
+
+def _append_backend_error(path: Path, error: DockingBackendError) -> None:
+    logs = path.parent
+    logs.mkdir(mode=0o700, exist_ok=True)
+    if logs.is_symlink() or not logs.is_dir():
+        raise OSError("backend error log directory is not a real directory")
+    cause = error.__cause__ or error
+    diagnostic = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    entry = (
+        f"[{utcnow()}] "
+        f"incident_id={error.details['incident_id']} stage={error.details['stage']} "
+        f"backend={error.backend or 'unknown'}\n"
+        f"exception_type={type(cause).__name__}\n"
+        f"exception={cause!r}\n"
+        "traceback:\n"
+        f"{diagnostic.rstrip()}\n\n"
+    )
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(_sanitize_backend_diagnostic(entry))
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 class _ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -157,6 +198,17 @@ class AgentRPCServer:
             except Exception as exc:
                 if self.after_dispatch is not None and mutates:
                     self._run_after_dispatch(run_id, tool, params)
+                if isinstance(exc, DockingBackendError):
+                    try:
+                        _append_backend_error(
+                            self.store.db_path(run_id).parent / "logs" / "backend-errors.log",
+                            exc,
+                        )
+                    except OSError:
+                        LOGGER.exception(
+                            "backend diagnostic persistence failed incident_id=%s run_id=%r",
+                            exc.details["incident_id"], run_id,
+                        )
                 self._notify_progress("failed", run_id, tool, params, service, exc)
                 raise
             if self.after_dispatch is not None and mutates:

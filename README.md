@@ -135,6 +135,11 @@ session ID when available. It intentionally excludes prompts, credentials, molec
 payloads, and host environment details, so it can be followed with `tail -f` while the
 complete provider event stream remains in the disposable agent workspace.
 
+Unexpected docking-backend incidents are recorded separately in
+`<state-root>/<run-id>/logs/backend-errors.log`. That service-private log contains the
+incident ID, stage, backend, exception, and traceback (with recognizable credentials
+redacted); the agent-facing RPC response remains sanitized and non-retryable.
+
 The older two-identity service deployment below remains the strongest administrative
 boundary and is appropriate where those identities are available.
 

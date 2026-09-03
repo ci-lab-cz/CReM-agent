@@ -29,8 +29,12 @@ class ChemistryError(AgentToolError):
 class DockingBackendError(AgentToolError):
     """Safe, non-retryable report of an unexpected external docking failure."""
 
-    def __init__(self, message: str, *, stage: str, incident_id: str):
+    def __init__(self, message: str, *, stage: str, incident_id: str,
+                 backend: str | None = None):
         super().__init__(message)
+        # Service-private diagnostic context. Deliberately excluded from the
+        # structured RPC details returned to the autonomous agent.
+        self.backend = backend
         self.details = {
             "stage": stage,
             "retryable": False,

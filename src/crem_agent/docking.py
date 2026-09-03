@@ -42,7 +42,9 @@ def _docking_backend_stage(stage: str, backend: str):
             backend,
         )
         message = f"Docking backend failed during {stage.replace('-', ' ')}."
-        raise DockingBackendError(message, stage=stage, incident_id=incident_id) from exc
+        raise DockingBackendError(
+            message, stage=stage, incident_id=incident_id, backend=backend,
+        ) from exc
 
 
 @dataclass(frozen=True)
