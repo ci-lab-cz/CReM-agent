@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from crem_agent.docking import EasyDockAdapter, FakeDockingAdapter, allocate_docking_cpus, dock_pending
-from crem_agent.errors import StateError
+from crem_agent.errors import DockingBackendError, StateError
 from crem_agent.schema import connect
 from crem_agent.service import AgentService
 from conftest import add_candidate, add_seed
@@ -140,6 +140,37 @@ def test_easydock_protonation_filter_is_valid_sql(repo, tmp_path, monkeypatch):
     assert list(adapter.dock(repo.path, [mol_id], allocate_docking_cpus(2, 1, "qvina"))) == [
         (mol_id, None, "EasyDock returned no result", False)
     ]
+
+
+def test_easydock_backend_error_is_safe_non_retryable_and_exact_error_is_logged(
+    run_db, tmp_path, monkeypatch, caplog
+):
+    config = tmp_path / "dock.yml"
+    config.write_text("script_file: /bin/true\n")
+
+    class Database:
+        @staticmethod
+        def add_protonation(*args, **kwargs):
+            raise RuntimeError("exact private backend failure /host/secret/path")
+
+    adapter = EasyDockAdapter("qvina", config, protonation="protonator")
+    monkeypatch.setattr(
+        adapter,
+        "_imports",
+        lambda backend: (Database, SimpleNamespace(), SimpleNamespace(mol_dock=None)),
+    )
+
+    with caplog.at_level("ERROR"), pytest.raises(DockingBackendError) as captured:
+        list(adapter.dock(run_db, ["seed-01"], allocate_docking_cpus(2, 1, "qvina")))
+
+    error = captured.value
+    assert str(error) == "Docking backend failed during protonation selection."
+    assert error.details["stage"] == "protonation-selection"
+    assert error.details["retryable"] is False
+    assert len(error.details["incident_id"]) == 32
+    assert "exact private backend failure /host/secret/path" not in str(error)
+    assert "exact private backend failure /host/secret/path" in caplog.text
+    assert f"incident_id={error.details['incident_id']}" in caplog.text
 
 
 def test_server_run_owned_inputs_resolve_relative_to_archived_config(run_db, tmp_path, monkeypatch):

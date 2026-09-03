@@ -273,6 +273,9 @@ finalize the open iteration as appropriate and call `stop_run` with
 `NO_VALID_ACTIONS` and a precise, non-global claim. Use `AGENT_STOP` only for your own
 scientific decision and `ERROR` only for a genuine unrecoverable failure. Never call
 `stop_run` merely because a single operation, fragment query, or hypothesis failed.
+If docking returns `DockingBackendError` with `retryable: false`, do not repeat the
+identical docking call. Stop the run with `ERROR` and include its incident ID so an
+operator can find the exact service-side failure.
 """
 
 

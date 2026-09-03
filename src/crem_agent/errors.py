@@ -22,6 +22,18 @@ class ChemistryError(AgentToolError):
     pass
 
 
+class DockingBackendError(AgentToolError):
+    """Safe, non-retryable report of an unexpected external docking failure."""
+
+    def __init__(self, message: str, *, stage: str, incident_id: str):
+        super().__init__(message)
+        self.details = {
+            "stage": stage,
+            "retryable": False,
+            "incident_id": incident_id,
+        }
+
+
 class QueryTooBroadError(AgentToolError):
     error_code = "QUERY_TOO_BROAD"
 

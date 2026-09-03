@@ -3,20 +3,45 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import logging
 import re
 import shlex
 import shutil
 import sqlite3
 import tempfile
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Protocol
 
 from rdkit import Chem
 
-from .errors import ConfigurationError
+from .errors import AgentToolError, ConfigurationError, DockingBackendError
 from .repository import RunRepository
 from .schema import connect
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+@contextmanager
+def _docking_backend_stage(stage: str, backend: str):
+    """Log exact backend failures locally and expose only safe structured context."""
+    try:
+        yield
+    except AgentToolError:
+        raise
+    except Exception as exc:
+        incident_id = uuid.uuid4().hex
+        LOGGER.exception(
+            "docking backend failure incident_id=%s stage=%s backend=%s",
+            incident_id,
+            stage,
+            backend,
+        )
+        message = f"Docking backend failed during {stage.replace('-', ' ')}."
+        raise DockingBackendError(message, stage=stage, incident_id=incident_id) from exc
 
 
 @dataclass(frozen=True)
@@ -99,10 +124,14 @@ class EasyDockAdapter:
         # whitespace, so this fragment must include its own leading separator.
         add_sql = f" AND docking_status='PENDING' AND id IN ({quoted})"
         if self.protonation:
-            eadb.add_protonation(str(db_path), program=self.protonation, tautomerize=False, add_sql=add_sql,
-                                 ncpu=allocation.ncpu_total, pH=self.pH)
-        with connect(db_path) as conn:
-            mols = list(eadb.select_mols_to_dock(conn, add_sql=add_sql))
+            with _docking_backend_stage("protonation-selection", self.backend):
+                eadb.add_protonation(
+                    str(db_path), program=self.protonation, tautomerize=False, add_sql=add_sql,
+                    ncpu=allocation.ncpu_total, pH=self.pH,
+                )
+        with _docking_backend_stage("molecule-selection", self.backend):
+            with connect(db_path) as conn:
+                mols = list(eadb.select_mols_to_dock(conn, add_sql=add_sql))
         config = self.config_path.read_text()
         try:
             import yaml
@@ -176,20 +205,22 @@ class EasyDockAdapter:
                 yaml.safe_dump(parsed, fh)
                 tmp = Path(fh.name)
             returned = set()
-            for returned_id, result in run_dock.docking(
-                iter(mols), dock_func=dock_module.mol_dock, dock_config=str(tmp), ncpu=allocation.dock_in_parallel
-            ):
-                base_id = returned_id.rsplit("_", 1)[0]
-                if base_id not in mol_ids or base_id in returned:
-                    continue
-                returned.add(base_id)
-                if result and result.get("docking_score") is not None:
-                    if not result.get("mol_block"):
-                        result = {**result, "pose_error": result.get("pose_error") or
-                                  "EasyDock pose conversion produced no mol block"}
-                    yield base_id, result, None, False
-                else:
-                    yield base_id, None, "EasyDock produced no docking score", False
+            with _docking_backend_stage("docking-execution", self.backend):
+                for returned_id, result in run_dock.docking(
+                    iter(mols), dock_func=dock_module.mol_dock, dock_config=str(tmp),
+                    ncpu=allocation.dock_in_parallel,
+                ):
+                    base_id = returned_id.rsplit("_", 1)[0]
+                    if base_id not in mol_ids or base_id in returned:
+                        continue
+                    returned.add(base_id)
+                    if result and result.get("docking_score") is not None:
+                        if not result.get("mol_block"):
+                            result = {**result, "pose_error": result.get("pose_error") or
+                                      "EasyDock pose conversion produced no mol block"}
+                        yield base_id, result, None, False
+                    else:
+                        yield base_id, None, "EasyDock produced no docking score", False
             for mol_id in mol_ids:
                 if mol_id not in returned:
                     yield mol_id, None, "EasyDock returned no result", False

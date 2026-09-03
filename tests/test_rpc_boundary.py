@@ -16,7 +16,7 @@ from crem_agent.boundary import (RunStore, _copy_regular, _open_regular_readonly
                                  _validate_additional_input_name)
 from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
-from crem_agent.errors import ConfigurationError, QueryTooBroadError
+from crem_agent.errors import ConfigurationError, DockingBackendError, QueryTooBroadError
 from crem_agent.rpc import call
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
@@ -375,6 +375,47 @@ def test_query_limit_error_survives_unix_socket_round_trip(tmp_path, run_db, mon
         with pytest.raises(QueryTooBroadError) as captured:
             call(socket_path, "test-run", "query_compatible_fragments", {})
         assert captured.value.details == details
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+def test_docking_backend_error_survives_unix_socket_round_trip(tmp_path, run_db, monkeypatch):
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.bind(str(tmp_path / "probe.sock"))
+    except PermissionError:
+        pytest.skip("Unix-domain socket creation is blocked by the test sandbox")
+    finally:
+        probe.close()
+        (tmp_path / "probe.sock").unlink(missing_ok=True)
+    store = _store_with_run(tmp_path, run_db)
+    socket_path = tmp_path / "agent.sock"
+    server = AgentRPCServer(socket_path, store, allowed_uids={os.getuid()}, service_factory=AgentService)
+
+    def fail(_request):
+        raise DockingBackendError(
+            "Docking backend failed during molecule selection.",
+            stage="molecule-selection",
+            incident_id="a" * 32,
+        )
+
+    monkeypatch.setattr(server, "dispatch", fail)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if socket_path.exists():
+            break
+        threading.Event().wait(0.01)
+    try:
+        with pytest.raises(DockingBackendError) as captured:
+            call(socket_path, "test-run", "dock_pending", {"iteration": 1})
+        assert str(captured.value) == "Docking backend failed during molecule selection."
+        assert captured.value.details == {
+            "stage": "molecule-selection",
+            "retryable": False,
+            "incident_id": "a" * 32,
+        }
     finally:
         server.shutdown()
         thread.join(timeout=5)

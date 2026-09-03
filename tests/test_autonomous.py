@@ -67,6 +67,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "sole molecular-search policy" in contract
     assert "propose fragment row IDs directly" in contract
     assert "Never directly write or replace the authoritative run database" in contract
+    assert "DockingBackendError" in contract
+    assert "do not repeat the\nidentical docking call" in contract
 
 
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):

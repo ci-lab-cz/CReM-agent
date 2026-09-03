@@ -5,7 +5,7 @@ import socket
 import warnings
 from pathlib import Path
 
-from .errors import AgentToolError, QueryTooBroadError
+from .errors import AgentToolError, DockingBackendError, QueryTooBroadError
 
 
 DEFAULT_SOCKET = Path("/run/crem-agent/agent.sock")
@@ -68,6 +68,15 @@ def call(socket_path: Path | str, run_id: str, tool: str, params: dict) -> dict:
             raise QueryTooBroadError(
                 response.get("message", "compatible-fragment query exceeded its limits"),
                 details=response.get("details", {}),
+            )
+        if response.get("error") == "DockingBackendError":
+            details = response.get("details")
+            if not isinstance(details, dict):
+                details = {}
+            raise DockingBackendError(
+                response.get("message", "docking backend failed"),
+                stage=str(details.get("stage", "unknown")),
+                incident_id=str(details.get("incident_id", "unknown")),
             )
         raise RPCError(f"{response.get('error', 'RPCError')}: {response.get('message', 'service call failed')}")
     for warning in response.get("warnings", []):
