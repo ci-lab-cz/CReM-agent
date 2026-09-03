@@ -18,7 +18,7 @@ from typing import Callable, Iterable, Protocol
 
 from rdkit import Chem
 
-from .errors import AgentToolError, ConfigurationError, DockingBackendError
+from .errors import AgentToolError, ConfigurationError, DockingBackendError, StateError
 from .repository import RunRepository
 from .schema import connect
 
@@ -335,21 +335,35 @@ class EasyDockAdapter:
 
 def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, adapter: DockingAdapter) -> dict:
     repo.require_active_run()
-    pending = repo.pending(iteration)
-    mol_ids = [row["id"] for row in pending]
-    allocation = allocate_docking_cpus(ncpu, len(mol_ids), backend)
-    if iteration != 0:
+    if iteration == 0:
+        mol_ids = [row["id"] for row in repo.pending(iteration)]
+    else:
         with connect(repo.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             repo._require_active_run(conn)
-            changed = conn.execute(
+            status = repo._require_open_iteration(conn, iteration)
+            mol_ids = [row[0] for row in conn.execute(
+                "SELECT id FROM mols WHERE docking_status='PENDING' AND iteration=? ORDER BY id",
+                (iteration,),
+            )]
+            if not mol_ids:
+                if status != "DOCKING":
+                    raise StateError(
+                        "no pending molecules to dock; submit the intended candidate batch first"
+                    )
+                repo._reconcile_iteration_docking_counts(conn, iteration)
+                allocation = allocate_docking_cpus(ncpu, 0, backend)
+                return {
+                    "allocation": allocation.__dict__, "successful": 0, "failed": 0,
+                    "pending_transient": 0, "already_complete": True,
+                }
+            allocation = allocate_docking_cpus(ncpu, len(mol_ids), backend)
+            conn.execute(
                 """UPDATE agent_iterations SET status='DOCKING',n_molecules_to_dock=?,ncpu_total=?,
-                   ncpu_per_complex=?,dock_in_parallel=? WHERE iteration_id=?
-                   AND status NOT IN ('COMPLETE','FAILED','ABORTED')""",
+                   ncpu_per_complex=?,dock_in_parallel=? WHERE iteration_id=?""",
                 (len(mol_ids), ncpu, allocation.ncpu_per_complex, allocation.dock_in_parallel, iteration),
-            ).rowcount
-            if not changed:
-                raise ConfigurationError(f"iteration {iteration} is unknown or already complete")
+            )
+    allocation = allocate_docking_cpus(ncpu, len(mol_ids), backend)
     successes = failures = transient = 0
     try:
         for mol_id, result, error, retryable in adapter.dock(repo.path, mol_ids, allocation):

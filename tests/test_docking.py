@@ -27,6 +27,41 @@ def test_fake_docking_updates_same_rows(repo):
     assert repo.molecule(mid)["molecule"]["docking_status"] == "SUCCESS"
 
 
+@pytest.mark.parametrize("status", ["STARTED", "GENERATING"])
+def test_empty_docking_call_does_not_advance_generation_phase(repo, status):
+    add_seed(repo)
+    repo.start_iteration()
+    if status == "GENERATING":
+        with connect(repo.path) as conn:
+            conn.execute("UPDATE agent_iterations SET status='GENERATING' WHERE iteration_id=1")
+
+    with pytest.raises(StateError, match="no pending molecules"):
+        dock_pending(repo, 1, 8, "qvina", FakeDockingAdapter())
+
+    with connect(repo.path, readonly=True) as conn:
+        actual = conn.execute(
+            "SELECT status,n_molecules_to_dock FROM agent_iterations WHERE iteration_id=1"
+        ).fetchone()
+    assert tuple(actual) == (status, None)
+    assert add_candidate(repo, 1, "CCCO")
+
+
+def test_empty_retry_of_docking_phase_is_idempotent(repo):
+    add_seed(repo)
+    repo.start_iteration()
+    with connect(repo.path) as conn:
+        conn.execute("UPDATE agent_iterations SET status='DOCKING' WHERE iteration_id=1")
+
+    result = dock_pending(repo, 1, 8, "qvina", FakeDockingAdapter())
+
+    assert result["already_complete"] is True
+    assert result["successful"] == result["failed"] == result["pending_transient"] == 0
+    with connect(repo.path, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT status FROM agent_iterations WHERE iteration_id=1"
+        ).fetchone()[0] == "DOCKING"
+
+
 def test_fake_molecule_failure_is_permanent(repo):
     add_seed(repo); repo.start_iteration(); mid = add_candidate(repo, 1, "CCCO")
     dock_pending(repo, 1, 8, "qvina", FakeDockingAdapter(failures={mid}))
