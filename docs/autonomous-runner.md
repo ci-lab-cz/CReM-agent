@@ -7,6 +7,10 @@ ordinary user-supplied `--workspace-root`; there is no PBS dependency or schedul
 detection. The tool creates `crem-agent-<run-id>/` below that directory and manages its
 `work`, private home, temporary area, analysis environment, run snapshot, and socket.
 Persistent authoritative state is kept separately under `--state-root/<run-id>/`.
+The configured successful-docking count is the default completion target. The service
+rejects an agent's early `AGENT_STOP` unless the run was initialized with the explicit
+`--allow-agent-early-stop` policy; inability to generate any valid action and genuine
+errors retain their separate terminal reasons.
 
 The order is deliberate: validate arguments, run a Bubblewrap/user-namespace preflight,
 discover a narrowly mountable provider runtime, and exercise that provider's version

@@ -7,7 +7,6 @@ import pytest
 from crem_agent.boundary import RunStore
 from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError, StateError
-from crem_agent.repository import RunRepository
 from crem_agent.service import initialize_run
 from crem_agent.util import (acquire_initialization_lock,
                              release_initialization_lock, resolve_run_path)
@@ -61,24 +60,18 @@ def test_local_seed_failure_cleans_partially_initialized_database(tmp_path, monk
     output = tmp_path / "run.db"
     config = RunConfig(output_db=output, crem_db=crem, receptor=receptor)
     monkeypatch.setattr("crem_agent.service.CReMDatabase", _fake_crem_database)
-    original = RunRepository.insert_seed
-    calls = 0
 
-    def fail_after_insert(self, **kwargs):
-        nonlocal calls
-        result = original(self, **kwargs)
-        calls += 1
-        if calls == seed_ordinal:
+    def fail_after_insert(rank):
+        if rank == seed_ordinal:
             raise RuntimeError("injected seed failure")
-        return result
 
-    monkeypatch.setattr(RunRepository, "insert_seed", fail_after_insert)
+    monkeypatch.setattr("crem_agent.repository._seed_batch_insert_stage", fail_after_insert)
     with pytest.raises(RuntimeError, match="seed failure"):
         initialize_run(config, seeds)
     assert not output.exists()
     assert not list(tmp_path.glob(f".{output.name}.init-*"))
 
-    monkeypatch.setattr(RunRepository, "insert_seed", original)
+    monkeypatch.setattr("crem_agent.repository._seed_batch_insert_stage", lambda _rank: None)
     assert initialize_run(config, seeds)["seeds"] == 2
 
 

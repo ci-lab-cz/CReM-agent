@@ -371,6 +371,91 @@ def test_seed_selection_accepts_membership_at_any_allowed_radius(run_db, monkeyp
     assert len(selected) == 10
 
 
+def test_seed_selection_is_atomic_when_late_validation_fails(run_db, monkeypatch):
+    service = AgentService(run_db)
+    smiles = ["C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "not-smiles", "CS", "N"]
+
+    def inspect_fragment(fragment_id):
+        return {
+            "capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
+            "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
+        }
+
+    monkeypatch.setattr(service.crem, "inspect_fragment", inspect_fragment)
+    with pytest.raises(ChemistryError):
+        service.select_crem_seeds([
+            {"fragment_id": i, "rationale": "atomic batch"} for i in range(1, 11)
+        ])
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mols").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_seed_selection").fetchone()[0] == 0
+
+
+def test_seed_selection_rolls_back_when_late_insert_fails(run_db, monkeypatch):
+    service = AgentService(run_db)
+    smiles = ["C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "CF", "CS", "N"]
+    monkeypatch.setattr(service.crem, "inspect_fragment", lambda fragment_id: {
+        "capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
+        "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
+    })
+
+    def fail_on_eighth_seed(rank):
+        if rank == 8:
+            raise RuntimeError("injected batch failure")
+
+    monkeypatch.setattr("crem_agent.repository._seed_batch_insert_stage", fail_on_eighth_seed)
+    with pytest.raises(RuntimeError, match="batch failure"):
+        service.select_crem_seeds([
+            {"fragment_id": i, "rationale": "atomic insert"} for i in range(1, 11)
+        ])
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mols").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_seed_selection").fetchone()[0] == 0
+
+
+def test_seed_selection_can_choose_and_record_deterministic_random_stereo(run_db, monkeypatch):
+    service = AgentService(run_db)
+    smiles = ["CC(F)Cl", "C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "CS", "N"]
+
+    def inspect_fragment(fragment_id):
+        return {
+            "capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
+            "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
+        }
+
+    monkeypatch.setattr(service.crem, "inspect_fragment", inspect_fragment)
+    selections = [{"fragment_id": 1, "rationale": "sample stereo",
+                   "stereoisomer_policy": "DETERMINISTIC_RANDOM"}]
+    selections.extend({"fragment_id": i, "rationale": "achiral"} for i in range(2, 11))
+    assert len(service.select_crem_seeds(selections)) == 10
+    with connect(run_db, readonly=True) as conn:
+        row = conn.execute(
+            "SELECT m.smi,s.metrics_json FROM mols m JOIN agent_seed_selection s ON s.mol_id=m.id "
+            "WHERE m.id='seed-01'"
+        ).fetchone()
+    assert "@" in row["smi"]
+    record = json.loads(row["metrics_json"])["stereoisomer_selection"]
+    assert record["policy"] == "DETERMINISTIC_RANDOM"
+    assert record["enumerated_count"] == 2
+
+
+def test_seed_selection_rejects_explicit_and_random_stereo_together(run_db, monkeypatch):
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "inspect_fragment", lambda fragment_id: {
+        "capped_smiles": "CC(F)Cl", "core_smi": "[*:1]C",
+        "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
+    })
+    selections = [{"fragment_id": i, "rationale": "conflict"} for i in range(1, 11)]
+    selections[0].update({
+        "stereoisomer_policy": "DETERMINISTIC_RANDOM",
+        "stereoisomer_smiles": "C[C@H](F)Cl",
+    })
+    with pytest.raises(ConfigurationError, match="not both"):
+        service.select_crem_seeds(selections)
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mols").fetchone()[0] == 0
+
+
 def test_completed_iteration_rejects_new_logs(run_db, repo):
     add_seed(repo); repo.start_iteration()
     with connect(run_db) as conn:

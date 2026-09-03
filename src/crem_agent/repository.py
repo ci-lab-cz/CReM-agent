@@ -17,6 +17,10 @@ def _dict(row: sqlite3.Row | None) -> dict | None:
     return dict(row) if row is not None else None
 
 
+def _seed_batch_insert_stage(_rank: int) -> None:
+    """Fault-injection seam for atomic seed-batch tests."""
+
+
 class RunRepository:
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -100,6 +104,49 @@ class RunRepository:
                 (rank, mol_id, provenance, source_fragment_id, fragment_set, source_fragment_smiles, rationale, canonical_json(metrics), now),
             )
             conn.commit()
+
+    def insert_seed_batch(self, seeds: list[dict], *, expected_existing_count: int) -> list[str]:
+        """Insert a validated seed batch atomically, assigning contiguous ranks and IDs."""
+        with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
+            existing_count = int(conn.execute(
+                "SELECT COUNT(*) FROM mols WHERE parent_id IS NULL"
+            ).fetchone()[0])
+            if existing_count != expected_existing_count:
+                raise StateError("seed selection changed during validation; retry the complete request")
+            configured_count = int(conn.execute(
+                "SELECT n_seeds FROM run_metadata WHERE id=1"
+            ).fetchone()[0])
+            if existing_count + len(seeds) > configured_count:
+                raise StateError("seed batch would exceed the configured seed count")
+            inserted = []
+            for offset, seed in enumerate(seeds, 1):
+                rank = existing_count + offset
+                mol_id = f"seed-{rank:02d}"
+                smi = canonical_smiles(seed["smiles"])
+                if conn.execute("SELECT 1 FROM mols WHERE smi=?", (smi,)).fetchone():
+                    raise DuplicateMoleculeError(smi)
+                now = utcnow()
+                props = seed["props"]
+                conn.execute(
+                    """INSERT INTO mols(id,stereo_id,smi_input,smi,iteration,parent_id,mw,rtb,logp,tpsa,qed,scaffold,fcsp3_bm,docking_status,time)
+                       VALUES (?,0,?,?,0,NULL,?,?,?,?,?,?,?,'PENDING',?)""",
+                    (mol_id, smi, smi, props.mw, props.rtb, props.logp, props.tpsa,
+                     props.qed, props.scaffold, props.fcsp3_bm, now),
+                )
+                conn.execute("UPDATE mols SET parent_original_id=id WHERE id=?", (mol_id,))
+                conn.execute(
+                    """INSERT INTO agent_seed_selection(selection_rank,mol_id,provenance,source_fragment_id,fragment_set,
+                       source_fragment_smiles,selection_rationale,metrics_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (rank, mol_id, seed["provenance"], seed.get("source_fragment_id"),
+                     seed.get("fragment_set"), seed.get("source_fragment_smiles"), seed["rationale"],
+                     canonical_json(seed.get("metrics", {})), now),
+                )
+                inserted.append(mol_id)
+                _seed_batch_insert_stage(rank)
+            conn.commit()
+            return inserted
 
     def start_iteration(self, observation: str | None = None) -> dict:
         with connect(self.path) as conn:

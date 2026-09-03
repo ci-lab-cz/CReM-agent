@@ -46,6 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--agent-model")
     init.add_argument("--seed", type=int)
     init.add_argument("--max-successful-dockings", type=int, default=1000)
+    init.add_argument(
+        "--allow-agent-early-stop", action="store_true",
+        help="allow AGENT_STOP before the successful-docking target is reached",
+    )
     init.add_argument("--max-dock-batch", type=int, default=20)
     init.add_argument("--store-shortlist", type=int, default=50)
     init.add_argument("--top-n", type=int, default=100)
@@ -103,6 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--seed", type=int)
     isolated.add_argument("--n-seeds", type=int, default=10)
     isolated.add_argument("--max-successful-dockings", type=int, default=1000)
+    isolated.add_argument(
+        "--allow-agent-early-stop", action="store_true",
+        help="allow AGENT_STOP before the successful-docking target is reached",
+    )
     isolated.add_argument("--max-dock-batch", type=int, default=20)
     isolated.add_argument("--store-shortlist", type=int, default=50)
     isolated.add_argument("--top-n", type=int, default=100)
@@ -239,7 +247,8 @@ def main(argv: list[str] | None = None) -> int:
                 for name in (
                     "crem_db", "crem_set", "docking_score_direction", "docking_config",
                     "receptor", "protonation", "seed", "n_seeds", "max_successful_dockings",
-                    "max_dock_batch", "store_shortlist", "top_n", "min_top_scaffolds",
+                    "allow_agent_early_stop", "max_dock_batch", "store_shortlist", "top_n",
+                    "min_top_scaffolds",
                     "max_ringless_fraction", "compatible_query_timeout_seconds",
                     "compatible_query_memory_mb",
                 )

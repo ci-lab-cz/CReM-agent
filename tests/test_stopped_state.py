@@ -15,9 +15,39 @@ def _open_iteration(repo):
     return repo.start_iteration()["iteration_id"]
 
 
+def _allow_agent_early_stop(run_db):
+    with connect(run_db) as conn:
+        value = json.loads(conn.execute(
+            "SELECT config_json FROM run_metadata WHERE id=1"
+        ).fetchone()[0])
+        value["allow_agent_early_stop"] = True
+        conn.execute(
+            "UPDATE run_metadata SET config_json=? WHERE id=1",
+            (json.dumps(value, sort_keys=True),),
+        )
+
+
+def test_agent_stop_is_rejected_while_target_remains_by_default(run_db, repo):
+    iteration = _open_iteration(repo)
+    service = AgentService(run_db)
+
+    with pytest.raises(StateError, match="AGENT_STOP is disabled"):
+        service.stop_run("AGENT_STOP", "diminishing returns")
+
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT final_stop_reason FROM run_metadata WHERE id=1"
+        ).fetchone()[0] is None
+        assert conn.execute(
+            "SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)
+        ).fetchone()[0] == "STARTED"
+
+
 @pytest.mark.parametrize("reason", ["NO_VALID_ACTIONS", "AGENT_STOP", "ERROR", "BUDGET_EXHAUSTED"])
 def test_every_stop_reason_makes_repository_mutation_terminal(run_db, repo, reason):
     iteration = _open_iteration(repo)
+    if reason == "AGENT_STOP":
+        _allow_agent_early_stop(run_db)
     if reason == "BUDGET_EXHAUSTED":
         with connect(run_db) as conn:
             conn.execute("UPDATE run_metadata SET max_successful_dockings=0 WHERE id=1")
@@ -29,6 +59,7 @@ def test_every_stop_reason_makes_repository_mutation_terminal(run_db, repo, reas
 
 def test_stop_aborts_open_iteration_and_is_idempotent_only_for_same_record(run_db, repo):
     iteration = _open_iteration(repo)
+    _allow_agent_early_stop(run_db)
     service = AgentService(run_db)
     first = service.stop_run("AGENT_STOP", "operator requested stop")
     with connect(run_db, readonly=True) as conn:
@@ -71,6 +102,7 @@ def test_exhausted_budget_canonicalizes_stop_reason(run_db, repo, requested_reas
 
 def test_all_search_mutation_boundaries_reject_after_stop(run_db, repo, tmp_path):
     iteration = _open_iteration(repo)
+    _allow_agent_early_stop(run_db)
     hypothesis_id = repo.record_hypothesis(iteration, "h", "e", {})
     service = AgentService(run_db)
     service.stop_run("AGENT_STOP", "freeze")
@@ -107,6 +139,7 @@ def test_all_search_mutation_boundaries_reject_after_stop(run_db, repo, tmp_path
 
 def test_posthoc_analysis_is_allowed_and_cannot_change_final_summary(run_db, repo):
     _open_iteration(repo)
+    _allow_agent_early_stop(run_db)
     stale_service_instance = AgentService(run_db)
     service = AgentService(run_db)
     service.stop_run("AGENT_STOP", "analysis follows")
@@ -147,6 +180,7 @@ def test_posthoc_analysis_is_allowed_and_cannot_change_final_summary(run_db, rep
 
 def test_mutating_cli_tools_fail_at_dispatch_boundary_after_stop(run_db, repo):
     iteration = _open_iteration(repo)
+    _allow_agent_early_stop(run_db)
     hypothesis_id = repo.record_hypothesis(iteration, "h", "e", {})
     service = AgentService(run_db)
     service.stop_run("AGENT_STOP", "CLI freeze")

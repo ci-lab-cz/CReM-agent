@@ -15,7 +15,8 @@ from typing import Any
 from rdkit import Chem
 
 from .chemistry import (canonical_smiles, filter_reasons, mol_from_smiles, properties,
-                        select_stereoisomer, stereoisomers, validate_final)
+                        select_deterministic_random_stereoisomer, select_stereoisomer,
+                        stereoisomers, validate_final)
 from .analysis import analyze_interactions as calculate_interactions
 from .config import RunConfig
 from .crem_adapter import CReMDatabase
@@ -460,11 +461,17 @@ class AgentService:
                 "max_dock_batch": expected.max_dock_batch, "radius_min": expected.radius_min, "radius_max": expected.radius_max,
                 "compatible_query_timeout_seconds": expected.compatible_query_timeout_seconds,
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
+                "allow_agent_early_stop": expected.allow_agent_early_stop,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
             for key, expected_value in comparisons.items():
-                actual = stored_config.get(key) if key.startswith("compatible_query_") else service.metadata[key]
+                if key == "allow_agent_early_stop":
+                    actual = bool(stored_config.get(key, False))
+                elif key.startswith("compatible_query_"):
+                    actual = stored_config.get(key)
+                else:
+                    actual = service.metadata[key]
                 if actual != expected_value:
                     mismatches[key] = (actual, expected_value)
             if mismatches:
@@ -671,40 +678,63 @@ class AgentService:
         current = self._seed_count()
         if current + len(unique) > self.metadata["n_seeds"]:
             raise ConfigurationError("input seeds would exceed the fixed seed count")
-        inserted = []
-        for smi, props, source in unique:
-            rank = self._seed_count() + 1
-            mol_id = f"seed-{rank:02d}"
-            self.repo.insert_seed(mol_id=mol_id, smiles=smi, props=props, rank=rank, provenance="USER_INPUT",
-                                  rationale=f"User-provided seed from {source}", metrics={"input_sha256": file_sha256(path)})
-            inserted.append(mol_id)
-        return inserted
+        input_sha256 = file_sha256(path)
+        return self.repo.insert_seed_batch([
+            {
+                "smiles": smi, "props": props, "provenance": "USER_INPUT",
+                "rationale": f"User-provided seed from {source}",
+                "metrics": {"input_sha256": input_sha256},
+            }
+            for smi, props, source in unique
+        ], expected_existing_count=current)
 
     def select_crem_seeds(self, selections: list[dict]) -> list[str]:
         self.require_active_run()
-        remaining = self.metadata["n_seeds"] - self._seed_count()
+        current = self._seed_count()
+        remaining = self.metadata["n_seeds"] - current
         if len(selections) != remaining:
             raise ConfigurationError(f"exactly {remaining} autonomous CReM seed selections are required")
-        inserted = []
+        prepared = []
         for selection in selections:
             fragment_id = int(selection["fragment_id"])
             fragment = self.crem.inspect_fragment(fragment_id)
             if not any(fragment["memberships"][str(radius)]
                        for radius in range(self.metadata["radius_min"], self.metadata["radius_max"] + 1)):
                 raise ConfigurationError(f"fragment {fragment_id} does not belong to selected set")
-            smi, props = validate_final(
-                select_stereoisomer(fragment["capped_smiles"], selection.get("stereoisomer_smiles")),
-                self._limits(),
-            )
-            rank = self._seed_count() + 1
-            mol_id = f"seed-{rank:02d}"
-            self.repo.insert_seed(
-                mol_id=mol_id, smiles=smi, props=props, rank=rank, provenance="AGENT_CREM_SELECTION",
-                rationale=selection["rationale"], metrics=selection.get("metrics", {}), source_fragment_id=fragment_id,
-                source_fragment_smiles=fragment["core_smi"], fragment_set=self.metadata["crem_set"],
-            )
-            inserted.append(mol_id)
-        return inserted
+            policy = selection.get("stereoisomer_policy")
+            explicit = selection.get("stereoisomer_smiles")
+            if policy not in (None, "DETERMINISTIC_RANDOM"):
+                raise ConfigurationError(
+                    "stereoisomer_policy must be DETERMINISTIC_RANDOM when supplied"
+                )
+            if policy is not None and explicit is not None:
+                raise ConfigurationError(
+                    "provide stereoisomer_smiles or stereoisomer_policy, not both"
+                )
+            stereo_record = None
+            if policy == "DETERMINISTIC_RANDOM":
+                stereo_seed = stable_child_seed(
+                    self.metadata["random_seed"], "seed-stereoisomer", fragment_id
+                )
+                selected, stereo_record = select_deterministic_random_stereoisomer(
+                    fragment["capped_smiles"], stereo_seed
+                )
+            else:
+                selected = select_stereoisomer(fragment["capped_smiles"], explicit)
+                if explicit is not None:
+                    stereo_record = {"policy": "EXPLICIT", "selected_smiles": selected}
+            smi, props = validate_final(selected, self._limits())
+            metrics = dict(selection.get("metrics", {}))
+            if stereo_record is not None:
+                metrics["stereoisomer_selection"] = stereo_record
+            prepared.append({
+                "smiles": smi, "props": props, "provenance": "AGENT_CREM_SELECTION",
+                "rationale": selection["rationale"], "metrics": metrics,
+                "source_fragment_id": fragment_id,
+                "source_fragment_smiles": fragment["core_smi"],
+                "fragment_set": self.metadata["crem_set"],
+            })
+        return self.repo.insert_seed_batch(prepared, expected_existing_count=current)
 
     def start_iteration(self, observation: str | None = None) -> dict:
         self.require_active_run()
@@ -1283,7 +1313,7 @@ class AgentService:
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT final_stop_reason,final_diversity_json,max_successful_dockings "
+                "SELECT final_stop_reason,final_diversity_json,max_successful_dockings,config_json "
                 "FROM run_metadata WHERE id=1"
             ).fetchone()
             successful = self.repo.generated_success_count(conn)
@@ -1301,6 +1331,14 @@ class AgentService:
                 return {**summary, "stop_reason": reason, "detail": detail, "already_stopped": True}
             if reason == "BUDGET_EXHAUSTED" and remaining != 0:
                 raise StateError("BUDGET_EXHAUSTED is invalid while successful-docking budget remains")
+            allow_early_stop = bool(
+                json.loads(existing["config_json"]).get("allow_agent_early_stop", False)
+            )
+            if reason == "AGENT_STOP" and remaining != 0 and not allow_early_stop:
+                raise StateError(
+                    "AGENT_STOP is disabled while the successful-docking target remains; "
+                    "continue the run or use NO_VALID_ACTIONS/ERROR when applicable"
+                )
             summary = self.summary()
             now = utcnow()
             for row in conn.execute(

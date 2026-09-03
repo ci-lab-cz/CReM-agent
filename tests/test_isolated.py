@@ -432,6 +432,7 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
         "isolated-run", "--run", "r0", "--workspace", str(tmp_path / "local-scratch"),
         "--crem-db", str(crem), "--docking-config", str(docking),
         "--agent", "claude", "--model", "sonnet", "--effort", "low",
+        "--allow-agent-early-stop",
         "--protein-h", str(protein_h),
         "--input", f"reference/ligand.sdf={crem}",
     ])
@@ -444,6 +445,7 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
         "reference/ligand.sdf": crem,
     }
     assert config.agent == "claude" and config.effort == "low"
+    assert config.run_config.allow_agent_early_stop is True
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 

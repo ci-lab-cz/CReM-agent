@@ -70,6 +70,21 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "DockingBackendError" in contract
     assert "do not repeat the\nidentical docking call" in contract
     assert "remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`" in contract
+    assert "`parameters.min_freq`, not `min_frequency`" in contract
+    assert (
+        "fragment_id`, `membership_row_id`, and `fragment_row_id` are different"
+        in contract
+    )
+    assert "Do not join them with `&&`" in contract
+    assert "Seed\ndockings do not count" in contract
+    assert "Docking scores are model outputs, not measured binding affinities" in contract
+    assert "submit the complete intended candidate batch" in contract
+    assert "Never submit against a hypothesis from another iteration" in contract
+    assert "must instead use `second_source_id`" in contract
+    assert "A score difference alone cannot confirm" in contract
+    assert "requested completion target, not merely a ceiling" in contract
+    assert "at least five chemically distinct successfully docked parents" in contract
+    assert "context usage, elapsed time" in contract
 
 
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
@@ -95,6 +110,16 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "export_readonly_snapshot" not in manifest["tools"]
     assert "exactly one SMILES string" in manifest["tools"]["get_candidate_properties"]["notes"]
     assert "scope is IN_RUN or POSTHOC" in manifest["tools"]["apply_crem_operation"]["notes"]
+    assert (
+        "exact queried parent"
+        in manifest["tools"]["query_compatible_fragments"]["notes"]
+    )
+    assert (
+        "SUPPORTED, REFUTED, INCONCLUSIVE, or ABANDONED"
+        in manifest["tools"]["conclude_hypothesis"]["notes"]
+    )
+    assert "second_source_id" in manifest["tools"]["apply_multistep_path"]["notes"]
+    assert "submit the complete intended batch" in manifest["tools"]["dock_pending"]["notes"]
 
 
 def test_session_id_is_only_accepted_from_start_event():

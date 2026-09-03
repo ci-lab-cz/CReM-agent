@@ -2,8 +2,9 @@ import pytest
 from rdkit import Chem
 
 from crem_agent.chemistry import (MolecularProperties, canonical_smiles, filter_reasons,
-                                  murcko_scaffold, properties, select_stereoisomer,
-                                  stereoisomers, validate_final)
+                                  murcko_scaffold, properties,
+                                  select_deterministic_random_stereoisomer,
+                                  select_stereoisomer, stereoisomers, validate_final)
 from crem_agent.config import PropertyLimits
 from crem_agent.errors import ChemistryError
 
@@ -58,6 +59,15 @@ def test_unassigned_stereo_requires_agent_selection():
     with pytest.raises(ChemistryError, match="agent-selected"):
         select_stereoisomer("CC(F)Cl")
     assert select_stereoisomer("CC(F)Cl", result["stereoisomers"][1]) == result["stereoisomers"][1]
+
+
+def test_deterministic_random_stereoisomer_selection_is_reproducible():
+    first, first_record = select_deterministic_random_stereoisomer("CC(F)Cl", 17)
+    repeated, repeated_record = select_deterministic_random_stereoisomer("CC(F)Cl", 17)
+    assert first == repeated
+    assert first_record == repeated_record
+    assert first_record["policy"] == "DETERMINISTIC_RANDOM"
+    assert first_record["enumerated_count"] == 2
 
 
 def test_stereo_selection_cannot_change_connectivity_or_assigned_stereo():

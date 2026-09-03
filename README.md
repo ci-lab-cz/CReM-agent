@@ -82,6 +82,12 @@ crem-agent isolated-run \
   --max-dock-batch 10
 ```
 
+`--max-successful-dockings` is a completion target as well as a hard upper bound.
+By default the service rejects `AGENT_STOP` while successful dockings remain. Use
+`--allow-agent-early-stop` at initialization only when early scientific stopping is
+an intentional part of the experiment; `NO_VALID_ACTIONS` and `ERROR` remain available
+for their respective terminal conditions.
+
 `--workspace` is an alias of `--workspace-root`. If `--state-root` is omitted while a
 docking config is supplied, it defaults to `service-runs/` beside that config. Add
 other intended target resources with repeatable
@@ -246,6 +252,12 @@ The interface includes:
   analysis environment. Dependency provenance is sanitized before output or persistence: URL
   user information, queries/fragments, credential fields, and identifying local paths are removed
   while package versions, remote repository paths, requested revisions, and commit IDs are retained.
+
+`select_crem_seeds` inserts the complete requested seed batch atomically. A selection
+with unassigned stereochemistry may provide either an explicit `stereoisomer_smiles`
+or `stereoisomer_policy: "DETERMINISTIC_RANDOM"`. The latter samples reproducibly from
+the complete enumeration using the frozen run seed; the selected isomer and policy are
+stored in the seed record.
 
 Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-user development/tests only. A production search agent receives neither repository access nor an authoritative DB path and must use the socket tools. Candidate insertion remains internal and goes through `AgentService.submit_for_docking`, which enforces server-token replay and provenance validation.
 

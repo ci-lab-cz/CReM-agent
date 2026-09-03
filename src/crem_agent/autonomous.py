@@ -77,11 +77,14 @@ def validate_subscription_status(agent: str, returncode: int, output: str) -> No
 _TOOL_NOTES = {
     "select_crem_seeds": (
         "selections must contain exactly the missing seed count; each item has fragment_id, rationale, "
-        "optional metrics, and optional stereoisomer_smiles"
+        "optional metrics, and either optional stereoisomer_smiles or "
+        "stereoisomer_policy=DETERMINISTIC_RANDOM; the latter is reproducible, not uncontrolled randomness"
     ),
     "query_compatible_fragments": (
         "requires an agent-selected replace_ids atom set (and replace_ids_2 for link); parameters are "
-        "CReM constraints such as min_freq/size; timeout is non-authoritative and direct row proposals remain allowed"
+        "CReM constraints such as min_freq/size (use min_freq, not min_frequency); timeout is non-authoritative "
+        "and direct row proposals remain allowed; each returned fragment_row_id is compatible only with the exact "
+        "queried parent, operation, radius, replace_ids, replace_ids_2, second_smiles, and parameters"
     ),
     "apply_crem_operation": (
         "enumerates products for one fragment_row_id and agent-selected site; production requires event_key; "
@@ -90,10 +93,14 @@ _TOOL_NOTES = {
     "apply_multistep_path": (
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
         "agent product/stereo choices; requires event_key and primary_parent_id unless extending candidate_token; "
-        "returns a server candidate token"
+        "persisted link steps must use second_source_id for an authoritative molecule listed in source_mol_ids, "
+        "not second_smiles; returns a server candidate token"
     ),
     "record_hypothesis": "references is a JSON value/list describing evidence; returns hypothesis_id",
-    "conclude_hypothesis": "status and conclusion close/update one previously returned hypothesis_id",
+    "conclude_hypothesis": (
+        "status must be SUPPORTED, REFUTED, INCONCLUSIVE, or ABANDONED; conclusion closes/updates one previously "
+        "returned hypothesis_id"
+    ),
     "record_shortlist": (
         "candidates are incremental unique rows with candidate_smiles, reason and optional source_mol_ids, path, "
         "metrics, rank, selected"
@@ -112,7 +119,11 @@ _TOOL_NOTES = {
         "the final CReM product has unassigned stereochemistry"
     ),
     "dock_seeds": "terminally docks only iteration-0 seed rows with the frozen protocol",
-    "dock_pending": "docks pending rows for the named open iteration with the frozen protocol",
+    "dock_pending": (
+        "requires at least one pending row before the first transition to DOCKING and docks pending rows with the "
+        "frozen protocol; an empty pre-docking call is rejected without changing phase, while an empty retry of "
+        "an already-DOCKING iteration is idempotent; submit the complete intended batch before calling it"
+    ),
     "finish_iteration": (
         "requires no pending rows; observation/conclusion are strings, ranking_method and state are structured JSON; "
         "persists the authoritative strategy snapshot"
@@ -124,7 +135,8 @@ _TOOL_NOTES = {
     ),
     "stop_run": (
         "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
-        "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED"
+        "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED; AGENT_STOP before then is "
+        "rejected unless the run was explicitly initialized with allow_agent_early_stop"
     ),
 }
 
@@ -242,6 +254,21 @@ Append a tool name and `--json '<object>'`. The exact required/optional fields a
 for production CReM generation attempts and reuse an event key only for an idempotent
 retry of the identical request.
 
+Identifier and request discipline:
+
+- `fragment_id`, `membership_row_id`, and `fragment_row_id` are different identifiers.
+  CReM application requires the exact `fragment_row_id` returned or inspected for that
+  operation.
+- A compatible-fragment result is valid only for the exact queried parent SMILES,
+  operation, radius, atom-site IDs, second molecule, and parameters. Never transfer a
+  row ID to another site or parent merely because its fragment looks suitable.
+- CReM frequency constraints use `parameters.min_freq`, not `min_frequency`.
+- Execute independent tool calls separately. Do not join them with `&&`, because one
+  ordinary failed proposal must not prevent the remaining proposals from running.
+- Treat `ChemistryError`, an incompatible fragment/site, an empty query page, and
+  `QUERY_TOO_BROAD` as normal search feedback. Refine the request or choose another
+  parent/site/operation; these do not consume docking budget and are not terminal.
+
 You independently decide parents, atom sites, CReM operations, compatible fragments,
 radii 3--5, operation parameters, multi-step paths, stereoisomers, candidate ranking,
 batch composition, exploration/exploitation, target/pose/ProLIF analyses, hypotheses,
@@ -273,15 +300,64 @@ when an iteration is finalized. Persist reasoning needed to resume; conversation
 memory is not authoritative. Dock initial seeds explicitly before iteration 1. Respect
 the successful-docking budget and fixed docking protocol.
 
-Do not end this {agent_name} turn while the run remains active. If the budget is exhausted,
-finalize the open iteration as appropriate and call `stop_run` with
+For each iteration, create hypotheses owned by that iteration, generate candidate
+tokens, and submit the complete intended candidate batch while the iteration is still
+in its generation phase. Only then call `dock_pending`: the first call requires at
+least one pending molecule and transitions the iteration to `DOCKING`, after which new
+submissions are rejected. An accidental empty call before that transition fails without
+changing phase. Never submit against a hypothesis from another iteration. For link discovery,
+`query_compatible_fragments` accepts `second_smiles` and `replace_ids_2`; a persisted
+link step in `apply_multistep_path` must instead use `second_source_id` naming an
+authoritative molecule included in `source_mol_ids`. Do not put an agent-supplied
+`second_smiles` in a persisted link step.
+
+Use `get_budget_status` as the sole authority for the generated-molecule budget. Seed
+dockings do not count toward `max_successful_dockings`; never subtract seeds or total
+all docked rows manually. The per-iteration batch allowance is a maximum, but normally
+fill it before finishing the iteration. If generation failures leave an iteration
+short, continue with other compatible rows, sites, operations, radii, and parents.
+Finish a short iteration only when a recorded scientific decision justifies observing
+the partial batch; do not do so merely for speed, context pressure, or "time
+constraints". Close every hypothesis tested in the iteration with `SUPPORTED`,
+`REFUTED`, `INCONCLUSIVE`, or `ABANDONED` before finalizing that iteration.
+
+Docking scores are model outputs, not measured binding affinities. Describe score
+differences as preliminary docking evidence. A score difference alone cannot confirm a
+hydrogen bond, steric clash, subpocket occupancy, causal mechanism, or general optimum;
+state those explanations as hypotheses or confounded observations. Pose/interaction
+inspection can support, but does not prove, such claims. Do not infer a general SAR
+from one or two analogues, and do not recommend experimental validation as though
+docking established potency. Derive all final molecule, budget, failure, and diversity
+counts from authoritative tool responses. Verify chemical names against the actual
+SMILES or use the SMILES itself.
+If `get_top100_status` is not evaluable because fewer than `top_n` generated molecules
+exist, treat its diversity fields as interim diagnostics, not as evidence that the
+search is impossible.
+
+Do not end this {agent_name} turn while the run remains active. Treat the configured
+`max_successful_dockings` as the requested completion target, not merely a ceiling:
+ordinary diminishing returns, a current best score, or a well-characterized local
+series do not justify `AGENT_STOP` while `remaining` is positive. Continue exploring
+valid alternatives until the target is reached, no valid actions genuinely remain, or
+an unrecoverable error occurs. If the budget is exhausted, finalize the open iteration
+as appropriate and call `stop_run` with
 `BUDGET_EXHAUSTED`. Specifically, after each docking batch call `get_budget_status`; if
 its `remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`, never `AGENT_STOP`,
 `NO_VALID_ACTIONS`, or `ERROR`. If you decide no useful strategy remains while budget
 still remains, call `stop_run` with
-`NO_VALID_ACTIONS` and a precise, non-global claim. Use `AGENT_STOP` only for your own
-scientific decision and `ERROR` only for a genuine unrecoverable failure. Never call
-`stop_run` merely because a single operation, fragment query, or hypothesis failed.
+`NO_VALID_ACTIONS` and a precise, non-global claim. `NO_VALID_ACTIONS` is a strong claim
+about the complete currently accessible search space, not a convenience stop. Before
+using it you MUST verify that no candidates are pending and document attempts across
+at least five chemically distinct successfully docked parents (or every such parent if
+fewer exist), multiple atom sites, radii 3--5, both grow and mutate where chemically
+applicable, refined compatible-fragment queries, and direct read-only CReM DB row
+selection followed by deterministic application. Failure of guessed combinations,
+low generation efficiency, context usage, elapsed time, or inability to meet an
+aspirational diversity target does not establish `NO_VALID_ACTIONS`. If any untried
+reasonable branch remains, continue the run and adapt the strategy. Use `AGENT_STOP`
+only for your own scientific decision and `ERROR` only for a genuine unrecoverable
+failure. Never call `stop_run` merely because an operation, fragment query, hypothesis,
+or one partially filled iteration failed.
 If docking returns `DockingBackendError` with `retryable: false`, do not repeat the
 identical docking call. Stop the run with `ERROR` and include its incident ID so an
 operator can find the exact service-side failure.

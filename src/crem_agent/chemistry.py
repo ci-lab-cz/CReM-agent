@@ -84,6 +84,29 @@ def select_stereoisomer(value: str | Chem.Mol, selected: str | None = None) -> s
     return canonical_smiles(selected_mol)
 
 
+def select_deterministic_random_stereoisomer(
+    value: str | Chem.Mol, seed: int, limit: int = 256
+) -> tuple[str, dict]:
+    """Select reproducibly from the complete bounded stereoisomer enumeration."""
+    result = stereoisomers(value, limit=limit)
+    if result["truncated"]:
+        raise ChemistryError(
+            f"deterministic random stereoisomer selection exceeds the {limit}-isomer safety limit"
+        )
+    choices = result["stereoisomers"]
+    if not choices:
+        raise ChemistryError("stereoisomer enumeration produced no structures")
+    index = seed % len(choices)
+    selected = choices[index]
+    return selected, {
+        "policy": "DETERMINISTIC_RANDOM",
+        "seed": seed,
+        "selected_index": index,
+        "selected_smiles": selected,
+        "enumerated_count": len(choices),
+    }
+
+
 def murcko_scaffold(mol: Chem.Mol) -> str:
     scaffold = MurckoScaffold.GetScaffoldForMol(Chem.RemoveHs(mol))
     return Chem.MolToSmiles(scaffold, canonical=True, isomericSmiles=True)
