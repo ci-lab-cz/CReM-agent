@@ -12,9 +12,12 @@ from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.isolated import (
     IsolatedRunConfig,
+    ProviderRuntime,
     _PathAliases,
     _run_child,
     _terminate_process_group,
+    discover_provider_runtime,
+    preflight_isolated_provider,
     _verify_analysis_inputs,
     _verify_isolation_manifest,
     build_bwrap_command,
@@ -67,12 +70,13 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     provider_home = sandbox / "provider-home" / "codex"
     provider_home.mkdir(parents=True)
     provider = tmp_path / "codex"
-    provider.write_text("binary")
+    provider.write_bytes(b"\x7fELFbinary")
+    provider_runtime = discover_provider_runtime("codex", provider)
     bwrap = Path("/usr/bin/bwrap")
 
     command = build_bwrap_command(
         config, sandbox, socket_dir / "agent.sock", snapshot, inputs,
-        provider_home, provider, bwrap,
+        provider_home, provider_runtime, bwrap,
     )
     mounts = _mount_pairs(command)
     assert ("--bind", str(sandbox / "work"), "/workspace/work") in mounts
@@ -132,7 +136,7 @@ def test_isolated_manifest_requires_matching_bwrap_provenance(tmp_path):
     expected = {
         "boundary": "filesystem-namespace", "bwrap_path": "/usr/bin/bwrap",
         "bwrap_sha256": "a" * 64, "bwrap_version": "bubblewrap 1.0",
-        "mount_policy_version": 1,
+        "mount_policy_version": 2,
     }
     (metadata / "boundary.json").write_text(json.dumps({
         "isolation_mode": "same-user-bubblewrap", "isolation_metadata": expected,
@@ -187,6 +191,70 @@ def test_bwrap_preflight_reports_disabled_user_namespaces(monkeypatch):
     )
     with pytest.raises(ConfigurationError, match="user namespaces.*namespace denied"):
         preflight_bwrap(Path("/usr/bin/bwrap"))
+
+
+def test_provider_runtime_discovery_preserves_recognized_package_layout(tmp_path):
+    package = tmp_path / "node_modules" / "@openai" / "codex"
+    platform = tmp_path / "node_modules" / "@openai" / "codex-linux-x64"
+    executable = package / "bin" / "codex.js"
+    executable.parent.mkdir(parents=True)
+    platform.mkdir(parents=True)
+    executable.write_text("#!/usr/bin/env node\n")
+    (package / "package.json").write_text(json.dumps({
+        "name": "@openai/codex",
+        "optionalDependencies": {"@openai/codex-linux-x64": "1.0.0"},
+    }))
+    (platform / "package.json").write_text(json.dumps({"name": "@openai/codex-linux-x64"}))
+
+    runtime = discover_provider_runtime("codex", executable)
+
+    assert runtime.mount_source == package
+    assert runtime.mount_target == "/workspace/tool/provider-runtime/node_modules/@openai/codex"
+    assert runtime.sandbox_executable.endswith("/bin/codex.js")
+    assert runtime.kind == "node-package"
+    assert runtime.additional_mounts == ((
+        platform.resolve(),
+        "/workspace/tool/provider-runtime/node_modules/@openai/codex-linux-x64",
+    ),)
+
+
+def test_provider_runtime_discovery_rejects_unknown_wrapper(tmp_path):
+    executable = tmp_path / "codex"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    with pytest.raises(ConfigurationError, match="unrecognized script/wrapper"):
+        discover_provider_runtime("codex", executable)
+
+
+def test_provider_preflight_uses_production_mount_builder(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path)
+    sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
+    for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    provider_home = sandbox / "provider-home" / "codex"
+    provider_home.mkdir(parents=True)
+    runtime = ProviderRuntime(
+        tmp_path / "codex", "/workspace/tool/provider/codex",
+        "/workspace/tool/provider/codex", "native-executable",
+    )
+    calls = []
+
+    def fake_builder(*args, child=None, **kwargs):
+        calls.append((args, child, kwargs))
+        return child or ["production"]
+
+    def fake_run(command, **_kwargs):
+        output = "Logged in using ChatGPT" if "status" in command else ""
+        return SimpleNamespace(returncode=0, stdout=output)
+
+    monkeypatch.setattr("crem_agent.isolated.build_bwrap_command", fake_builder)
+    monkeypatch.setattr("crem_agent.isolated.subprocess.run", fake_run)
+    preflight_isolated_provider(
+        config, sandbox, provider_home, runtime, Path("/usr/bin/bwrap")
+    )
+
+    assert len(calls) == 3
+    assert all(call[0][0] is config for call in calls)
+    assert all(call[0][6] is runtime for call in calls)
 
 
 def test_child_streams_events_and_extracts_pretty_cli_envelope(tmp_path, capsys):
@@ -261,6 +329,28 @@ def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
     with pytest.raises(ConfigurationError, match="preflight failed"):
         run_isolated(config)
     assert not config.workspace_root.exists()
+    assert not config.state_root.exists()
+
+
+def test_provider_sandbox_preflight_fails_before_creating_authoritative_state(
+        tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path)
+    executable = tmp_path / "executable"
+    executable.write_bytes(b"\x7fELFbinary")
+    executable.chmod(0o700)
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: executable)
+    monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda _path: {})
+    monkeypatch.setattr("crem_agent.isolated._prepare_analysis_environment", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated.prepare_provider_home", lambda *_args: None)
+    monkeypatch.setattr(
+        "crem_agent.isolated.preflight_isolated_provider",
+        lambda *_args: (_ for _ in ()).throw(ConfigurationError("provider preflight failed")),
+    )
+
+    with pytest.raises(ConfigurationError, match="provider preflight failed"):
+        run_isolated(config)
+
     assert not config.state_root.exists()
 
 

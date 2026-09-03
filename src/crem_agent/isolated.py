@@ -16,7 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .autonomous import AutonomousConfig
+from .autonomous import (
+    AutonomousConfig,
+    subscription_status_command,
+    validate_subscription_status,
+)
 from .boundary import RunStore, validate_run_id
 from .config import RunConfig
 from .errors import ConfigurationError, StateError
@@ -27,7 +31,7 @@ from .util import file_sha256
 
 
 SANDBOX_ROOT = Path("/workspace")
-ISOLATION_POLICY_VERSION = 1
+ISOLATION_POLICY_VERSION = 2
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
@@ -69,6 +73,128 @@ class IsolatedRunConfig:
                 raise ConfigurationError(
                     f"credential-bearing {name} cannot be exposed to the autonomous sandbox"
                 )
+
+
+@dataclass(frozen=True)
+class ProviderRuntime:
+    mount_source: Path
+    mount_target: str
+    sandbox_executable: str
+    kind: str
+    additional_mounts: tuple[tuple[Path, str], ...] = ()
+
+
+_PROVIDER_PACKAGE_NAMES = {
+    "codex": "@openai/codex",
+    "claude": "@anthropic-ai/claude-code",
+}
+
+
+def _read_package_manifest(root: Path, expected_name: str) -> dict:
+    manifest = root / "package.json"
+    if manifest.is_symlink():
+        raise ConfigurationError(f"provider package manifest is a symlink: {expected_name}")
+    try:
+        metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError(f"provider package manifest is invalid: {expected_name}") from exc
+    if not isinstance(metadata, dict) or metadata.get("name") != expected_name:
+        raise ConfigurationError(f"provider package identity differs: {expected_name}")
+    return metadata
+
+
+def _provider_package_mounts(root: Path, package_name: str) -> tuple[tuple[Path, str], ...]:
+    node_modules = next((parent for parent in root.parents if parent.name == "node_modules"), None)
+    if node_modules is None:
+        raise ConfigurationError("recognized provider package is not installed below node_modules")
+    base_target = Path("/workspace/tool/provider-runtime/node_modules")
+    main_target = base_target / Path(package_name)
+    pending = [(root, main_target, package_name)]
+    mounts: dict[str, Path] = {}
+    while pending:
+        source, target, expected_name = pending.pop()
+        target_text = target.as_posix()
+        source = source.resolve(strict=True)
+        previous = mounts.get(target_text)
+        if previous is not None:
+            if previous != source:
+                raise ConfigurationError("provider dependency layout contains a mount collision")
+            continue
+        if len(mounts) >= 128:
+            raise ConfigurationError("provider runtime dependency closure is unexpectedly large")
+        metadata = _read_package_manifest(source, expected_name)
+        mounts[target_text] = source
+        required_dependencies = metadata.get("dependencies", {})
+        optional_dependencies = metadata.get("optionalDependencies", {})
+        for field in ("dependencies", "optionalDependencies"):
+            values = metadata.get(field, {})
+            if values is not None and not isinstance(values, dict):
+                raise ConfigurationError(f"provider package {field} is invalid: {expected_name}")
+        dependencies = set((required_dependencies or {}).keys())
+        dependencies.update((optional_dependencies or {}).keys())
+        for dependency in sorted(dependencies, reverse=True):
+            if not isinstance(dependency, str) or not dependency:
+                raise ConfigurationError("provider package dependency name is invalid")
+            relative = Path(dependency)
+            if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+                raise ConfigurationError("provider package dependency name contains traversal")
+            nested = source / "node_modules" / relative
+            hoisted = node_modules / relative
+            if (nested / "package.json").is_file():
+                pending.append((nested, target / "node_modules" / relative, dependency))
+            elif (hoisted / "package.json").is_file():
+                pending.append((hoisted, base_target / relative, dependency))
+            elif dependency in (required_dependencies or {}):
+                raise ConfigurationError(f"provider runtime dependency is missing: {dependency}")
+    main = (mounts.pop(main_target.as_posix()), main_target.as_posix())
+    return (main, *((source, target) for target, source in sorted(mounts.items())))
+
+
+def discover_provider_runtime(agent: str, executable: Path) -> ProviderRuntime:
+    """Describe a narrow provider mount, rejecting unknown wrapper layouts."""
+    resolved = executable.resolve(strict=True)
+    try:
+        with resolved.open("rb") as stream:
+            prefix = stream.read(4096)
+    except OSError as exc:
+        raise ConfigurationError(f"could not inspect {agent.title()} CLI runtime") from exc
+    if prefix.startswith(b"\x7fELF"):
+        return ProviderRuntime(
+            resolved, f"/workspace/tool/provider/{agent}",
+            f"/workspace/tool/provider/{agent}", "native-executable",
+        )
+    if not prefix.startswith(b"#!"):
+        raise ConfigurationError(
+            f"{agent.title()} CLI is neither a native executable nor a recognized package wrapper"
+        )
+
+    expected_name = _PROVIDER_PACKAGE_NAMES.get(agent)
+    current = resolved.parent
+    for _depth in range(8):
+        manifest = current / "package.json"
+        if manifest.is_file() and not manifest.is_symlink():
+            try:
+                metadata = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, TypeError) as exc:
+                raise ConfigurationError(f"{agent.title()} package manifest is invalid") from exc
+            if metadata.get("name") == expected_name:
+                root = current.resolve(strict=True)
+                if root in {Path("/"), Path.home().resolve(), Path(sys.prefix).resolve()}:
+                    raise ConfigurationError(f"refusing broad {agent.title()} runtime mount")
+                relative = resolved.relative_to(root)
+                mounts = _provider_package_mounts(root, expected_name)
+                target = f"/workspace/tool/provider-runtime/node_modules/{expected_name}"
+                return ProviderRuntime(
+                    mounts[0][0], mounts[0][1], f"{target}/{relative.as_posix()}",
+                    "node-package", mounts[1:],
+                )
+        parent = current.parent
+        if parent == current or current == Path.home():
+            break
+        current = parent
+    raise ConfigurationError(
+        f"{agent.title()} CLI uses an unrecognized script/wrapper layout; refusing a broad runtime mount"
+    )
 
 
 def _regular_executable(configured: Path | None, name: str) -> Path:
@@ -460,7 +586,8 @@ def _write_runtime_identity(runtime: Path) -> None:
 
 def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: Path,
                         snapshot: Path, inputs: Path, provider_home: Path,
-                        provider_executable: Path, bwrap: Path) -> list[str]:
+                        provider_runtime: ProviderRuntime, bwrap: Path,
+                        child: list[str] | None = None) -> list[str]:
     tool_prefix = Path(sys.prefix).resolve(strict=True)
     source_root = _source_import_root().resolve(strict=True)
     command = [
@@ -469,8 +596,23 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         "--cap-drop", "ALL",
         "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm",
         "--dir", "/workspace", "--dir", "/workspace/tool", "--dir", "/workspace/tool/provider",
-        "--dir", "/workspace/crem-db",
+        "--dir", "/workspace/tool/provider-runtime", "--dir", "/workspace/crem-db",
     ]
+    provider_mounts = (
+        (provider_runtime.mount_source, provider_runtime.mount_target),
+        *provider_runtime.additional_mounts,
+    )
+    provider_directories = set()
+    provider_runtime_root = Path("/workspace/tool/provider-runtime")
+    for _source, target in provider_mounts:
+        parent = Path(target).parent
+        if parent != provider_runtime_root and provider_runtime_root not in parent.parents:
+            continue
+        while parent != provider_runtime_root:
+            provider_directories.add(parent.as_posix())
+            parent = parent.parent
+    for directory in sorted(provider_directories, key=lambda value: (value.count("/"), value)):
+        command.extend(("--dir", directory))
     for system_path in ("/usr", "/bin", "/lib", "/lib64"):
         if Path(system_path).exists():
             command.extend(("--ro-bind", system_path, system_path))
@@ -496,7 +638,6 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         "--ro-bind", str(tool_prefix), "/workspace/tool/env",
         "--ro-bind", str(source_root), "/workspace/tool/python",
         "--ro-bind", str(sandbox / "tool-bin"), "/workspace/tool/bin",
-        "--ro-bind", str(provider_executable), f"/workspace/tool/provider/{config.agent}",
         "--ro-bind", str(socket_path.parent), "/workspace/service",
         "--setenv", "HOME", "/workspace/home",
         "--setenv", "PATH", "/workspace/analysis-env/bin:/workspace/tool/bin:/workspace/tool/provider:/usr/bin:/bin",
@@ -509,23 +650,31 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         "--setenv", "XDG_STATE_HOME", "/workspace/home/.local/state",
         "--setenv", "CREM_AGENT_FILESYSTEM_ISOLATED", "1",
     ))
+    for source, target in provider_mounts:
+        command.extend(("--ro-bind", str(source), target))
     if config.agent == "codex":
         command.extend(("--setenv", "CODEX_HOME", "/workspace/home/.codex"))
     else:
         command.extend(("--setenv", "CLAUDE_CONFIG_DIR", "/workspace/home/.claude"))
+    if provider_runtime.sandbox_executable != f"/workspace/tool/provider/{config.agent}":
+        command.extend((
+            "--symlink", provider_runtime.sandbox_executable,
+            f"/workspace/tool/provider/{config.agent}",
+        ))
     for name in ("LANG", "LANGUAGE", "LC_ALL", *_PROXY_ENV_NAMES):
         if value := os.environ.get(name):
             command.extend(("--setenv", name, value))
-    child = [
-        "/workspace/tool/env/bin/python", "-m", "crem_agent.cli", "run",
-        "--run", config.run_id, "--socket", "/workspace/service/agent.sock",
-        "--agent", config.agent, "--model", config.model,
-        "--workspace", "/workspace/work", "--analysis-prefix", "/workspace/analysis-env",
-        "--max-agent-turns", str(config.max_agent_turns),
-        "--max-stalled-turns", str(config.max_stalled_turns),
-    ]
-    if config.effort:
-        child.extend(("--effort", config.effort))
+    if child is None:
+        child = [
+            "/workspace/tool/env/bin/python", "-m", "crem_agent.cli", "run",
+            "--run", config.run_id, "--socket", "/workspace/service/agent.sock",
+            "--agent", config.agent, "--model", config.model,
+            "--workspace", "/workspace/work", "--analysis-prefix", "/workspace/analysis-env",
+            "--max-agent-turns", str(config.max_agent_turns),
+            "--max-stalled-turns", str(config.max_stalled_turns),
+        ]
+        if config.effort:
+            child.extend(("--effort", config.effort))
     command.extend(("--chdir", "/workspace/work", "--", *child))
     return command
 
@@ -585,15 +734,96 @@ def _run_child(command: list[str]) -> tuple[int, dict | None]:
     return status, result
 
 
+def _run_sandbox_preflight_command(command: list[str], purpose: str) -> subprocess.CompletedProcess:
+    try:
+        completed = subprocess.run(
+            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigurationError(f"isolated {purpose} preflight could not run") from exc
+    if completed.returncode != 0:
+        raise ConfigurationError(f"isolated {purpose} preflight failed")
+    return completed
+
+
+def preflight_isolated_provider(config: IsolatedRunConfig, sandbox: Path,
+                                provider_home: Path, provider_runtime: ProviderRuntime,
+                                bwrap: Path) -> None:
+    """Exercise the production mount policy before any authoritative run exists."""
+    temporary = _reset_private_directory(sandbox / "preflight")
+    try:
+        inputs = _ensure_directory(temporary / "inputs")
+        socket_directory = _ensure_directory(temporary / "service")
+        socket_path = socket_directory / "agent.sock"
+        socket_path.touch(mode=0o600)
+        snapshot = temporary / "run.sqlite3"
+        with sqlite3.connect(snapshot) as connection:
+            connection.execute("CREATE TABLE preflight(value INTEGER)")
+
+        hidden_paths = [str(config.run_config.crem_db.resolve(strict=True).parent), str(Path.home())]
+        assertions = """
+import os
+import pathlib
+import sys
+
+probe = pathlib.Path('/workspace/work/.crem-agent-preflight')
+probe.write_text('ok', encoding='utf-8')
+probe.unlink()
+for path in ('/workspace/run.sqlite3', '/workspace/crem-db/v2.db'):
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND)
+    except OSError:
+        pass
+    else:
+        os.close(descriptor)
+        raise SystemExit(f'protected file is writable: {path}')
+try:
+    descriptor = os.open('/workspace/inputs/forbidden', os.O_WRONLY | os.O_CREAT, 0o600)
+except OSError:
+    pass
+else:
+    os.close(descriptor)
+    raise SystemExit('protected input directory is writable')
+for path in sys.argv[1:]:
+    if path and pathlib.Path(path).exists():
+        raise SystemExit('unintended host path is visible')
+"""
+        base = (config, sandbox, socket_path, snapshot, inputs, provider_home,
+                provider_runtime, bwrap)
+        _run_sandbox_preflight_command(
+            build_bwrap_command(
+                *base,
+                child=["/workspace/tool/env/bin/python", "-c", assertions, *hidden_paths],
+            ),
+            "filesystem-isolation",
+        )
+        provider_command = f"/workspace/tool/provider/{config.agent}"
+        _run_sandbox_preflight_command(
+            build_bwrap_command(*base, child=[provider_command, "--version"]),
+            f"{config.agent}-runtime",
+        )
+        auth = _run_sandbox_preflight_command(
+            build_bwrap_command(
+                *base, child=subscription_status_command(config.agent, provider_command)
+            ),
+            f"{config.agent}-authentication",
+        )
+        validate_subscription_status(config.agent, auth.returncode, auth.stdout or "")
+    finally:
+        if temporary.is_dir() and not temporary.is_symlink():
+            shutil.rmtree(temporary)
+
+
 def run_isolated(config: IsolatedRunConfig) -> dict:
     config.validate()
     bwrap = _regular_executable(config.bwrap_executable, "bwrap")
     provider = _regular_executable(None, config.agent)
     preflight_bwrap(bwrap)
     bwrap_provenance = _bwrap_provenance(bwrap)
+    provider_runtime = discover_provider_runtime(config.agent, provider)
 
     workspace_root = _ensure_directory(config.workspace_root)
-    state_root = _ensure_directory(config.state_root)
     sandbox = _ensure_directory(workspace_root / f"crem-agent-{config.run_id}")
     for name in (
         "work", "state", "tool-bin", "analysis-env", "provider-home", "runtime",
@@ -605,7 +835,9 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     _write_runtime_identity(sandbox / "runtime")
     provider_home = sandbox / "provider-home" / config.agent
     prepare_provider_home(config.agent, provider_home)
+    preflight_isolated_provider(config, sandbox, provider_home, provider_runtime, bwrap)
 
+    state_root = _ensure_directory(config.state_root)
     store = RunStore(
         state_root, state_root / ".exports", administrator_input_uids={os.getuid()},
         strict_external_inputs=False,
@@ -649,7 +881,8 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         started = True
         _wait_for_service(socket_path, config.run_id, process)
         command = build_bwrap_command(
-            config, sandbox, socket_path, snapshot, inputs, provider_home, provider, bwrap
+            config, sandbox, socket_path, snapshot, inputs, provider_home,
+            provider_runtime, bwrap,
         )
         exit_code, result = _run_child(command)
         if exit_code != 0:

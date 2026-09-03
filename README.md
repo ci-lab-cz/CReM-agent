@@ -73,7 +73,8 @@ crem-agent isolated-run \
 `--workspace` is an alias of `--workspace-root`. If `--state-root` is omitted while a
 docking config is supplied, it defaults to `service-runs/` beside that config. Add
 other intended target resources with repeatable
-`--input logical/name=/host/path`. The tool preflights isolation, atomically initializes
+`--input logical/name=/host/path`. The tool preflights isolation and the selected
+provider runtime/authentication inside the real mount policy, then atomically initializes
 or resumes the run, archives small inputs, creates a consistent read-only SQLite
 snapshot, creates a private analysis environment, starts a job-local socket service,
 launches the selected subscription client inside Bubblewrap, and cleans up the service.
@@ -81,6 +82,11 @@ Provider-local session state is retained for resume, while host credentials are 
 through symlink-safe directory descriptors. The analysis snapshot is refreshed only
 after tools that can mutate authoritative state; a failed refresh produces an explicit
 stale snapshot warning without changing the mutation's successful result.
+
+The provider runtime is mounted read-only as either a native executable or a recognized
+official package root with its layout preserved. Unknown wrappers fail before run
+initialization; the launcher never compensates by mounting a whole home, Conda
+environment, or project tree.
 
 Inside the namespace only `/workspace/work` and the private analysis/home/tmp areas are
 writable. The run snapshot, exact CReM DB, and archived scientific inputs are mounted

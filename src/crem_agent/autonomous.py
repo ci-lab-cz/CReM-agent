@@ -40,6 +40,40 @@ _SENSITIVE_TEXT = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
 )
 _SENSITIVE_FIELDS = frozenset({"authorization", "credential", "api_key", "access_token", "refresh_token"})
+
+
+def subscription_status_command(agent: str, executable: str | Path) -> list[str]:
+    """Return the non-interactive subscription-status command for one provider."""
+    if agent == "codex":
+        return [str(executable), "login", "status"]
+    if agent == "claude":
+        return [str(executable), "auth", "status", "--json"]
+    raise ConfigurationError(f"unsupported autonomous agent provider: {agent}")
+
+
+def validate_subscription_status(agent: str, returncode: int, output: str) -> None:
+    """Validate provider status output without disclosing authentication material."""
+    if agent == "codex":
+        if returncode != 0 or "Logged in using ChatGPT" not in output:
+            raise ConfigurationError(
+                "Codex CLI must be logged in through ChatGPT subscription authentication"
+            )
+        return
+    if agent != "claude":
+        raise ConfigurationError(f"unsupported autonomous agent provider: {agent}")
+    try:
+        status = json.loads(output or "{}")
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError("could not verify Claude subscription authentication") from exc
+    if not isinstance(status, dict) or returncode != 0 or not status.get("loggedIn"):
+        raise ConfigurationError("Claude CLI is not logged in")
+    if (status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty"
+            or not status.get("subscriptionType")):
+        raise ConfigurationError(
+            "Claude CLI must be logged in through a Claude.ai subscription, not API or cloud-provider auth"
+        )
+
+
 _TOOL_NOTES = {
     "select_crem_seeds": (
         "selections must contain exactly the missing seed count; each item has fragment_id, rationale, "
@@ -346,40 +380,24 @@ class AutonomousRunner:
         self.environment = _child_environment(config.analysis_prefix.resolve())
 
     def _preflight_subscription(self) -> None:
-        if self.config.agent == "claude":
-            self._preflight_claude_subscription()
-            return
         try:
             completed = subprocess.run(
-                [str(self.agent_executable), "login", "status"], env=self.environment,
+                subscription_status_command(self.config.agent, self.agent_executable),
+                env=self.environment,
                 cwd=self.workspace, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, timeout=30, check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise ConfigurationError("could not verify Codex subscription authentication") from exc
-        status = completed.stdout or ""
-        if completed.returncode != 0 or "Logged in using ChatGPT" not in status:
             raise ConfigurationError(
-                "Codex CLI must be logged in through ChatGPT subscription authentication"
-            )
+                f"could not verify {self.config.agent.title()} subscription authentication"
+            ) from exc
+        validate_subscription_status(
+            self.config.agent, completed.returncode, completed.stdout or ""
+        )
 
     def _preflight_claude_subscription(self) -> None:
-        try:
-            completed = subprocess.run(
-                [str(self.agent_executable), "auth", "status", "--json"], env=self.environment,
-                cwd=self.workspace, text=True, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, timeout=30, check=False,
-            )
-            status = json.loads(completed.stdout or "{}")
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, TypeError) as exc:
-            raise ConfigurationError("could not verify Claude subscription authentication") from exc
-        if not isinstance(status, dict) or completed.returncode != 0 or not status.get("loggedIn"):
-            raise ConfigurationError("Claude CLI is not logged in")
-        if (status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty"
-                or not status.get("subscriptionType")):
-            raise ConfigurationError(
-                "Claude CLI must be logged in through a Claude.ai subscription, not API or cloud-provider auth"
-            )
+        # Compatibility for direct callers of the former provider-specific helper.
+        self._preflight_subscription()
 
     def _call_prefix(self) -> str:
         if self.db_path is not None:

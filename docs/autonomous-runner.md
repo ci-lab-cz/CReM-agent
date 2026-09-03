@@ -8,11 +8,14 @@ detection. The tool creates `crem-agent-<run-id>/` below that directory and mana
 `work`, private home, temporary area, analysis environment, run snapshot, and socket.
 Persistent authoritative state is kept separately under `--state-root/<run-id>/`.
 
-The order is deliberate: validate arguments and run a real Bubblewrap/user-namespace
-preflight first, then initialize/resume authoritative state, create a SQLite backup,
-start a job-local service outside Bubblewrap, and finally launch Codex or Claude inside
-the namespace. A failed preflight therefore cannot leave a new run behind. Service and
-socket cleanup runs even after interruption or an abnormal agent exit.
+The order is deliberate: validate arguments, run a Bubblewrap/user-namespace preflight,
+discover a narrowly mountable provider runtime, and exercise that provider's version
+and subscription status inside the production mount policy first. Only then does the
+tool initialize/resume authoritative state, create a SQLite backup, start a job-local
+service outside Bubblewrap, and launch Codex or Claude. The provider preflight uses
+disposable placeholder inputs, snapshot, and socket resources with the same mount
+builder as the real launch. A failed preflight therefore cannot leave a new run behind.
+Service and socket cleanup runs even after interruption or an abnormal agent exit.
 
 The namespace exposes these logical paths:
 
@@ -50,6 +53,12 @@ there so Codex or Claude can resume its local conversation. Credential replaceme
 verified directory descriptors and never follows agent-created destination symlinks.
 The model process can necessarily read credentials required by its own client. No API
 credential is persisted in authoritative metadata, generated contracts, or event logs.
+
+Native provider executables are mounted as one read-only file. A recognized official
+Node package wrapper is mounted at its package root, preserving its relative layout.
+Unknown script/wrapper layouts are rejected rather than exposing a broad package,
+environment, project, or home directory. The in-namespace runtime and authentication
+checks are decisive and fail closed without a local-development fallback.
 
 The authoritative boundary manifest distinguishes this mode as
 `same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported
