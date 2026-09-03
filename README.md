@@ -217,7 +217,7 @@ crem-agent initialize_run \
   --docking-config config.yml \
   --receptor receptor.pdbqt \
   --protonation /home/nikonena/projects/gencrem/molgpka.sif \
-  --compatible-query-timeout-seconds 120 \
+  --compatible-query-timeout-seconds 360 \
   --compatible-query-memory-mb 8192 \
   --seed 42
 

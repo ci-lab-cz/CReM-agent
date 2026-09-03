@@ -39,7 +39,7 @@ class RunConfig:
     n_seeds: int = 10
     ncpu: int = field(default_factory=lambda: len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
     max_path_steps: int | None = None
-    compatible_query_timeout_seconds: float = 120.0
+    compatible_query_timeout_seconds: float = 360.0
     compatible_query_memory_mb: int = 8192
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"

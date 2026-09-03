@@ -60,7 +60,7 @@ readable by the service identity. It contains `RunConfig` fields except
   "seed": 42,
   "max_successful_dockings": 1000,
   "max_dock_batch": 20,
-  "compatible_query_timeout_seconds": 120,
+  "compatible_query_timeout_seconds": 360,
   "compatible_query_memory_mb": 8192
 }
 ```

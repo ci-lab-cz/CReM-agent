@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--min-top-scaffolds", type=int, default=50)
     init.add_argument("--max-ringless-fraction", type=float, default=0.10)
     init.add_argument("--ncpu", type=int)
-    init.add_argument("--compatible-query-timeout-seconds", type=float, default=120.0)
+    init.add_argument("--compatible-query-timeout-seconds", type=float, default=360.0)
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     init.add_argument("--input-seeds", type=Path)
     run = sub.add_parser("run", help="start or resume a subscription-authenticated Codex/Claude policy")
@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--min-top-scaffolds", type=int, default=50)
     isolated.add_argument("--max-ringless-fraction", type=float, default=0.10)
     isolated.add_argument("--ncpu", type=int)
-    isolated.add_argument("--compatible-query-timeout-seconds", type=float, default=120.0)
+    isolated.add_argument("--compatible-query-timeout-seconds", type=float, default=360.0)
     isolated.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     isolated.add_argument("--input-seeds", type=Path)
     isolated.add_argument(

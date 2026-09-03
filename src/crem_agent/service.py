@@ -431,7 +431,7 @@ class AgentService:
         self.crem = CReMDatabase(
             self.metadata["crem_db_path"], self.metadata["crem_set"],
             self.metadata["radius_min"], self.metadata["radius_max"],
-            stored_config.get("compatible_query_timeout_seconds", 120.0),
+            stored_config.get("compatible_query_timeout_seconds", 360.0),
             stored_config.get("compatible_query_memory_mb", 8192),
         )
 

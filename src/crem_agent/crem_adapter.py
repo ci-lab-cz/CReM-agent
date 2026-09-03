@@ -106,7 +106,7 @@ def _quote_identifier(value: str) -> str:
 
 class CReMDatabase:
     def __init__(self, path: Path | str, fragment_set: str, radius_min: int = 3, radius_max: int = 5,
-                 compatible_query_timeout_seconds: float = 120.0,
+                 compatible_query_timeout_seconds: float = 360.0,
                  compatible_query_memory_mb: int = 8192):
         self.path = Path(path).resolve()
         self.fragment_set = fragment_set

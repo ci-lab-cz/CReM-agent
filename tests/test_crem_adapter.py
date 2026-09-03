@@ -74,7 +74,7 @@ def test_inspect_reports_every_allowed_radius(cremdb):
     result = cremdb.inspect()
     assert result["allowed_radii"] == [3, 4, 5]
     assert result["database_access"] == "READ_ONLY_EXTERNAL_PINNED"
-    assert result["compatible_query_limits"] == {"timeout_seconds": 120.0, "memory_mb": 8192}
+    assert result["compatible_query_limits"] == {"timeout_seconds": 360.0, "memory_mb": 8192}
 
 
 def test_multistep_intermediate_may_violate_limits(monkeypatch, cremdb):
