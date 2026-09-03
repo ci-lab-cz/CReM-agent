@@ -1,5 +1,55 @@
 # Autonomous Codex/Claude runner
 
+## Automatic Bubblewrap mode
+
+`crem-agent isolated-run` is the complete same-user lifecycle command. It accepts an
+ordinary user-supplied `--workspace-root`; there is no PBS dependency or scheduler
+detection. The tool creates `crem-agent-<run-id>/` below that directory and manages its
+`work`, private home, temporary area, analysis environment, run snapshot, and socket.
+Persistent authoritative state is kept separately under `--state-root/<run-id>/`.
+
+The order is deliberate: validate arguments and run a real Bubblewrap/user-namespace
+preflight first, then initialize/resume authoritative state, create a SQLite backup,
+start a job-local service outside Bubblewrap, and finally launch Codex or Claude inside
+the namespace. A failed preflight therefore cannot leave a new run behind. Service and
+socket cleanup runs even after interruption or an abnormal agent exit.
+
+The namespace exposes these logical paths:
+
+```text
+/workspace/work                 writable analysis workspace and current directory
+/workspace/analysis-env         writable private Python environment
+/workspace/home                 writable selected-provider private home
+/workspace/run.sqlite3          read-only, automatically refreshed SQLite snapshot
+/workspace/crem-db/v2.db        exact selected CReM DB, read-only
+/workspace/inputs               archived experiment inputs, read-only
+/workspace/service/agent.sock   typed authoritative service
+/workspace/tool                 read-only client/runtime material
+/tmp                            private temporary filesystem
+```
+
+The snapshot is refreshed after successful typed calls, including read calls such as
+`inspect_run_state`. It is suitable for arbitrary SQL analysis but is not authoritative.
+The live database is not mounted. Docking still uses its frozen service-side protocol;
+files copied or modified under `work/` cannot replace its inputs.
+
+Only exact experiment resources are mounted. In particular, the launcher does not mount
+the user's normal home, a project/target parent directory, neighboring runs, host
+`/tmp`, broad `/run`, container/service-manager sockets, D-Bus, or SSH-agent sockets.
+Network is not isolated, because subscription clients and optional analysis package
+installation require it. This is a filesystem/provenance boundary, not network
+containment or hostile multi-tenant isolation.
+
+For authentication, the launcher copies only the selected provider's required
+subscription file(s) into that provider's private sandbox home. It never mounts both
+provider directories or the full host home. The client may update its private copy, and
+the model process can necessarily read credentials required by its own client. No API
+credential is persisted in authoritative metadata, generated contracts, or event logs.
+
+Bubblewrap must be installed as part of the deployed Linux/Conda environment. If the
+binary is missing or unprivileged user namespaces are disabled, `isolated-run` returns a
+structured error before initialization and does not fall back to direct database mode.
+
 `crem-agent run` turns the deterministic tool repository into a one-command autonomous
 search process after an administrator has atomically initialized the target-specific
 run. The identity split is intentional:

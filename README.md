@@ -2,7 +2,7 @@
 
 This standalone repository combines a subscription-authenticated autonomous Codex/Claude launcher with an isolated deterministic scientific tool layer. The selected agent is the molecular-search policy. Deterministic code does not choose parents, sites, operations, fragments, ranking methods, or exploration/exploitation strategies.
 
-The agent must be run through the user's interactive Codex/Claude subscription session. This repository does not call hosted LLM APIs, use OpenAI/Anthropic SDKs, accept or read API tokens/keys, or require an API billing account. Subscription authentication stays entirely outside the repository and its run databases.
+The agent must be run through the user's interactive Codex/Claude subscription session. This repository does not call hosted LLM APIs, use OpenAI/Anthropic SDKs, accept API-key options, or require an API billing account. Subscription authentication is never stored in run databases; isolated execution copies only the selected client's required subscription state into its private sandbox home.
 
 ## Pinned scientific stack
 
@@ -24,6 +24,11 @@ python -m pip install -e '.[test,docking,analysis]'
 
 The analysis extra intentionally tracks ProLIF `master` per the experiment requirement. Inspect `run_metadata.dependency_versions_json` for its exact resolved commit. Docking executables and licensed/containerized protonation backends remain backend-specific external requirements.
 
+Automatic same-user filesystem isolation additionally requires Linux Bubblewrap. Install
+the `bubblewrap` package in the deployed OS/Conda environment; `isolated-run` locates it
+and performs a real unprivileged-user-namespace preflight before creating run state. It
+never silently falls back if Bubblewrap or kernel support is unavailable.
+
 In isolated production, the autonomous agent installs additional scientific packages only in its writable analysis environment. The pinned service environment is administrator-owned and immutable. In non-isolated development it may install into `crem-agent` when needed, but must avoid changing the pinned stack during an active run and explicitly record whether a snapshot describes the service or analysis environment.
 
 ## Production isolated service
@@ -44,6 +49,46 @@ provisioning, administrator-only run initialization, custom artifacts/analysis,
 systemd hardening, and two-user validation.
 
 ## Autonomous run
+
+For a local machine or batch node without `sudo`, the preferred one-command entry point
+is `isolated-run`. `--workspace-root` is any user-provided directory; it is not tied to
+PBS and may be local scratch, a cluster job filesystem, or another writable location:
+
+```bash
+crem-agent isolated-run \
+  --run lta4h-r0 \
+  --workspace-root /path/to/disposable-work \
+  --state-root /path/to/LTA4H-P09960/service-runs \
+  --crem-db /path/to/v2.db \
+  --backend qvina \
+  --docking-config /path/to/LTA4H-P09960/config_qvina.yml \
+  --receptor /path/to/LTA4H-P09960/receptor.pdbqt \
+  --agent codex \
+  --model gpt-5.4-mini \
+  --effort low \
+  --max-successful-dockings 50 \
+  --max-dock-batch 10
+```
+
+`--workspace` is an alias of `--workspace-root`. If `--state-root` is omitted while a
+docking config is supplied, it defaults to `service-runs/` beside that config. Add
+other intended target resources with repeatable
+`--input logical/name=/host/path`. The tool preflights isolation, atomically initializes
+or resumes the run, archives small inputs, creates a consistent read-only SQLite
+snapshot, creates a private analysis environment, starts a job-local socket service,
+launches the selected subscription client inside Bubblewrap, and cleans up the service.
+
+Inside the namespace only `/workspace/work` and the private analysis/home/tmp areas are
+writable. The run snapshot, exact CReM DB, and archived scientific inputs are mounted
+read-only. The authoritative DB and deterministic docking process remain outside the
+namespace; only typed socket calls can mutate them. The normal home, parent project
+tree, neighboring targets/runs, broad `/run`, and host `/tmp` are not mounted. Network
+access remains available. Only the selected provider's minimum subscription state is
+copied into its private sandbox home; the model process can necessarily read the
+credentials its own client needs, but the other provider and full home are not exposed.
+
+The older two-identity service deployment below remains the strongest administrative
+boundary and is appropriate where those identities are available.
 
 Run initialization remains an administrator operation because the search-agent Unix
 identity must not choose or write authoritative paths/protocol files. Set `agent_model`
@@ -98,9 +143,8 @@ authoritative state progress; change this liveness guard with `--max-stalled-tur
 `--max-agent-turns 0` (the default) means continue until terminal.
 
 See [autonomous runner details](docs/autonomous-runner.md) for lifecycle and failure
-semantics. The administrator initialization and autonomous search invocation are
-intentionally separate identities; combining them into one unprivileged command would
-break the OS-level provenance boundary.
+semantics. The two-identity deployment and Bubblewrap same-user deployment are distinct
+supported isolation modes; neither silently degrades to `--local-dev`.
 
 ## Non-isolated development mode
 

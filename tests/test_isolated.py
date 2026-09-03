@@ -1,0 +1,260 @@
+import json
+import os
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from crem_agent.cli import main as cli_main
+from crem_agent.config import RunConfig
+from crem_agent.errors import ConfigurationError
+from crem_agent.isolated import (
+    IsolatedRunConfig,
+    _PathAliases,
+    _run_child,
+    _verify_analysis_inputs,
+    build_bwrap_command,
+    preflight_bwrap,
+    prepare_provider_home,
+    refresh_snapshot,
+    run_isolated,
+)
+from crem_agent.server import AgentRPCServer
+
+
+def _isolated_config(tmp_path, *, agent="codex"):
+    crem = tmp_path / "v2.db"
+    crem.touch()
+    return IsolatedRunConfig(
+        run_id="target-r0",
+        workspace_root=tmp_path / "scratch",
+        state_root=tmp_path / "persistent" / "service-runs",
+        run_config=RunConfig(
+            output_db=tmp_path / "ignored.sqlite",
+            crem_db=crem,
+            agent_provider=agent,
+            agent_model="test-model",
+        ),
+        agent=agent,
+        model="test-model",
+    )
+
+
+def _mount_pairs(command):
+    pairs = []
+    for index, value in enumerate(command[:-2]):
+        if value in {"--bind", "--ro-bind"}:
+            pairs.append((value, command[index + 1], command[index + 2]))
+    return pairs
+
+
+def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
+    config = _isolated_config(tmp_path)
+    sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
+    for name in ("work", "tmp", "analysis-env", "tool-bin"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    snapshot = sandbox / "state" / "run.sqlite3"
+    snapshot.parent.mkdir()
+    snapshot.touch()
+    inputs = tmp_path / "persistent" / "service-runs" / "target-r0" / "inputs"
+    inputs.mkdir(parents=True)
+    socket_dir = sandbox / "service-host"
+    socket_dir.mkdir()
+    provider_home = sandbox / "provider-home" / "codex"
+    provider_home.mkdir(parents=True)
+    provider = tmp_path / "codex"
+    provider.write_text("binary")
+    bwrap = Path("/usr/bin/bwrap")
+
+    command = build_bwrap_command(
+        config, sandbox, socket_dir / "agent.sock", snapshot, inputs,
+        provider_home, provider, bwrap,
+    )
+    mounts = _mount_pairs(command)
+    assert ("--bind", str(sandbox / "work"), "/workspace/work") in mounts
+    assert ("--ro-bind", str(snapshot), "/workspace/run.sqlite3") in mounts
+    assert ("--ro-bind", str(config.run_config.crem_db.resolve()), "/workspace/crem-db/v2.db") in mounts
+    assert ("--ro-bind", str(inputs), "/workspace/inputs") in mounts
+    assert ("--ro-bind", str(socket_dir), "/workspace/service") in mounts
+    assert ("--bind", str(provider_home), "/workspace/home") in mounts
+    assert not any(source == str(Path.home()) for _kind, source, _target in mounts)
+    assert not any(source == str(tmp_path) for _kind, source, _target in mounts)
+    assert "--unshare-user" in command and "--cap-drop" in command
+    assert "CREM_AGENT_FILESYSTEM_ISOLATED" in command
+    assert command[-2:] != [] and "/workspace/work" in command
+
+
+def test_snapshot_backup_includes_committed_wal_state(tmp_path):
+    authoritative = tmp_path / "authoritative.sqlite"
+    connection = sqlite3.connect(authoritative)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("CREATE TABLE values_table(value TEXT)")
+    connection.execute("INSERT INTO values_table VALUES ('current')")
+    connection.commit()
+
+    snapshot = tmp_path / "snapshot.sqlite"
+    refresh_snapshot(authoritative, snapshot)
+    with sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True) as copied:
+        assert copied.execute("SELECT value FROM values_table").fetchone()[0] == "current"
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            copied.execute("INSERT INTO values_table VALUES ('forbidden')")
+    connection.close()
+
+
+def test_archived_analysis_inputs_are_hash_verified(tmp_path):
+    from crem_agent.util import file_sha256
+
+    run = tmp_path / "run"
+    archived = run / "inputs" / "analysis" / "reference" / "ligand.sdf"
+    archived.parent.mkdir(parents=True)
+    archived.write_text("molecule")
+    metadata = run / "metadata"
+    metadata.mkdir()
+    (metadata / "boundary.json").write_text(json.dumps({
+        "analysis_inputs": [{
+            "logical_name": "reference/ligand.sdf",
+            "sha256": file_sha256(archived),
+        }],
+    }))
+    _verify_analysis_inputs(run)
+    archived.write_text("changed")
+    with pytest.raises(ConfigurationError, match="differs from initialization"):
+        _verify_analysis_inputs(run)
+
+
+def test_provider_home_copies_only_selected_provider_state(tmp_path, monkeypatch):
+    host_home = tmp_path / "host-home"
+    (host_home / ".codex").mkdir(parents=True)
+    (host_home / ".codex" / "auth.json").write_text('{"token":"secret"}')
+    (host_home / ".claude").mkdir()
+    (host_home / ".claude" / ".credentials.json").write_text('{"token":"other"}')
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+
+    destination = tmp_path / "sandbox-home"
+    prepare_provider_home("codex", destination)
+
+    assert (destination / ".codex" / "auth.json").is_file()
+    assert not (destination / ".claude").exists()
+    assert not (destination / ".codex" / "config.toml").exists()
+
+
+def test_bwrap_preflight_reports_disabled_user_namespaces(monkeypatch):
+    monkeypatch.setattr(
+        "crem_agent.isolated.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout="", stderr="namespace denied"),
+    )
+    with pytest.raises(ConfigurationError, match="user namespaces.*namespace denied"):
+        preflight_bwrap(Path("/usr/bin/bwrap"))
+
+
+def test_child_streams_events_and_extracts_pretty_cli_envelope(tmp_path, capsys):
+    command = [
+        "/bin/sh", "-c",
+        "printf '%s\\n' '{\"type\":\"event\"}' '{' '  \"ok\": true,' "
+        "'  \"result\": {\"status\": \"terminal\"}' '}'",
+    ]
+    status, result = _run_child(command)
+    assert status == 0 and result == {"status": "terminal"}
+    assert capsys.readouterr().out.strip() == '{"type":"event"}'
+
+
+def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path)
+    executable = tmp_path / "executable"
+    executable.write_text("x")
+    executable.chmod(0o700)
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: executable)
+    monkeypatch.setattr(
+        "crem_agent.isolated.preflight_bwrap",
+        lambda _path: (_ for _ in ()).throw(ConfigurationError("preflight failed")),
+    )
+    with pytest.raises(ConfigurationError, match="preflight failed"):
+        run_isolated(config)
+    assert not config.workspace_root.exists()
+    assert not config.state_root.exists()
+
+
+def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypatch, capsys):
+    crem = tmp_path / "v2.db"
+    crem.touch()
+    docking = tmp_path / "target" / "config.yml"
+    docking.parent.mkdir()
+    docking.write_text("{}")
+    observed = {}
+
+    def fake_run(config):
+        observed["config"] = config
+        return {"status": "completed"}
+
+    monkeypatch.setattr("crem_agent.cli.run_isolated", fake_run)
+    status = cli_main([
+        "isolated-run", "--run", "r0", "--workspace", str(tmp_path / "local-scratch"),
+        "--crem-db", str(crem), "--docking-config", str(docking),
+        "--agent", "claude", "--model", "sonnet", "--effort", "low",
+        "--input", f"reference/ligand.sdf={crem}",
+    ])
+    assert status == 0
+    config = observed["config"]
+    assert config.workspace_root == tmp_path / "local-scratch"
+    assert config.state_root == docking.parent.resolve() / "service-runs"
+    assert config.scientific_inputs == {"reference/ligand.sdf": crem}
+    assert config.agent == "claude" and config.effort == "low"
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_server_hook_and_path_aliases_apply_to_success_and_known_error(tmp_path):
+    class Store:
+        def db_path(self, _run_id):
+            return tmp_path / "run.sqlite"
+
+    calls = []
+    service = SimpleNamespace(metadata={"tool_source_sha256": "UNKNOWN"})
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", Store(), service_factory=lambda _path: service,
+        after_dispatch=lambda run_id, tool, params: calls.append((run_id, tool, params)),
+        response_transform=_PathAliases({"/host/private": "/workspace/inputs"}),
+    )
+    import crem_agent.server as server_module
+    original = server_module.dispatch_tool
+    try:
+        server_module.dispatch_tool = lambda *_args, **_kwargs: {"path": "/host/private/a"}
+        result = server.dispatch({"run_id": "r0", "tool": "summary", "params": {}})
+    finally:
+        server_module.dispatch_tool = original
+    assert result == {"path": "/workspace/inputs/a"}
+    assert calls == [("r0", "summary", {})]
+    with pytest.raises(ConfigurationError, match="unavailable"):
+        AgentRPCServer(
+            tmp_path / "agent2.sock", Store(), disabled_tools={"export_readonly_snapshot"}
+        ).dispatch({"run_id": "r0", "tool": "export_readonly_snapshot", "params": {}})
+
+
+@pytest.mark.bwrap_integration
+@pytest.mark.skipif(
+    os.environ.get("CREM_AGENT_RUN_BWRAP_TESTS") != "1",
+    reason="set CREM_AGENT_RUN_BWRAP_TESTS=1 on a Linux host with user namespaces",
+)
+def test_real_bwrap_keeps_exact_inputs_readonly_and_hides_parent(tmp_path):
+    bwrap = Path("/usr/bin/bwrap")
+    preflight_bwrap(bwrap)
+    hidden = tmp_path / "neighbor-secret"
+    hidden.write_text("not visible")
+    work = tmp_path / "work"
+    work.mkdir()
+    source = tmp_path / "input.dat"
+    source.write_text("scientific input")
+    completed = __import__("subprocess").run([
+        str(bwrap), "--die-with-parent", "--new-session", "--unshare-user",
+        "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
+        "--dir", "/workspace", "--bind", str(work), "/workspace/work",
+        "--ro-bind", str(source), "/workspace/input.dat", "--tmpfs", "/tmp",
+        "--", "/bin/sh", "-c",
+        "test -r /workspace/input.dat && ! echo x >>/workspace/input.dat && "
+        "cp /workspace/input.dat /workspace/work/copy && echo x >>/workspace/work/copy && "
+        "! test -e /neighbor-secret",
+    ], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert (work / "copy").read_text().endswith("x\n")
+    assert source.read_text() == "scientific input"

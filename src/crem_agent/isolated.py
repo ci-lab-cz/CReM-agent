@@ -1,0 +1,545 @@
+from __future__ import annotations
+
+import json
+import multiprocessing
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import venv
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .autonomous import AutonomousConfig
+from .boundary import RunStore, validate_run_id
+from .config import RunConfig
+from .errors import ConfigurationError, StateError
+from .rpc import call as rpc_call
+from .server import AgentRPCServer
+from .service import AgentService
+from .util import file_sha256
+
+
+SANDBOX_ROOT = Path("/workspace")
+_PROXY_ENV_NAMES = (
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+)
+
+
+@dataclass(frozen=True)
+class IsolatedRunConfig:
+    run_id: str
+    workspace_root: Path
+    state_root: Path
+    run_config: RunConfig
+    agent: str
+    model: str
+    effort: str | None = None
+    scientific_inputs: dict[str, Path] | None = None
+    input_seeds: Path | None = None
+    bwrap_executable: Path | None = None
+    max_agent_turns: int = 0
+    max_stalled_turns: int = 3
+
+    def validate(self) -> None:
+        validate_run_id(self.run_id)
+        self.run_config.validate()
+        AutonomousConfig(
+            run_id=self.run_id, agent=self.agent, model=self.model, effort=self.effort,
+            analysis_prefix=Path(sys.prefix),
+        ).validate()
+        if not self.model.strip():
+            raise ConfigurationError("isolated-run requires an explicit model")
+        if (self.run_config.agent_provider, self.run_config.agent_model) != (self.agent, self.model):
+            raise ConfigurationError("isolated agent/model must match the immutable run configuration")
+        workspace = self.workspace_root.expanduser().resolve()
+        state = self.state_root.expanduser().resolve()
+        if workspace == state or workspace.is_relative_to(state) or state.is_relative_to(workspace):
+            raise ConfigurationError("workspace_root and state_root must not overlap")
+        for name in _PROXY_ENV_NAMES:
+            value = os.environ.get(name)
+            if value and name.lower() != "no_proxy" and urlsplit(value).username is not None:
+                raise ConfigurationError(
+                    f"credential-bearing {name} cannot be exposed to the autonomous sandbox"
+                )
+
+
+def _regular_executable(configured: Path | None, name: str) -> Path:
+    candidate = configured
+    if candidate is None and name == "bwrap":
+        candidate = next(
+            (item for item in (Path(sys.prefix) / "bin" / "bwrap", Path("/usr/bin/bwrap"),
+                               Path("/bin/bwrap")) if item.is_file()),
+            None,
+        )
+    if candidate is None:
+        candidate = Path(found) if (found := shutil.which(name)) else None
+    if candidate is None:
+        raise ConfigurationError(f"required executable was not found: {name}")
+    resolved = candidate.expanduser().resolve(strict=True)
+    info = resolved.stat()
+    if not stat.S_ISREG(info.st_mode) or not os.access(resolved, os.X_OK):
+        raise ConfigurationError(f"required executable is not an executable regular file: {name}")
+    return resolved
+
+
+def preflight_bwrap(executable: Path) -> None:
+    command = [
+        str(executable), "--die-with-parent", "--new-session", "--unshare-user",
+        "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--ro-bind", "/", "/",
+        "--", "/bin/true",
+    ]
+    try:
+        completed = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigurationError("Bubblewrap user-namespace preflight could not run") from exc
+    if completed.returncode != 0:
+        detail = " ".join((completed.stderr or completed.stdout or "").split())[:500]
+        raise ConfigurationError(
+            "Bubblewrap/unprivileged user namespaces are unavailable"
+            + (f": {detail}" if detail else "")
+        )
+
+
+def _ensure_directory(path: Path) -> Path:
+    path = path.expanduser()
+    if path.is_symlink():
+        raise ConfigurationError(f"isolated-run directory may not be a symlink: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved = path.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ConfigurationError(f"isolated-run path is not a directory: {path}")
+    return resolved
+
+
+def _reset_private_directory(path: Path) -> Path:
+    if path.is_symlink():
+        raise ConfigurationError(f"isolated private directory may not be a symlink: {path}")
+    if path.exists():
+        if not path.is_dir():
+            raise ConfigurationError(f"isolated private path is not a directory: {path}")
+        shutil.rmtree(path)
+    return _ensure_directory(path)
+
+
+def _copy_auth_file(source: Path, destination: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    temporary = None
+    completed = False
+    try:
+        source_fd = os.open(source, flags)
+    except FileNotFoundError as exc:
+        raise ConfigurationError("selected provider subscription state was not found") from exc
+    try:
+        info = os.fstat(source_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigurationError("selected provider subscription state is not a regular file")
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        destination_fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+        temporary = Path(name)
+        os.fchmod(destination_fd, 0o600)
+        with os.fdopen(source_fd, "rb") as src, os.fdopen(destination_fd, "wb") as dst:
+            source_fd = -1
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+        completed = True
+    finally:
+        if source_fd >= 0:
+            os.close(source_fd)
+        if not completed and temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def prepare_provider_home(agent: str, destination: Path) -> None:
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    host_home = Path.home()
+    if agent == "codex":
+        _copy_auth_file(host_home / ".codex" / "auth.json", destination / ".codex" / "auth.json")
+        return
+    _copy_auth_file(
+        host_home / ".claude" / ".credentials.json",
+        destination / ".claude" / ".credentials.json",
+    )
+    root_state = host_home / ".claude.json"
+    if root_state.is_file():
+        _copy_auth_file(root_state, destination / ".claude.json")
+
+
+def _prepare_analysis_environment(destination: Path) -> None:
+    python = destination / "bin" / "python"
+    if python.is_file():
+        return
+    if destination.exists() and any(destination.iterdir()):
+        raise ConfigurationError("automatic analysis environment directory is non-empty but invalid")
+    venv.EnvBuilder(with_pip=True, system_site_packages=True, symlinks=False).create(destination)
+    configuration = destination / "pyvenv.cfg"
+    lines = []
+    for line in configuration.read_text(encoding="utf-8").splitlines():
+        key = line.partition("=")[0].strip().lower()
+        if key == "home":
+            line = "home = /workspace/tool/env/bin"
+        elif key == "executable":
+            line = "executable = /workspace/tool/env/bin/python"
+        elif key == "command":
+            line = "command = /workspace/tool/env/bin/python -m venv /workspace/analysis-env"
+        lines.append(line)
+    configuration.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for script in (destination / "bin").iterdir():
+        if not script.is_file() or script.is_symlink():
+            continue
+        try:
+            data = script.read_bytes()
+        except OSError:
+            continue
+        if data.startswith(b"#!") and b"python" in data.partition(b"\n")[0].lower():
+            script.write_bytes(b"#!/workspace/analysis-env/bin/python\n" + data.partition(b"\n")[2])
+
+
+def refresh_snapshot(authoritative: Path, snapshot: Path) -> None:
+    snapshot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    uri = f"file:{authoritative.resolve().as_posix()}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as source, sqlite3.connect(snapshot) as target:
+        source.backup(target)
+
+
+class _SnapshotRefresh:
+    def __init__(self, authoritative: Path, snapshot: Path):
+        self.authoritative = authoritative
+        self.snapshot = snapshot
+
+    def __call__(self, _run_id: str, _tool: str, _params: dict) -> None:
+        refresh_snapshot(self.authoritative, self.snapshot)
+
+
+class _PathAliases:
+    def __init__(self, aliases: dict[str, str]):
+        self.aliases = tuple(sorted(aliases.items(), key=lambda item: len(item[0]), reverse=True))
+
+    def __call__(self, value):
+        if isinstance(value, dict):
+            return {key: self(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self(item) for item in value]
+        if isinstance(value, tuple):
+            return [self(item) for item in value]
+        if isinstance(value, str):
+            for source, replacement in self.aliases:
+                value = value.replace(source, replacement)
+        return value
+
+
+def _external_path_aliases(db_path: Path) -> dict[str, str]:
+    aliases = {}
+    with sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True) as connection:
+        for role, reference, kind in connection.execute(
+            "SELECT role,resolved_reference,dependency_kind FROM run_external_dependencies"
+        ):
+            if kind not in {"EXECUTABLE", "IMMUTABLE_FILE"}:
+                continue
+            logical = re.sub(r"[^A-Za-z0-9_.-]+", "-", role).strip("-") or "dependency"
+            aliases[str(reference)] = f"external-pinned:{logical}"
+    return aliases
+
+
+def _verify_analysis_inputs(run_dir: Path) -> None:
+    manifest_path = run_dir / "metadata" / "boundary.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError("isolated run boundary manifest is unreadable or invalid") from exc
+    entries = manifest.get("analysis_inputs", [])
+    if not isinstance(entries, list):
+        raise ConfigurationError("isolated run analysis-input manifest is invalid")
+    stored_root = run_dir / "inputs" / "analysis"
+    root = stored_root.resolve()
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ConfigurationError("isolated run analysis-input entry is invalid")
+        relative = _validate_manifest_relative_input(item.get("logical_name"))
+        stored_path = stored_root / relative
+        current = stored_root
+        for part in relative.parts:
+            current /= part
+            if current.is_symlink():
+                raise ConfigurationError("archived analysis input contains a symlink")
+        path = stored_path.resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ConfigurationError("archived analysis input escapes its run-owned directory")
+        if file_sha256(path) != item.get("sha256"):
+            raise ConfigurationError(f"archived analysis input differs from initialization: {relative}")
+
+
+def _validate_manifest_relative_input(value) -> Path:
+    if not isinstance(value, str) or not value or "\\" in value:
+        raise ConfigurationError("isolated run analysis-input name is invalid")
+    path = Path(value)
+    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+        raise ConfigurationError("isolated run analysis-input name contains traversal")
+    return path
+
+
+def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: str,
+               snapshot: Path, aliases: dict[str, str]) -> None:
+    store = RunStore(
+        runs_root, exports_root, administrator_input_uids={os.getuid()},
+        strict_external_inputs=False,
+        manage_permissions=False,
+    )
+    server = AgentRPCServer(
+        socket_path, store, allowed_uids={os.getuid()}, socket_mode=0o600,
+        after_dispatch=_SnapshotRefresh(store.db_path(run_id), snapshot),
+        response_transform=_PathAliases(aliases),
+        disabled_tools={"export_readonly_snapshot"},
+    )
+    server.serve_forever()
+
+
+def _source_import_root() -> Path:
+    package = Path(__file__).resolve().parent
+    return package.parent if package.parent.name == "src" else package.parent
+
+
+def _write_client(tool_bin: Path) -> None:
+    tool_bin.mkdir(mode=0o700, parents=True, exist_ok=True)
+    destination = tool_bin / "crem-agent"
+    content = (
+        "#!/workspace/tool/env/bin/python\n"
+        "from crem_agent.cli import main\n"
+        "raise SystemExit(main())\n"
+    ).encode("utf-8")
+    if destination.exists():
+        if destination.read_bytes() != content:
+            raise ConfigurationError("isolated client wrapper unexpectedly differs")
+        return
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(content)
+
+
+def _write_runtime_identity(runtime: Path) -> None:
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    files = {
+        "passwd": f"agent:x:{os.getuid()}:{os.getgid()}:isolated agent:/workspace/home:/bin/sh\n",
+        "group": f"agent:x:{os.getgid()}:\n",
+    }
+    for name, content in files.items():
+        path = runtime / name
+        if path.exists() and path.read_text(encoding="utf-8") != content:
+            raise ConfigurationError(f"isolated runtime identity file unexpectedly differs: {name}")
+        if not path.exists():
+            path.write_text(content, encoding="utf-8")
+
+
+def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: Path,
+                        snapshot: Path, inputs: Path, provider_home: Path,
+                        provider_executable: Path, bwrap: Path) -> list[str]:
+    tool_prefix = Path(sys.prefix).resolve(strict=True)
+    source_root = _source_import_root().resolve(strict=True)
+    command = [
+        str(bwrap), "--die-with-parent", "--new-session", "--unshare-user",
+        "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "crem-agent",
+        "--cap-drop", "ALL",
+        "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm",
+        "--dir", "/workspace", "--dir", "/workspace/tool", "--dir", "/workspace/tool/provider",
+        "--dir", "/workspace/crem-db",
+    ]
+    for system_path in ("/usr", "/bin", "/lib", "/lib64"):
+        if Path(system_path).exists():
+            command.extend(("--ro-bind", system_path, system_path))
+    command.extend(("--dir", "/etc"))
+    for system_path in (
+        "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf",
+        "/etc/localtime", "/etc/ssl", "/etc/pki",
+    ):
+        if Path(system_path).exists():
+            command.extend(("--ro-bind", system_path, system_path))
+    command.extend((
+        "--ro-bind", str(sandbox / "runtime" / "passwd"), "/etc/passwd",
+        "--ro-bind", str(sandbox / "runtime" / "group"), "/etc/group",
+    ))
+    command.extend((
+        "--bind", str(sandbox / "work"), "/workspace/work",
+        "--bind", str(provider_home), "/workspace/home",
+        "--bind", str(sandbox / "tmp"), "/tmp",
+        "--bind", str(sandbox / "analysis-env"), "/workspace/analysis-env",
+        "--ro-bind", str(inputs), "/workspace/inputs",
+        "--ro-bind", str(snapshot), "/workspace/run.sqlite3",
+        "--ro-bind", str(config.run_config.crem_db.resolve(strict=True)), "/workspace/crem-db/v2.db",
+        "--ro-bind", str(tool_prefix), "/workspace/tool/env",
+        "--ro-bind", str(source_root), "/workspace/tool/python",
+        "--ro-bind", str(sandbox / "tool-bin"), "/workspace/tool/bin",
+        "--ro-bind", str(provider_executable), f"/workspace/tool/provider/{config.agent}",
+        "--ro-bind", str(socket_path.parent), "/workspace/service",
+        "--setenv", "HOME", "/workspace/home",
+        "--setenv", "PATH", "/workspace/analysis-env/bin:/workspace/tool/bin:/workspace/tool/provider:/usr/bin:/bin",
+        "--setenv", "PYTHONPATH", "/workspace/tool/python",
+        "--setenv", "PYTHONNOUSERSITE", "1",
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "XDG_CACHE_HOME", "/workspace/home/.cache",
+        "--setenv", "XDG_CONFIG_HOME", "/workspace/home/.config",
+        "--setenv", "XDG_DATA_HOME", "/workspace/home/.local/share",
+        "--setenv", "XDG_STATE_HOME", "/workspace/home/.local/state",
+        "--setenv", "CREM_AGENT_FILESYSTEM_ISOLATED", "1",
+    ))
+    if config.agent == "codex":
+        command.extend(("--setenv", "CODEX_HOME", "/workspace/home/.codex"))
+    else:
+        command.extend(("--setenv", "CLAUDE_CONFIG_DIR", "/workspace/home/.claude"))
+    for name in ("LANG", "LANGUAGE", "LC_ALL", *_PROXY_ENV_NAMES):
+        if value := os.environ.get(name):
+            command.extend(("--setenv", name, value))
+    child = [
+        "/workspace/tool/env/bin/python", "-m", "crem_agent.cli", "run",
+        "--run", config.run_id, "--socket", "/workspace/service/agent.sock",
+        "--agent", config.agent, "--model", config.model,
+        "--workspace", "/workspace/work", "--analysis-prefix", "/workspace/analysis-env",
+        "--max-agent-turns", str(config.max_agent_turns),
+        "--max-stalled-turns", str(config.max_stalled_turns),
+    ]
+    if config.effort:
+        child.extend(("--effort", config.effort))
+    command.extend(("--chdir", "/workspace/work", "--", *child))
+    return command
+
+
+def _wait_for_service(socket_path: Path, run_id: str, process: multiprocessing.Process) -> None:
+    deadline = time.monotonic() + 20
+    last_error = None
+    while time.monotonic() < deadline:
+        if not process.is_alive():
+            raise StateError("job-local deterministic service exited during startup")
+        try:
+            rpc_call(socket_path, run_id, "inspect_run_state", {})
+            return
+        except Exception as exc:
+            last_error = exc
+            time.sleep(0.05)
+    raise StateError("job-local deterministic service did not become ready") from last_error
+
+
+def _run_child(command: list[str]) -> tuple[int, dict | None]:
+    process = subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    envelope_lines = None
+    try:
+        assert process.stdout is not None
+        for line in process.stdout:
+            if envelope_lines is not None:
+                envelope_lines.append(line)
+            elif line.strip() == "{":
+                envelope_lines = [line]
+            else:
+                print(line, end="", flush=True)
+        status = process.wait()
+    except BaseException:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+        raise
+    result = None
+    if envelope_lines:
+        serialized = "".join(envelope_lines)
+        try:
+            envelope = json.loads(serialized)
+        except (json.JSONDecodeError, TypeError):
+            print(serialized, end="", flush=True)
+        else:
+            if isinstance(envelope, dict) and envelope.get("ok") is True:
+                result = envelope.get("result")
+            elif isinstance(envelope, dict) and envelope.get("ok") is False:
+                raise StateError(f"isolated agent failed: {envelope.get('error')}: {envelope.get('message')}")
+            else:
+                print(serialized, end="", flush=True)
+    return status, result
+
+
+def run_isolated(config: IsolatedRunConfig) -> dict:
+    config.validate()
+    bwrap = _regular_executable(config.bwrap_executable, "bwrap")
+    provider = _regular_executable(None, config.agent)
+    preflight_bwrap(bwrap)
+
+    workspace_root = _ensure_directory(config.workspace_root)
+    state_root = _ensure_directory(config.state_root)
+    sandbox = _ensure_directory(workspace_root / f"crem-agent-{config.run_id}")
+    for name in (
+        "work", "state", "tool-bin", "analysis-env", "provider-home", "runtime",
+    ):
+        _ensure_directory(sandbox / name)
+    _reset_private_directory(sandbox / "tmp")
+    _prepare_analysis_environment(sandbox / "analysis-env")
+    _write_client(sandbox / "tool-bin")
+    _write_runtime_identity(sandbox / "runtime")
+    provider_home = _ensure_directory(sandbox / "provider-home" / config.agent)
+    prepare_provider_home(config.agent, provider_home)
+
+    store = RunStore(
+        state_root, state_root / ".exports", administrator_input_uids={os.getuid()},
+        strict_external_inputs=False,
+        manage_permissions=False,
+    )
+    run_dir = store.run_dir(config.run_id, require_exists=False)
+    if run_dir.exists():
+        service = AgentService.resume(store.db_path(config.run_id), expected=config.run_config)
+        if service.metadata["agent_provider"] != config.agent or service.metadata["agent_model"] != config.model:
+            raise ConfigurationError("requested agent/model differs from the existing authoritative run")
+    else:
+        store.initialize(
+            config.run_id, config.run_config, config.input_seeds,
+            additional_inputs=config.scientific_inputs or {},
+        )
+    _verify_analysis_inputs(store.run_dir(config.run_id))
+    inputs = store.run_dir(config.run_id) / "inputs"
+    snapshot = sandbox / "state" / "run.sqlite3"
+    refresh_snapshot(store.db_path(config.run_id), snapshot)
+    socket_path = sandbox / "service-host" / "agent.sock"
+    _reset_private_directory(socket_path.parent)
+    aliases = {
+        str(store.db_path(config.run_id)): "/workspace/run.sqlite3",
+        str(config.run_config.crem_db.resolve()): "/workspace/crem-db/v2.db",
+        str(inputs): "/workspace/inputs",
+        str(run_dir): "/workspace",
+    }
+    aliases.update(_external_path_aliases(store.db_path(config.run_id)))
+    process = multiprocessing.get_context("spawn").Process(
+        target=_serve_job,
+        args=(socket_path, state_root, state_root / ".exports", config.run_id, snapshot, aliases),
+        daemon=False,
+    )
+    started = False
+    try:
+        process.start()
+        started = True
+        _wait_for_service(socket_path, config.run_id, process)
+        command = build_bwrap_command(
+            config, sandbox, socket_path, snapshot, inputs, provider_home, provider, bwrap
+        )
+        exit_code, result = _run_child(command)
+        if exit_code != 0:
+            raise StateError(f"isolated autonomous agent exited with status {exit_code}")
+        return result or {"status": "completed", "run_id": config.run_id}
+    finally:
+        if started:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=10)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=10)
+        socket_path.unlink(missing_ok=True)
+        if socket_path.parent.is_dir() and not socket_path.parent.is_symlink():
+            shutil.rmtree(socket_path.parent)

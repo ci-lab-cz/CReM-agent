@@ -12,6 +12,7 @@ from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
                           translate_filesystem_error)
 from .config import RunConfig
 from .errors import AgentToolError
+from .isolated import IsolatedRunConfig, run_isolated
 from .rpc import DEFAULT_SOCKET, call as rpc_call
 from .service import AgentService, initialize_run
 from .tool_api import dispatch_tool
@@ -76,6 +77,48 @@ def build_parser() -> argparse.ArgumentParser:
                      help="safety cap across resumes; 0 continues until the run is terminal")
     run.add_argument("--max-stalled-turns", type=int, default=3,
                      help="fail resumably after this many no-progress Codex turns")
+    isolated = sub.add_parser(
+        "isolated-run",
+        help="initialize/resume and run an autonomous agent in an automatic Bubblewrap sandbox",
+    )
+    isolated.add_argument("--run", dest="run_id", required=True)
+    isolated.add_argument(
+        "--workspace-root", "--workspace", dest="workspace_root", type=Path, required=True,
+        help="user-provided directory under which crem-agent creates disposable isolated state",
+    )
+    isolated.add_argument(
+        "--state-root", type=Path,
+        help="persistent service run root (default: <docking-config-directory>/service-runs)",
+    )
+    isolated.add_argument("--crem-db", type=Path, required=True)
+    isolated.add_argument("--crem-set", default="chembl33_sa25_noalerts")
+    isolated.add_argument("--backend", default="qvina")
+    isolated.add_argument("--docking-score-direction", choices=("minimize", "maximize"))
+    isolated.add_argument("--docking-config", type=Path)
+    isolated.add_argument("--receptor", type=Path)
+    isolated.add_argument("--protonation")
+    isolated.add_argument("--agent", choices=("codex", "claude"), default="codex")
+    isolated.add_argument("--model", required=True)
+    isolated.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"))
+    isolated.add_argument("--seed", type=int)
+    isolated.add_argument("--n-seeds", type=int, default=10)
+    isolated.add_argument("--max-successful-dockings", type=int, default=1000)
+    isolated.add_argument("--max-dock-batch", type=int, default=20)
+    isolated.add_argument("--store-shortlist", type=int, default=50)
+    isolated.add_argument("--top-n", type=int, default=100)
+    isolated.add_argument("--min-top-scaffolds", type=int, default=50)
+    isolated.add_argument("--max-ringless-fraction", type=float, default=0.10)
+    isolated.add_argument("--ncpu", type=int)
+    isolated.add_argument("--compatible-query-timeout-seconds", type=float, default=120.0)
+    isolated.add_argument("--compatible-query-memory-mb", type=int, default=8192)
+    isolated.add_argument("--input-seeds", type=Path)
+    isolated.add_argument(
+        "--input", action="append", default=[], metavar="LOGICAL_NAME=PATH",
+        help="additional scientific input archived and exposed read-only; may be repeated",
+    )
+    isolated.add_argument("--bwrap", dest="bwrap_executable", type=Path)
+    isolated.add_argument("--max-agent-turns", type=int, default=0)
+    isolated.add_argument("--max-stalled-turns", type=int, default=3)
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
     target.add_argument("--run", help="production run ID resolved by the isolated service")
@@ -120,6 +163,27 @@ def _run_autonomous(config: AutonomousConfig):
         raise translate_filesystem_error(exc) from exc
 
 
+def _parse_scientific_inputs(values: list[str]) -> dict[str, Path]:
+    result = {}
+    for value in values:
+        name, separator, path = value.partition("=")
+        if not separator or not name or not path:
+            raise CLIError("InvalidArguments", "--input must use LOGICAL_NAME=PATH")
+        if name in result:
+            raise CLIError("InvalidArguments", f"duplicate --input logical name: {name}")
+        result[name] = Path(path)
+    return result
+
+
+def _run_isolated(config: IsolatedRunConfig):
+    try:
+        return run_isolated(config)
+    except sqlite3.Error as exc:
+        raise translate_database_error(exc) from exc
+    except OSError as exc:
+        raise translate_filesystem_error(exc) from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
@@ -145,6 +209,48 @@ def main(argv: list[str] | None = None) -> int:
                 run_id=args.run_id or local_run_id(args.db), socket_path=args.socket,
                 agent=args.agent, model=args.model, effort=args.effort, db_path=args.db, local_dev=args.local_dev,
                 workspace=args.workspace, analysis_prefix=args.analysis_prefix,
+                max_agent_turns=args.max_agent_turns,
+                max_stalled_turns=args.max_stalled_turns,
+            ))
+        elif args.command == "isolated-run":
+            state_root = args.state_root
+            if state_root is None:
+                if args.docking_config is None:
+                    raise CLIError(
+                        "InvalidArguments",
+                        "--state-root is required when --docking-config is omitted",
+                    )
+                state_root = args.docking_config.expanduser().resolve().parent / "service-runs"
+            run_kwargs = {
+                name: getattr(args, name)
+                for name in (
+                    "crem_db", "crem_set", "docking_score_direction", "docking_config",
+                    "receptor", "protonation", "seed", "n_seeds", "max_successful_dockings",
+                    "max_dock_batch", "store_shortlist", "top_n", "min_top_scaffolds",
+                    "max_ringless_fraction", "compatible_query_timeout_seconds",
+                    "compatible_query_memory_mb",
+                )
+            }
+            if args.ncpu is not None:
+                run_kwargs["ncpu"] = args.ncpu
+            run_config = RunConfig(
+                output_db=state_root / args.run_id / "run.sqlite",
+                docking_backend=args.backend,
+                agent_provider=args.agent,
+                agent_model=args.model,
+                **run_kwargs,
+            )
+            result = _run_isolated(IsolatedRunConfig(
+                run_id=args.run_id,
+                workspace_root=args.workspace_root,
+                state_root=state_root,
+                run_config=run_config,
+                input_seeds=args.input_seeds,
+                scientific_inputs=_parse_scientific_inputs(args.input),
+                agent=args.agent,
+                model=args.model,
+                effort=args.effort,
+                bwrap_executable=args.bwrap_executable,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
             ))

@@ -69,6 +69,24 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "Never directly write or replace the authoritative run database" in contract
 
 
+def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", socket_path=Path("/workspace/service/agent.sock"),
+        model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    contract = runner._write_contract()
+    assert "/workspace/run.sqlite3" in contract
+    assert "/workspace/crem-db/v2.db" in contract
+    assert "development_db" not in contract
+    manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
+    assert "export_readonly_snapshot" not in manifest["tools"]
+
+
 def test_session_id_is_only_accepted_from_start_event():
     session_id = "0199aabb-1234-5678-9abc-0123456789ab"
     assert _session_id_from_event({"type": "thread.started", "thread_id": session_id}) == session_id

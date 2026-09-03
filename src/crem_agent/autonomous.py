@@ -27,6 +27,7 @@ _SAFE_ENV_NAMES = frozenset({
     "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "VIRTUAL_ENV", "LD_LIBRARY_PATH",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "CREM_AGENT_FILESYSTEM_ISOLATED",
 })
 _SAFE_ENV_PREFIXES = (
     "CUDA_", "NVIDIA_", "SLURM_", "OMP_", "MKL_", "OPENBLAS_",
@@ -150,7 +151,7 @@ def _child_environment(analysis_prefix: Path) -> dict[str, str]:
     return environment
 
 
-def _tool_manifest() -> dict:
+def _tool_manifest(*, filesystem_isolated: bool = False) -> dict:
     tools = {}
     for name in sorted(ALLOWED_TOOLS):
         required, optional = TOOL_PARAM_SCHEMAS[name]
@@ -161,10 +162,11 @@ def _tool_manifest() -> dict:
         "optional": ["artifact_type", "metadata", "sha256"],
         "notes": "copies bounded base64 content into service-owned evidence storage; never accepts a path",
     }
-    tools["export_readonly_snapshot"] = {
-        "required": [], "optional": [],
-        "notes": "exports a disposable non-authoritative SQLite snapshot for unrestricted analysis",
-    }
+    if not filesystem_isolated:
+        tools["export_readonly_snapshot"] = {
+            "required": [], "optional": [],
+            "notes": "exports a disposable non-authoritative SQLite snapshot for unrestricted analysis",
+        }
     return {"protocol": "crem-agent typed RPC", "tools": tools}
 
 
@@ -409,8 +411,30 @@ the typed command prefix above. Use exported disposable snapshots for unrestrict
 analysis. These restrictions are experimental instructions; the operating system does
 not enforce them in this mode.
 """
+        elif os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") == "1":
+            contract += """
+
+## Enforced isolated filesystem
+
+Bubblewrap restricts this process to the active experiment. `/workspace/work` is your
+writable working directory. `/workspace/run.sqlite3` is an automatically refreshed,
+read-only SQLite analysis snapshot; use it freely for SQL SELECTs, but remember it is
+not authoritative. `/workspace/crem-db/v2.db` and `/workspace/inputs` are read-only
+scientific resources. Copy anything you want to modify into `/workspace/work`.
+
+The authoritative database and docking service are outside this filesystem namespace.
+All authoritative mutations must use the typed command prefix above through
+`/workspace/service/agent.sock`. Host paths, the user's normal home, neighboring
+projects, targets, configurations, databases, and previous runs are intentionally not
+visible. Do not attempt to locate or bypass those boundaries.
+"""
         (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
-        _atomic_json(self.workspace / "tool-manifest.json", _tool_manifest())
+        _atomic_json(
+            self.workspace / "tool-manifest.json",
+            _tool_manifest(
+                filesystem_isolated=os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") == "1"
+            ),
+        )
         return contract
 
     def _tool_call(self, tool: str, params: dict) -> dict:
@@ -423,6 +447,8 @@ not enforce them in this mode.
             return self._claude_command(state)
         common = ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
         writable_dirs = [self.config.analysis_prefix.resolve()]
+        if os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") == "1":
+            writable_dirs.append(Path("/workspace/service"))
         if self.db_path is not None:
             writable_dirs.append(self.db_path.parent)
         access = [

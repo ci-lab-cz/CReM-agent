@@ -38,4 +38,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-markers = ["os_boundary: privileged two-Unix-identity integration tests"]
+markers = [
+  "os_boundary: privileged two-Unix-identity integration tests",
+  "bwrap_integration: optional real Bubblewrap/user-namespace integration tests",
+]
