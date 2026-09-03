@@ -114,6 +114,14 @@ access remains available. Only the selected provider's minimum subscription stat
 copied into its private sandbox home; the model process can necessarily read the
 credentials its own client needs, but the other provider and full home are not exposed.
 
+`isolated-run` prints concise `CREM-AGENT` progress lines alongside the complete provider
+event stream. Lifecycle lines show preflight, initialization/resume, service startup,
+agent launch, and cleanup. Authoritative task lines show the current task and iteration,
+tracked candidates generated, molecules submitted, successful/failed/pending dockings,
+best raw docking score, remaining docking budget, and seed-docking progress. "Generated"
+means candidates actually materialized by recorded in-run generation events; it is not
+an estimate of the full compatible CReM space.
+
 The older two-identity service deployment below remains the strongest administrative
 boundary and is appropriate where those identities are available.
 

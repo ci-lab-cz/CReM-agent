@@ -27,7 +27,7 @@ from .errors import ConfigurationError, StateError
 from .rpc import call as rpc_call
 from .server import AgentRPCServer
 from .service import AgentService
-from .util import file_sha256
+from .util import file_sha256, utcnow
 
 
 SANDBOX_ROOT = Path("/workspace")
@@ -35,6 +35,24 @@ ISOLATION_POLICY_VERSION = 2
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
+
+_PROGRESS_TASKS = {
+    "query_seed_fragments": "inspect seed pool",
+    "select_crem_seeds": "select seeds",
+    "dock_seeds": "dock seeds",
+    "start_iteration": "start iteration",
+    "query_compatible_fragments": "search compatible fragments",
+    "apply_crem_operation": "generate candidates",
+    "apply_multistep_path": "generate multistep candidate",
+    "record_shortlist": "record shortlist",
+    "submit_for_docking": "submit candidate",
+    "dock_pending": "dock candidate batch",
+    "analyze_interactions": "analyze interactions",
+    "record_custom_analysis": "record analysis",
+    "finish_iteration": "finish iteration",
+    "record_agent_state": "finish iteration",
+    "stop_run": "stop run",
+}
 
 
 @dataclass(frozen=True)
@@ -483,6 +501,60 @@ def _verify_isolation_manifest(run_dir: Path, expected: dict) -> None:
             raise ConfigurationError(f"Bubblewrap isolation provenance differs for {key}")
 
 
+def _format_progress_value(value) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    return str(value)
+
+
+def _print_lifecycle(run_id: str, stage: str) -> None:
+    print(f"[{utcnow()}] CREM-AGENT run={run_id} stage={stage}", flush=True)
+
+
+def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
+                             service: AgentService, error: Exception | None) -> None:
+    task = _PROGRESS_TASKS.get(tool)
+    if task is None:
+        return
+    requested_iteration = params.get("iteration")
+    iteration_text = f" iteration={requested_iteration}" if requested_iteration is not None else ""
+    if phase == "started":
+        print(
+            f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text} status=started",
+            flush=True,
+        )
+        return
+    if phase == "failed":
+        error_name = type(error).__name__ if error is not None else "unknown"
+        print(
+            f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text} "
+            f"status=failed error={error_name}",
+            flush=True,
+        )
+        return
+    status = service.progress_status()
+    fields = [
+        f"[{utcnow()}] CREM-AGENT",
+        f"run={run_id}",
+        f"task={task!r}",
+        "status=completed",
+        f"iteration={_format_progress_value(status['iteration'])}",
+        f"phase={status['iteration_status']}",
+        f"generated={status['generated_candidates']}",
+        f"submitted={status['submitted_molecules']}",
+        f"docked={status['successful_generated_dockings']}",
+        f"failed={status['failed_generated_dockings']}",
+        f"pending={status['pending_molecules']}",
+        f"best_score={_format_progress_value(status['best_raw_docking_score'])}",
+        f"direction={status['score_direction']}",
+        f"remaining={status['remaining_budget']}/{status['maximum_budget']}",
+        f"seeds={status['successfully_docked_seeds']}/{status['seed_molecules']}",
+    ]
+    print(" ".join(fields), flush=True)
+
+
 def _validate_manifest_relative_input(value) -> Path:
     if not isinstance(value, str) or not value or "\\" in value:
         raise ConfigurationError("isolated run analysis-input name is invalid")
@@ -508,6 +580,7 @@ def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: s
         after_dispatch=_SnapshotRefresh(store.db_path(run_id), snapshot),
         response_transform=_PathAliases(aliases),
         disabled_tools={"export_readonly_snapshot"},
+        progress_callback=_report_service_progress,
     )
     stopping = False
 
@@ -854,6 +927,7 @@ for path in sys.argv[1:]:
 
 def run_isolated(config: IsolatedRunConfig) -> dict:
     config.validate()
+    _print_lifecycle(config.run_id, "preflight")
     bwrap = _regular_executable(config.bwrap_executable, "bwrap")
     provider = _regular_executable(None, config.agent)
     preflight_bwrap(bwrap)
@@ -873,6 +947,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     provider_home = sandbox / "provider-home" / config.agent
     prepare_provider_home(config.agent, provider_home)
     preflight_isolated_provider(config, sandbox, provider_home, provider_runtime, bwrap)
+    _print_lifecycle(config.run_id, "preflight-complete")
 
     state_root = _ensure_directory(config.state_root)
     store = RunStore(
@@ -882,11 +957,13 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     )
     run_dir = store.run_dir(config.run_id, require_exists=False)
     if run_dir.exists():
+        _print_lifecycle(config.run_id, "resume-run")
         _verify_requested_protein_h(run_dir, config.scientific_inputs)
         service = AgentService.resume(store.db_path(config.run_id), expected=config.run_config)
         if service.metadata["agent_provider"] != config.agent or service.metadata["agent_model"] != config.model:
             raise ConfigurationError("requested agent/model differs from the existing authoritative run")
     else:
+        _print_lifecycle(config.run_id, "initialize-run")
         store.initialize(
             config.run_id, config.run_config, config.input_seeds,
             additional_inputs=config.scientific_inputs or {},
@@ -915,9 +992,11 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     )
     started = False
     try:
+        _print_lifecycle(config.run_id, "start-service")
         process.start()
         started = True
         _wait_for_service(socket_path, config.run_id, process)
+        _print_lifecycle(config.run_id, "launch-agent")
         command = build_bwrap_command(
             config, sandbox, socket_path, snapshot, inputs, provider_home,
             provider_runtime, bwrap,
@@ -927,6 +1006,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             raise StateError(f"isolated autonomous agent exited with status {exit_code}")
         if result is None:
             raise StateError("isolated autonomous child returned no result")
+        _print_lifecycle(config.run_id, "agent-complete")
         return result
     finally:
         if started:
@@ -934,3 +1014,4 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         socket_path.unlink(missing_ok=True)
         if socket_path.parent.is_dir() and not socket_path.parent.is_symlink():
             shutil.rmtree(socket_path.parent)
+        _print_lifecycle(config.run_id, "cleanup-complete")

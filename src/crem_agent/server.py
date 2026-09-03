@@ -46,7 +46,7 @@ class AgentRPCServer:
     def __init__(self, socket_path: Path | str, store: RunStore, *, allowed_uids: set[int] | None = None,
                  socket_mode: int = 0o660, socket_gid: int | None = None,
                  service_factory=None, after_dispatch=None, response_transform=None,
-                 disabled_tools: set[str] | None = None):
+                 disabled_tools: set[str] | None = None, progress_callback=None):
         self.socket_path = Path(socket_path)
         self.store = store
         self.allowed_uids = allowed_uids
@@ -57,6 +57,7 @@ class AgentRPCServer:
         self.service_factory = service_factory or AgentService.resume
         self.after_dispatch = after_dispatch
         self.response_transform = response_transform
+        self.progress_callback = progress_callback
         self.disabled_tools = frozenset(disabled_tools or ())
         repository_root = Path(__file__).resolve().parents[2]
         source_root = repository_root if (repository_root / "src" / "crem_agent").is_dir() else Path(__file__).resolve().parent
@@ -145,6 +146,7 @@ class AgentRPCServer:
             tool not in BOUNDARY_TOOLS and tool_mutates(tool, params)
         )
         with lock:
+            self._notify_progress("started", run_id, tool, params, service)
             try:
                 if tool == "import_artifact":
                     result = self.store.import_artifact(service, params)
@@ -152,9 +154,10 @@ class AgentRPCServer:
                     result = self.store.export_snapshot(run_id)
                 else:
                     result = dispatch_tool(service, tool, params, isolated=True)
-            except Exception:
+            except Exception as exc:
                 if self.after_dispatch is not None and mutates:
                     self._run_after_dispatch(run_id, tool, params)
+                self._notify_progress("failed", run_id, tool, params, service, exc)
                 raise
             if self.after_dispatch is not None and mutates:
                 warning = self._run_after_dispatch(run_id, tool, params)
@@ -162,7 +165,17 @@ class AgentRPCServer:
                     warnings.append(warning)
             if self.response_transform is not None:
                 result = self.response_transform(result)
+            self._notify_progress("completed", run_id, tool, params, service)
             return result, warnings
+
+    def _notify_progress(self, phase: str, run_id: str, tool: str, params: dict,
+                         service: AgentService, error: Exception | None = None) -> None:
+        if self.progress_callback is None:
+            return
+        try:
+            self.progress_callback(phase, run_id, tool, params, service, error)
+        except Exception:
+            LOGGER.exception("progress reporting failed for tool=%r run_id=%r", tool, run_id)
 
     def _run_after_dispatch(self, run_id: str, tool: str, params: dict) -> dict[str, str] | None:
         try:

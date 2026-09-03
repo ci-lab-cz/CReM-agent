@@ -16,6 +16,7 @@ from crem_agent.isolated import (
     IsolatedRunConfig,
     ProviderRuntime,
     _PathAliases,
+    _report_service_progress,
     _run_child,
     _terminate_process_group,
     discover_provider_runtime,
@@ -471,6 +472,75 @@ def test_server_snapshot_hook_runs_only_for_mutations_and_paths_are_aliased(tmp_
         AgentRPCServer(
             tmp_path / "agent2.sock", Store(), disabled_tools={"export_readonly_snapshot"}
         ).dispatch({"run_id": "r0", "tool": "export_readonly_snapshot", "params": {}})
+
+
+def test_human_progress_reports_task_and_authoritative_counts(capsys):
+    status = {
+        "iteration": 2,
+        "iteration_status": "DOCKING",
+        "generated_candidates": 37,
+        "submitted_molecules": 10,
+        "pending_molecules": 2,
+        "successful_generated_dockings": 7,
+        "failed_generated_dockings": 1,
+        "seed_molecules": 10,
+        "successfully_docked_seeds": 9,
+        "best_raw_docking_score": -9.1256,
+        "score_direction": "minimize",
+        "remaining_budget": 43,
+        "maximum_budget": 50,
+        "stopped": False,
+    }
+    service = SimpleNamespace(progress_status=lambda: status)
+
+    _report_service_progress("started", "lta4h-r0", "dock_pending", {"iteration": 2}, service, None)
+    _report_service_progress("completed", "lta4h-r0", "dock_pending", {"iteration": 2}, service, None)
+
+    output = capsys.readouterr().out
+    assert "task='dock candidate batch' iteration=2 status=started" in output
+    assert "iteration=2 phase=DOCKING generated=37 submitted=10" in output
+    assert "docked=7 failed=1 pending=2 best_score=-9.126 direction=minimize" in output
+    assert "remaining=43/50 seeds=9/10" in output
+
+
+def test_server_progress_callback_observes_dispatch_boundaries(tmp_path, monkeypatch):
+    class Store:
+        def db_path(self, _run_id):
+            return tmp_path / "run.sqlite"
+
+    service = SimpleNamespace(metadata={"tool_source_sha256": "UNKNOWN"})
+    observed = []
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", Store(), service_factory=lambda _path: service,
+        progress_callback=lambda phase, run_id, tool, params, actual, error: observed.append(
+            (phase, run_id, tool, params, actual, error)
+        ),
+    )
+    monkeypatch.setattr("crem_agent.server.dispatch_tool", lambda *_args, **_kwargs: {"ok": True})
+
+    server.dispatch({"run_id": "r0", "tool": "summary", "params": {}})
+
+    assert [item[:4] for item in observed] == [
+        ("started", "r0", "summary", {}),
+        ("completed", "r0", "summary", {}),
+    ]
+    assert all(item[4] is service and item[5] is None for item in observed)
+
+
+def test_progress_reporting_failure_does_not_change_tool_result(tmp_path, monkeypatch, caplog):
+    class Store:
+        def db_path(self, _run_id):
+            return tmp_path / "run.sqlite"
+
+    service = SimpleNamespace(metadata={"tool_source_sha256": "UNKNOWN"})
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", Store(), service_factory=lambda _path: service,
+        progress_callback=lambda *_args: (_ for _ in ()).throw(OSError("log unavailable")),
+    )
+    monkeypatch.setattr("crem_agent.server.dispatch_tool", lambda *_args, **_kwargs: {"ok": True})
+
+    assert server.dispatch({"run_id": "r0", "tool": "summary", "params": {}}) == {"ok": True}
+    assert "progress reporting failed" in caplog.text
 
 
 def test_snapshot_refresh_failure_does_not_turn_committed_mutation_into_failure(tmp_path, monkeypatch):

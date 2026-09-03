@@ -46,6 +46,36 @@ def test_generation_events_are_idempotent_and_counters_are_derived(run_db, repo,
             row["number_transformation_steps"]) == (2, 2, 0)
 
 
+def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monkeypatch):
+    add_seed(repo, score=-5.25)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply", lambda **kwargs: _generated_result(returned=2))
+    service.apply_crem_operation(
+        operation="grow", smiles="CCO", radius=3, fragment_row_id=1,
+        event_key="progress-attempt",
+    )
+
+    status = service.progress_status()
+
+    assert status == {
+        "iteration": 1,
+        "iteration_status": "STARTED",
+        "generated_candidates": 2,
+        "submitted_molecules": 0,
+        "pending_molecules": 0,
+        "successful_generated_dockings": 0,
+        "failed_generated_dockings": 0,
+        "seed_molecules": 1,
+        "successfully_docked_seeds": 1,
+        "best_raw_docking_score": -5.25,
+        "score_direction": "minimize",
+        "remaining_budget": 3,
+        "maximum_budget": 3,
+        "stopped": False,
+    }
+
+
 def test_generation_event_key_cannot_be_reused_for_another_request(run_db, repo, monkeypatch):
     add_seed(repo)
     repo.start_iteration()

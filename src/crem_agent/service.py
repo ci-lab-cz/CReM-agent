@@ -591,6 +591,60 @@ class AgentService:
             "docking_protocol_sha256": protocol[0] if protocol else None,
         }
 
+    def progress_status(self) -> dict:
+        """Return a compact, read-only status for launcher progress reporting."""
+        with connect(self.db_path, readonly=True) as conn:
+            metadata = conn.execute(
+                """SELECT max_successful_dockings,docking_score_direction,final_stop_reason
+                   FROM run_metadata WHERE id=1"""
+            ).fetchone()
+            if metadata is None:
+                raise ConfigurationError("run metadata is missing")
+            iteration = conn.execute(
+                """SELECT iteration_id,status FROM agent_iterations
+                   ORDER BY iteration_id DESC LIMIT 1"""
+            ).fetchone()
+            generated = int(conn.execute(
+                """SELECT COALESCE(SUM(returned_candidates),0)
+                   FROM agent_generation_events WHERE scope='IN_RUN'"""
+            ).fetchone()[0])
+            molecules = conn.execute(
+                """SELECT
+                       SUM(CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN parent_id IS NULL AND docking_status='SUCCESS' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN parent_id IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='PENDING' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='SUCCESS'
+                                     AND docking_score IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='FAILED' THEN 1 ELSE 0 END)
+                   FROM mols"""
+            ).fetchone()
+            score_aggregate = (
+                "MAX" if metadata["docking_score_direction"] == "maximize" else "MIN"
+            )
+            best = conn.execute(
+                f"""SELECT {score_aggregate}(docking_score) FROM mols
+                    WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL"""
+            ).fetchone()[0]
+        successful = int(molecules[4] or 0)
+        maximum = int(metadata["max_successful_dockings"])
+        return {
+            "iteration": int(iteration["iteration_id"]) if iteration else None,
+            "iteration_status": iteration["status"] if iteration else "SEEDING",
+            "generated_candidates": generated,
+            "submitted_molecules": int(molecules[2] or 0),
+            "pending_molecules": int(molecules[3] or 0),
+            "successful_generated_dockings": successful,
+            "failed_generated_dockings": int(molecules[5] or 0),
+            "seed_molecules": int(molecules[0] or 0),
+            "successfully_docked_seeds": int(molecules[1] or 0),
+            "best_raw_docking_score": best,
+            "score_direction": metadata["docking_score_direction"],
+            "remaining_budget": max(maximum - successful, 0),
+            "maximum_budget": maximum,
+            "stopped": metadata["final_stop_reason"] is not None,
+        }
+
     def add_user_seeds(self, path: Path) -> list[str]:
         self.require_active_run()
         candidates = []
