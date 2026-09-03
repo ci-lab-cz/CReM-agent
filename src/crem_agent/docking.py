@@ -95,7 +95,9 @@ class EasyDockAdapter:
             setup = json.dumps({"protonation": self.protonation})
             conn.execute("INSERT INTO setup(key,content) VALUES ('args',?) ON CONFLICT(key) DO UPDATE SET content=excluded.content", (setup,))
         quoted = ",".join("'" + x.replace("'", "''") + "'" for x in mol_ids)
-        add_sql = f"AND docking_status='PENDING' AND id IN ({quoted})"
+        # EasyDock appends add_sql directly to a base query without inserting
+        # whitespace, so this fragment must include its own leading separator.
+        add_sql = f" AND docking_status='PENDING' AND id IN ({quoted})"
         if self.protonation:
             eadb.add_protonation(str(db_path), program=self.protonation, tautomerize=False, add_sql=add_sql,
                                  ncpu=allocation.ncpu_total, pH=self.pH)

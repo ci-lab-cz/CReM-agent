@@ -115,6 +115,33 @@ def test_bare_easydock_executable_name_is_resolved_from_path(run_db, tmp_path, m
     assert list(adapter.dock(run_db, [], allocate_docking_cpus(2, 0, "gnina"))) == []
 
 
+def test_easydock_protonation_filter_is_valid_sql(repo, tmp_path, monkeypatch):
+    easydock_database = pytest.importorskip("easydock.database")
+    mol_id = add_seed(repo, score=None)
+    with connect(repo.path) as conn:
+        # Avoid invoking an external protonation program; EasyDock still builds
+        # and executes the filtered COUNT query that previously formed NULLAND.
+        conn.execute("UPDATE mols SET smi_protonated=smi WHERE id=?", (mol_id,))
+    config = tmp_path / "dock.yml"
+    config.write_text("script_file: /bin/true\n")
+
+    class Runner:
+        @staticmethod
+        def docking(mols, dock_func, dock_config, ncpu):
+            return iter(())
+
+    adapter = EasyDockAdapter("qvina", config, protonation="/bin/false")
+    monkeypatch.setattr(
+        adapter,
+        "_imports",
+        lambda backend: (easydock_database, Runner, SimpleNamespace(mol_dock=None)),
+    )
+
+    assert list(adapter.dock(repo.path, [mol_id], allocate_docking_cpus(2, 1, "qvina"))) == [
+        (mol_id, None, "EasyDock returned no result", False)
+    ]
+
+
 def test_server_run_owned_inputs_resolve_relative_to_archived_config(run_db, tmp_path, monkeypatch):
     model = tmp_path / "target-model.bin"
     model.write_bytes(b"model")
