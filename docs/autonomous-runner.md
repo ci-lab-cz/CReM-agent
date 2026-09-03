@@ -28,10 +28,13 @@ The namespace exposes these logical paths:
 /tmp                            private temporary filesystem
 ```
 
-The snapshot is refreshed after successful typed calls, including read calls such as
-`inspect_run_state`. It is suitable for arbitrary SQL analysis but is not authoritative.
-The live database is not mounted. Docking still uses its frozen service-side protocol;
-files copied or modified under `work/` cannot replace its inputs.
+The snapshot is refreshed after typed calls that can mutate authoritative state. Pure
+read calls such as `inspect_run_state` do not repeat a full SQLite backup. A refresh
+failure is reported as `ANALYSIS_SNAPSHOT_STALE` without misreporting an already
+committed authoritative mutation as failed. The snapshot is suitable for arbitrary SQL
+analysis but is not authoritative. The live database is not mounted. Docking still uses
+its frozen service-side protocol; files copied or modified under `work/` cannot replace
+its inputs.
 
 Only exact experiment resources are mounted. In particular, the launcher does not mount
 the user's normal home, a project/target parent directory, neighboring runs, host
@@ -41,10 +44,18 @@ installation require it. This is a filesystem/provenance boundary, not network
 containment or hostile multi-tenant isolation.
 
 For authentication, the launcher copies only the selected provider's required
-subscription file(s) into that provider's private sandbox home. It never mounts both
-provider directories or the full host home. The client may update its private copy, and
-the model process can necessarily read credentials required by its own client. No API
-credential is persisted in authoritative metadata, generated contracts, or event logs.
+subscription file(s) into a freshly recreated private sandbox home. It never mounts both
+provider directories or the full host home. The client may update its private copy
+during the invocation, and the model process can necessarily read credentials required
+by its own client. The private copy is removed during normal launcher cleanup and is
+never reused as the destination of a later host-side credential copy. No API credential
+is persisted in authoritative metadata, generated contracts, or event logs.
+
+The authoritative boundary manifest distinguishes this mode as
+`same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported
+version, and mount-policy version. A resumed run refuses a different executable or
+mount-policy identity. This is distinct from the stronger `unix-service` two-identity
+deployment.
 
 Bubblewrap must be installed as part of the deployed Linux/Conda environment. If the
 binary is missing or unprivileged user namespaces are disabled, `isolated-run` returns a

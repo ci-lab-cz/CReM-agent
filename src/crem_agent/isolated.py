@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import multiprocessing
 import os
 import re
+import signal
 import shutil
 import sqlite3
 import stat
@@ -27,6 +29,8 @@ from .util import file_sha256
 
 
 SANDBOX_ROOT = Path("/workspace")
+ISOLATION_POLICY_VERSION = 1
+LOGGER = logging.getLogger(__name__)
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
@@ -163,7 +167,15 @@ def _copy_auth_file(source: Path, destination: Path) -> None:
 
 
 def prepare_provider_home(agent: str, destination: Path) -> None:
-    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if destination.parent.is_symlink() or not destination.parent.is_dir():
+        raise ConfigurationError("provider-home parent must be a real directory")
+    if destination.is_symlink():
+        destination.unlink()
+    elif destination.exists():
+        if not destination.is_dir():
+            raise ConfigurationError("provider home must be a directory")
+        shutil.rmtree(destination)
+    destination.mkdir(mode=0o700)
     host_home = Path.home()
     if agent == "codex":
         _copy_auth_file(host_home / ".codex" / "auth.json", destination / ".codex" / "auth.json")
@@ -281,6 +293,21 @@ def _verify_analysis_inputs(run_dir: Path) -> None:
             raise ConfigurationError(f"archived analysis input differs from initialization: {relative}")
 
 
+def _verify_isolation_manifest(run_dir: Path, expected: dict) -> None:
+    try:
+        manifest = json.loads((run_dir / "metadata" / "boundary.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError("isolated run boundary manifest is unreadable or invalid") from exc
+    if manifest.get("isolation_mode") != "same-user-bubblewrap":
+        raise ConfigurationError("run was not initialized for the same-user Bubblewrap boundary")
+    recorded = manifest.get("isolation_metadata")
+    if not isinstance(recorded, dict):
+        raise ConfigurationError("isolated run has no valid Bubblewrap provenance")
+    for key in ("boundary", "bwrap_path", "bwrap_sha256", "mount_policy_version"):
+        if recorded.get(key) != expected.get(key):
+            raise ConfigurationError(f"Bubblewrap isolation provenance differs for {key}")
+
+
 def _validate_manifest_relative_input(value) -> Path:
     if not isinstance(value, str) or not value or "\\" in value:
         raise ConfigurationError("isolated run analysis-input name is invalid")
@@ -291,7 +318,11 @@ def _validate_manifest_relative_input(value) -> Path:
 
 
 def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: str,
-               snapshot: Path, aliases: dict[str, str]) -> None:
+               snapshot: Path, aliases: dict[str, str], launcher_pid: int) -> None:
+    os.setsid()
+    _set_parent_death_signal(signal.SIGTERM)
+    if os.getppid() != launcher_pid:
+        raise StateError("isolated-run launcher exited before service containment was established")
     store = RunStore(
         runs_root, exports_root, administrator_input_uids={os.getuid()},
         strict_external_inputs=False,
@@ -303,7 +334,75 @@ def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: s
         response_transform=_PathAliases(aliases),
         disabled_tools={"export_readonly_snapshot"},
     )
+    stopping = False
+
+    def stop_service(_signum, _frame) -> None:
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        import threading
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+        def force_stop() -> None:
+            time.sleep(10)
+            try:
+                os.killpg(0, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        threading.Thread(target=force_stop, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop_service)
+    signal.signal(signal.SIGINT, stop_service)
     server.serve_forever()
+
+
+def _set_parent_death_signal(signum: int) -> None:
+    """Ask Linux to signal the service if its one-command launcher disappears."""
+    if sys.platform != "linux":
+        raise ConfigurationError("isolated-run process containment requires Linux")
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signum, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _terminate_process_group(process: multiprocessing.Process, timeout: float = 10) -> None:
+    """Terminate the service and all docking descendants in its process group."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        if process.is_alive():
+            process.terminate()
+    process.join(timeout=timeout)
+    if process.is_alive():
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            process.kill()
+        process.join(timeout=timeout)
+
+
+def _bwrap_provenance(executable: Path) -> dict:
+    try:
+        completed = subprocess.run(
+            [str(executable), "--version"], capture_output=True, text=True,
+            timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        version = "UNAVAILABLE"
+    else:
+        version = " ".join((completed.stdout or completed.stderr or "").split())[:256] or "UNAVAILABLE"
+    return {
+        "boundary": "filesystem-namespace",
+        "bwrap_path": str(executable),
+        "bwrap_sha256": file_sha256(executable),
+        "bwrap_version": version,
+        "mount_policy_version": ISOLATION_POLICY_VERSION,
+    }
 
 
 def _source_import_root() -> Path:
@@ -464,6 +563,8 @@ def _run_child(command: list[str]) -> tuple[int, dict | None]:
                 raise StateError(f"isolated agent failed: {envelope.get('error')}: {envelope.get('message')}")
             else:
                 print(serialized, end="", flush=True)
+    if status == 0 and result is None:
+        raise StateError("isolated autonomous child exited successfully without a valid result envelope")
     return status, result
 
 
@@ -472,6 +573,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     bwrap = _regular_executable(config.bwrap_executable, "bwrap")
     provider = _regular_executable(None, config.agent)
     preflight_bwrap(bwrap)
+    bwrap_provenance = _bwrap_provenance(bwrap)
 
     workspace_root = _ensure_directory(config.workspace_root)
     state_root = _ensure_directory(config.state_root)
@@ -484,7 +586,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     _prepare_analysis_environment(sandbox / "analysis-env")
     _write_client(sandbox / "tool-bin")
     _write_runtime_identity(sandbox / "runtime")
-    provider_home = _ensure_directory(sandbox / "provider-home" / config.agent)
+    provider_home = sandbox / "provider-home" / config.agent
     prepare_provider_home(config.agent, provider_home)
 
     store = RunStore(
@@ -501,7 +603,10 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         store.initialize(
             config.run_id, config.run_config, config.input_seeds,
             additional_inputs=config.scientific_inputs or {},
+            isolation_mode="same-user-bubblewrap",
+            isolation_metadata=bwrap_provenance,
         )
+    _verify_isolation_manifest(store.run_dir(config.run_id), bwrap_provenance)
     _verify_analysis_inputs(store.run_dir(config.run_id))
     inputs = store.run_dir(config.run_id) / "inputs"
     snapshot = sandbox / "state" / "run.sqlite3"
@@ -517,7 +622,8 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     aliases.update(_external_path_aliases(store.db_path(config.run_id)))
     process = multiprocessing.get_context("spawn").Process(
         target=_serve_job,
-        args=(socket_path, state_root, state_root / ".exports", config.run_id, snapshot, aliases),
+        args=(socket_path, state_root, state_root / ".exports", config.run_id, snapshot, aliases,
+              os.getpid()),
         daemon=False,
     )
     started = False
@@ -531,15 +637,16 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         exit_code, result = _run_child(command)
         if exit_code != 0:
             raise StateError(f"isolated autonomous agent exited with status {exit_code}")
-        return result or {"status": "completed", "run_id": config.run_id}
+        if result is None:
+            raise StateError("isolated autonomous child returned no result")
+        return result
     finally:
         if started:
-            if process.is_alive():
-                process.terminate()
-            process.join(timeout=10)
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=10)
+            _terminate_process_group(process)
         socket_path.unlink(missing_ok=True)
         if socket_path.parent.is_dir() and not socket_path.parent.is_symlink():
             shutil.rmtree(socket_path.parent)
+        try:
+            _reset_private_directory(sandbox / "provider-home")
+        except Exception:
+            LOGGER.exception("could not remove the temporary provider credential copy")

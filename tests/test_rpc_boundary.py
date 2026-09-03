@@ -106,6 +106,9 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     assert result["run_id"] == "abc123"
     run_dir = store.root / "abc123"
     assert store.db_path("abc123") == run_dir / "run.sqlite"
+    boundary = json.loads((run_dir / "metadata" / "boundary.json").read_text())
+    assert boundary["isolation_mode"] == "unix-service"
+    assert boundary["isolation_metadata"] == {}
     assert protein.read_text() == (store.root / "abc123" / "inputs" / "docking-protein.pdbqt").read_text()
     with connect(store.db_path("abc123"), readonly=True) as conn:
         metadata = json.loads(conn.execute("SELECT config_json FROM run_metadata WHERE id=1").fetchone()[0])

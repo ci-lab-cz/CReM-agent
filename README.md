@@ -76,7 +76,10 @@ other intended target resources with repeatable
 `--input logical/name=/host/path`. The tool preflights isolation, atomically initializes
 or resumes the run, archives small inputs, creates a consistent read-only SQLite
 snapshot, creates a private analysis environment, starts a job-local socket service,
-launches the selected subscription client inside Bubblewrap, and cleans up the service.
+launches the selected subscription client inside Bubblewrap, and cleans up the service
+and temporary provider credential copy. The analysis snapshot is refreshed only after
+tools that can mutate authoritative state; a failed refresh produces an explicit stale
+snapshot warning without changing the mutation's successful result.
 
 Inside the namespace only `/workspace/work` and the private analysis/home/tmp areas are
 writable. The run snapshot, exact CReM DB, and archived scientific inputs are mounted

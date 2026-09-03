@@ -8,12 +8,14 @@ import pytest
 
 from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
-from crem_agent.errors import ConfigurationError
+from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.isolated import (
     IsolatedRunConfig,
     _PathAliases,
     _run_child,
+    _terminate_process_group,
     _verify_analysis_inputs,
+    _verify_isolation_manifest,
     build_bwrap_command,
     preflight_bwrap,
     prepare_provider_home,
@@ -123,6 +125,22 @@ def test_archived_analysis_inputs_are_hash_verified(tmp_path):
         _verify_analysis_inputs(run)
 
 
+def test_isolated_manifest_requires_matching_bwrap_provenance(tmp_path):
+    metadata = tmp_path / "metadata"
+    metadata.mkdir()
+    expected = {
+        "boundary": "filesystem-namespace", "bwrap_path": "/usr/bin/bwrap",
+        "bwrap_sha256": "a" * 64, "bwrap_version": "bubblewrap 1.0",
+        "mount_policy_version": 1,
+    }
+    (metadata / "boundary.json").write_text(json.dumps({
+        "isolation_mode": "same-user-bubblewrap", "isolation_metadata": expected,
+    }))
+    _verify_isolation_manifest(tmp_path, expected)
+    with pytest.raises(ConfigurationError, match="differs for bwrap_sha256"):
+        _verify_isolation_manifest(tmp_path, {**expected, "bwrap_sha256": "b" * 64})
+
+
 def test_provider_home_copies_only_selected_provider_state(tmp_path, monkeypatch):
     host_home = tmp_path / "host-home"
     (host_home / ".codex").mkdir(parents=True)
@@ -137,6 +155,25 @@ def test_provider_home_copies_only_selected_provider_state(tmp_path, monkeypatch
     assert (destination / ".codex" / "auth.json").is_file()
     assert not (destination / ".claude").exists()
     assert not (destination / ".codex" / "config.toml").exists()
+
+
+def test_provider_home_discards_agent_controlled_nested_symlinks(tmp_path, monkeypatch):
+    host_home = tmp_path / "host-home"
+    (host_home / ".codex").mkdir(parents=True)
+    (host_home / ".codex" / "auth.json").write_text('{"token":"secret"}')
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+    destination = tmp_path / "provider-home" / "codex"
+    destination.parent.mkdir()
+    destination.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (destination / ".codex").symlink_to(outside, target_is_directory=True)
+
+    prepare_provider_home("codex", destination)
+
+    assert not (outside / "auth.json").exists()
+    assert not (destination / ".codex").is_symlink()
+    assert (destination / ".codex" / "auth.json").read_text() == '{"token":"secret"}'
 
 
 def test_bwrap_preflight_reports_disabled_user_namespaces(monkeypatch):
@@ -157,6 +194,30 @@ def test_child_streams_events_and_extracts_pretty_cli_envelope(tmp_path, capsys)
     status, result = _run_child(command)
     assert status == 0 and result == {"status": "terminal"}
     assert capsys.readouterr().out.strip() == '{"type":"event"}'
+
+
+@pytest.mark.parametrize("output", ("", "{\nnot-json\n"))
+def test_child_rejects_success_without_valid_result_envelope(output):
+    with pytest.raises(StateError, match="without a valid result envelope"):
+        _run_child(["/bin/sh", "-c", f"printf %s {json.dumps(output)}"])
+
+
+def test_service_cleanup_targets_the_process_group(monkeypatch):
+    calls = []
+
+    class Process:
+        pid = 12345
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            calls.append(("join", timeout))
+
+    monkeypatch.setattr("crem_agent.isolated.os.killpg", lambda pid, sig: calls.append((pid, sig)))
+    _terminate_process_group(Process(), timeout=2)
+    assert calls[0][0] == 12345
+    assert calls[1] == ("join", 2)
 
 
 def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
