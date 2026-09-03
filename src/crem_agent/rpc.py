@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import socket
+import warnings
 from pathlib import Path
 
 from .errors import AgentToolError, QueryTooBroadError
@@ -69,4 +70,9 @@ def call(socket_path: Path | str, run_id: str, tool: str, params: dict) -> dict:
                 details=response.get("details", {}),
             )
         raise RPCError(f"{response.get('error', 'RPCError')}: {response.get('message', 'service call failed')}")
+    for warning in response.get("warnings", []):
+        if isinstance(warning, dict):
+            code = warning.get("code", "RPC_WARNING")
+            message = warning.get("message", "service returned a warning")
+            warnings.warn(f"{code}: {message}", RuntimeWarning, stacklevel=2)
     return response.get("result")

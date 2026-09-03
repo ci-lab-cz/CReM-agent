@@ -82,13 +82,14 @@ TOOL_PARAM_SCHEMAS = {
     "stop_run": _schema("reason", "detail"),
 }
 
-_ALWAYS_MUTATING_TOOLS = frozenset({
-    "select_crem_seeds", "apply_multistep_path", "start_iteration",
+MUTATING_TOOLS = frozenset({
+    "select_crem_seeds", "apply_crem_operation", "apply_multistep_path", "start_iteration",
     "record_hypothesis", "conclude_hypothesis", "record_rejection",
     "record_shortlist", "record_environment_snapshot",
     "record_service_environment_snapshot", "record_analysis_environment",
-    "submit_for_docking", "dock_pending", "dock_seeds", "finish_iteration",
-    "record_agent_state",
+    "record_custom_analysis", "analyze_interactions", "submit_for_docking",
+    "dock_pending", "dock_seeds", "finish_iteration", "record_agent_state",
+    "stop_run",
 })
 _ITERATION_STAT_TOOLS = frozenset({
     "apply_crem_operation", "filter_candidates", "deduplicate_candidates",
@@ -118,6 +119,13 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
             raise ConfigurationError("analyze_interactions cannot select a filesystem path in isolated mode")
 
 
+def tool_mutates(tool: str, params: dict) -> bool:
+    """Return whether a successful tool call can modify authoritative run state."""
+    return tool in MUTATING_TOOLS or (
+        tool in _ITERATION_STAT_TOOLS and params.get("iteration") is not None
+    )
+
+
 def _rejection_contexts(params: dict, count: int) -> list[dict]:
     contexts = params.pop("rejection_contexts", None)
     if contexts is None:
@@ -145,7 +153,7 @@ def _owned_input(service: AgentService, role: str) -> Path:
 
 def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: bool = False):
     validate_tool_params(tool, params, isolated=isolated)
-    if tool in _ALWAYS_MUTATING_TOOLS or (tool in _ITERATION_STAT_TOOLS and params.get("iteration") is not None):
+    if tool in MUTATING_TOOLS or (tool in _ITERATION_STAT_TOOLS and params.get("iteration") is not None):
         service.require_active_run()
     p = dict(params)
     if tool in {"inspect_run_state", "resume_run"}:

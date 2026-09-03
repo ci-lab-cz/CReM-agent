@@ -22,7 +22,7 @@ from .config import PropertyLimits, RunConfig
 from .errors import AgentToolError, ConfigurationError
 from .rpc import DEFAULT_SOCKET, encode_message, recv_message
 from .service import AgentService
-from .tool_api import ALLOWED_TOOLS, dispatch_tool, validate_tool_params
+from .tool_api import ALLOWED_TOOLS, dispatch_tool, tool_mutates, validate_tool_params
 from .util import source_tree_sha256
 
 
@@ -38,7 +38,8 @@ LOGGER = logging.getLogger(__name__)
 
 
 class _ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+    daemon_threads = False
+    block_on_close = True
 
 
 class AgentRPCServer:
@@ -63,7 +64,9 @@ class AgentRPCServer:
         self._locks: dict[str, threading.RLock] = {}
         self._services: dict[str, AgentService] = {}
         self._registry_lock = threading.Lock()
+        self._dispatch_context = threading.local()
         self._server: _ThreadingUnixServer | None = None
+        self._shutdown_requested = False
 
     def _prepare_socket(self) -> None:
         self.socket_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -110,7 +113,7 @@ class AgentRPCServer:
                 self._services[run_id] = service
         return service, lock
 
-    def dispatch(self, request: dict) -> object:
+    def _dispatch(self, request: dict) -> tuple[object, list[dict[str, str]]]:
         if not isinstance(request, dict):
             raise ConfigurationError("RPC request must be a JSON object")
         if set(request) - {"run_id", "tool", "params"}:
@@ -137,23 +140,55 @@ class AgentRPCServer:
         service, lock = self._service_and_lock(run_id)
         # A per-run lock deliberately serializes reads as well as writes. This is
         # small and conservative; separate runs remain concurrent.
+        warnings = []
+        mutates = tool == "import_artifact" or (
+            tool not in BOUNDARY_TOOLS and tool_mutates(tool, params)
+        )
         with lock:
-            if tool == "import_artifact":
-                result = self.store.import_artifact(service, params)
-            elif tool == "export_readonly_snapshot":
-                result = self.store.export_snapshot(run_id)
-            else:
-                result = dispatch_tool(service, tool, params, isolated=True)
-            if self.after_dispatch is not None:
-                self.after_dispatch(run_id, tool, params)
+            try:
+                if tool == "import_artifact":
+                    result = self.store.import_artifact(service, params)
+                elif tool == "export_readonly_snapshot":
+                    result = self.store.export_snapshot(run_id)
+                else:
+                    result = dispatch_tool(service, tool, params, isolated=True)
+            except Exception:
+                if self.after_dispatch is not None and mutates:
+                    self._run_after_dispatch(run_id, tool, params)
+                raise
+            if self.after_dispatch is not None and mutates:
+                warning = self._run_after_dispatch(run_id, tool, params)
+                if warning is not None:
+                    warnings.append(warning)
             if self.response_transform is not None:
                 result = self.response_transform(result)
-            return result
+            return result, warnings
+
+    def _run_after_dispatch(self, run_id: str, tool: str, params: dict) -> dict[str, str] | None:
+        try:
+            self.after_dispatch(run_id, tool, params)
+        except Exception:
+            LOGGER.exception("post-dispatch analysis snapshot refresh failed for tool=%r run_id=%r", tool, run_id)
+            return {
+                "code": "ANALYSIS_SNAPSHOT_STALE",
+                "message": "authoritative operation completed but the read-only analysis snapshot could not be refreshed",
+            }
+        return None
+
+    def dispatch(self, request: dict) -> object:
+        result, warnings = self._dispatch(request)
+        self._dispatch_context.warnings = warnings
+        return result
 
     def request_response(self, request: object) -> dict:
         try:
+            self._dispatch_context.warnings = []
             result = self.dispatch(request)
-            return {"ok": True, "result": result}
+            warnings = self._dispatch_context.warnings
+            response = {"ok": True, "result": result}
+            if warnings:
+                response["warnings"] = warnings
+            return response
         except AgentToolError as exc:
             message = str(exc)
             if self.response_transform is not None:
@@ -209,12 +244,14 @@ class AgentRPCServer:
         if self.socket_gid is not None:
             os.chown(self.socket_path, -1, self.socket_gid)
         try:
-            self._server.serve_forever(poll_interval=0.2)
+            if not self._shutdown_requested:
+                self._server.serve_forever(poll_interval=0.2)
         finally:
             self._server.server_close()
             self.socket_path.unlink(missing_ok=True)
 
     def shutdown(self) -> None:
+        self._shutdown_requested = True
         if self._server is not None:
             self._server.shutdown()
 

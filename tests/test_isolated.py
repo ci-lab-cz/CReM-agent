@@ -203,7 +203,7 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
-def test_server_hook_and_path_aliases_apply_to_success_and_known_error(tmp_path):
+def test_server_snapshot_hook_runs_only_for_mutations_and_paths_are_aliased(tmp_path):
     class Store:
         def db_path(self, _run_id):
             return tmp_path / "run.sqlite"
@@ -220,14 +220,46 @@ def test_server_hook_and_path_aliases_apply_to_success_and_known_error(tmp_path)
     try:
         server_module.dispatch_tool = lambda *_args, **_kwargs: {"path": "/host/private/a"}
         result = server.dispatch({"run_id": "r0", "tool": "summary", "params": {}})
+        mutation = server.dispatch({
+            "run_id": "r0", "tool": "record_custom_analysis", "params": {
+                "analysis_type": "TEST", "parameters": {}, "result": {}, "provenance": {},
+            },
+        })
     finally:
         server_module.dispatch_tool = original
     assert result == {"path": "/workspace/inputs/a"}
-    assert calls == [("r0", "summary", {})]
+    assert mutation == {"path": "/workspace/inputs/a"}
+    assert calls == [("r0", "record_custom_analysis", {
+        "analysis_type": "TEST", "parameters": {}, "result": {}, "provenance": {},
+    })]
     with pytest.raises(ConfigurationError, match="unavailable"):
         AgentRPCServer(
             tmp_path / "agent2.sock", Store(), disabled_tools={"export_readonly_snapshot"}
         ).dispatch({"run_id": "r0", "tool": "export_readonly_snapshot", "params": {}})
+
+
+def test_snapshot_refresh_failure_does_not_turn_committed_mutation_into_failure(tmp_path, monkeypatch):
+    class Store:
+        def db_path(self, _run_id):
+            return tmp_path / "run.sqlite"
+
+    service = SimpleNamespace(metadata={"tool_source_sha256": "UNKNOWN"})
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", Store(), service_factory=lambda _path: service,
+        after_dispatch=lambda *_args: (_ for _ in ()).throw(OSError("snapshot disk full")),
+    )
+    monkeypatch.setattr("crem_agent.server.dispatch_tool", lambda *_args, **_kwargs: {"committed": True})
+    response = server.request_response({
+        "run_id": "r0", "tool": "record_custom_analysis", "params": {
+            "analysis_type": "TEST", "parameters": {}, "result": {}, "provenance": {},
+        },
+    })
+    assert response["ok"] is True
+    assert response["result"] == {"committed": True}
+    assert response["warnings"] == [{
+        "code": "ANALYSIS_SNAPSHOT_STALE",
+        "message": "authoritative operation completed but the read-only analysis snapshot could not be refreshed",
+    }]
 
 
 @pytest.mark.bwrap_integration
