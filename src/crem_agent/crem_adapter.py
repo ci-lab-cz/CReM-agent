@@ -159,13 +159,14 @@ class CReMDatabase:
             raise ConfigurationError("offset must be non-negative")
         set_col = _quote_identifier(self.fragment_set)
         with self._connect() as conn:
-            # A global GROUP BY across the multi-billion-row radius tables takes
-            # minutes. Deterministically page eligible rowids from every allowed
-            # radius, then union/deduplicate the capped molecules in memory.
+            # Initial seeds are deliberately drawn only from radius3. A global
+            # GROUP BY across this multi-billion-row table takes minutes, so page
+            # eligible rowids deterministically and deduplicate capped molecules
+            # in memory.
             scan = max((offset + limit) * 2, 100)
             while True:
                 by_radius = []
-                for radius in range(self.radius_min, self.radius_max + 1):
+                for radius in (3,):
                     by_radius.append([dict(row) for row in conn.execute(
                         f"""SELECT r.rowid AS membership_row_id,{radius} AS membership_radius,
                                    f.core_smi_id AS fragment_id,f.core_smi,h.smi AS capped_smiles,
@@ -198,6 +199,25 @@ class CReMDatabase:
                 if all(len(rows) < scan for rows in by_radius):
                     return output[offset:offset + limit]
                 scan *= 2
+
+    def seed_fragment(self, fragment_id: int, membership_row_id: int) -> dict:
+        """Validate and return one exact radius-3 seed membership by rowid."""
+        set_col = _quote_identifier(self.fragment_set)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT f.*,f.core_smi_id AS fragment_id,h.smi AS capped_smiles,
+                           r.rowid AS membership_row_id,
+                           3 AS membership_radius,r.{set_col} AS frequency
+                    FROM radius3 r JOIN frags f ON f.core_smi_id=r.core_smi_id
+                    JOIN frags_h h ON h.core_smi_h_id=f.core_smi_h_id
+                    WHERE r.rowid=? AND r.core_smi_id=? AND r.{set_col}>0""",
+                (membership_row_id, fragment_id),
+            ).fetchone()
+        if row is None:
+            raise ConfigurationError(
+                f"fragment {fragment_id} is not the supplied radius-3 membership in the selected set"
+            )
+        return dict(row)
 
     def inspect_fragment(self, fragment_id: int, radius: int | None = None) -> dict:
         radii = [radius] if radius is not None else list(range(self.radius_min, self.radius_max + 1))

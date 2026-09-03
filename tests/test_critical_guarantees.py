@@ -355,36 +355,45 @@ def test_iteration_one_requires_finished_successful_seed_docking(run_db, repo):
         service.start_iteration()
 
 
-def test_seed_selection_accepts_membership_at_any_allowed_radius(run_db, monkeypatch):
+def test_seed_selection_validates_exact_radius3_membership(run_db, monkeypatch):
     service = AgentService(run_db)
     smiles = ["C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "CF", "CS", "N"]
 
-    def inspect_fragment(fragment_id):
-        memberships = {"3": [], "4": [{"row_id": fragment_id, "frequency": 1}], "5": []}
-        return {"capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
-                "memberships": memberships}
+    def seed_fragment(fragment_id, membership_row_id):
+        assert membership_row_id == fragment_id
+        return {"capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C"}
 
-    monkeypatch.setattr(service.crem, "inspect_fragment", inspect_fragment)
+    monkeypatch.setattr(service.crem, "seed_fragment", seed_fragment)
     selected = service.select_crem_seeds([
-        {"fragment_id": i, "rationale": "radius-4 member"} for i in range(1, 11)
+        {"fragment_id": i, "membership_row_id": i, "rationale": "radius-3 member"}
+        for i in range(1, 11)
     ])
     assert len(selected) == 10
+
+
+def test_seed_selection_requires_radius3_membership_row_id(run_db):
+    service = AgentService(run_db)
+    selections = [
+        {"fragment_id": i, "membership_row_id": i, "rationale": "radius-3 member"}
+        for i in range(1, 11)
+    ]
+    selections[0].pop("membership_row_id")
+    with pytest.raises(ConfigurationError, match="integer fragment_id and membership_row_id"):
+        service.select_crem_seeds(selections)
 
 
 def test_seed_selection_is_atomic_when_late_validation_fails(run_db, monkeypatch):
     service = AgentService(run_db)
     smiles = ["C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "not-smiles", "CS", "N"]
 
-    def inspect_fragment(fragment_id):
-        return {
-            "capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
-            "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
-        }
+    def seed_fragment(fragment_id, membership_row_id):
+        return {"capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C"}
 
-    monkeypatch.setattr(service.crem, "inspect_fragment", inspect_fragment)
+    monkeypatch.setattr(service.crem, "seed_fragment", seed_fragment)
     with pytest.raises(ChemistryError):
         service.select_crem_seeds([
-            {"fragment_id": i, "rationale": "atomic batch"} for i in range(1, 11)
+            {"fragment_id": i, "membership_row_id": i, "rationale": "atomic batch"}
+            for i in range(1, 11)
         ])
     with connect(run_db, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM mols").fetchone()[0] == 0
@@ -394,9 +403,8 @@ def test_seed_selection_is_atomic_when_late_validation_fails(run_db, monkeypatch
 def test_seed_selection_rolls_back_when_late_insert_fails(run_db, monkeypatch):
     service = AgentService(run_db)
     smiles = ["C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "CF", "CS", "N"]
-    monkeypatch.setattr(service.crem, "inspect_fragment", lambda fragment_id: {
+    monkeypatch.setattr(service.crem, "seed_fragment", lambda fragment_id, membership_row_id: {
         "capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
-        "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
     })
 
     def fail_on_eighth_seed(rank):
@@ -406,7 +414,8 @@ def test_seed_selection_rolls_back_when_late_insert_fails(run_db, monkeypatch):
     monkeypatch.setattr("crem_agent.repository._seed_batch_insert_stage", fail_on_eighth_seed)
     with pytest.raises(RuntimeError, match="batch failure"):
         service.select_crem_seeds([
-            {"fragment_id": i, "rationale": "atomic insert"} for i in range(1, 11)
+            {"fragment_id": i, "membership_row_id": i, "rationale": "atomic insert"}
+            for i in range(1, 11)
         ])
     with connect(run_db, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM mols").fetchone()[0] == 0
@@ -417,16 +426,14 @@ def test_seed_selection_can_choose_and_record_deterministic_random_stereo(run_db
     service = AgentService(run_db)
     smiles = ["CC(F)Cl", "C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "CS", "N"]
 
-    def inspect_fragment(fragment_id):
-        return {
-            "capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C",
-            "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
-        }
+    def seed_fragment(fragment_id, membership_row_id):
+        return {"capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C"}
 
-    monkeypatch.setattr(service.crem, "inspect_fragment", inspect_fragment)
-    selections = [{"fragment_id": 1, "rationale": "sample stereo",
+    monkeypatch.setattr(service.crem, "seed_fragment", seed_fragment)
+    selections = [{"fragment_id": 1, "membership_row_id": 1, "rationale": "sample stereo",
                    "stereoisomer_policy": "DETERMINISTIC_RANDOM"}]
-    selections.extend({"fragment_id": i, "rationale": "achiral"} for i in range(2, 11))
+    selections.extend({"fragment_id": i, "membership_row_id": i, "rationale": "achiral"}
+                      for i in range(2, 11))
     assert len(service.select_crem_seeds(selections)) == 10
     with connect(run_db, readonly=True) as conn:
         row = conn.execute(
@@ -441,11 +448,11 @@ def test_seed_selection_can_choose_and_record_deterministic_random_stereo(run_db
 
 def test_seed_selection_rejects_explicit_and_random_stereo_together(run_db, monkeypatch):
     service = AgentService(run_db)
-    monkeypatch.setattr(service.crem, "inspect_fragment", lambda fragment_id: {
+    monkeypatch.setattr(service.crem, "seed_fragment", lambda fragment_id, membership_row_id: {
         "capped_smiles": "CC(F)Cl", "core_smi": "[*:1]C",
-        "memberships": {"3": [{"row_id": fragment_id}], "4": [], "5": []},
     })
-    selections = [{"fragment_id": i, "rationale": "conflict"} for i in range(1, 11)]
+    selections = [{"fragment_id": i, "membership_row_id": i, "rationale": "conflict"}
+                  for i in range(1, 11)]
     selections[0].update({
         "stereoisomer_policy": "DETERMINISTIC_RANDOM",
         "stereoisomer_smiles": "C[C@H](F)Cl",

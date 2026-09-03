@@ -79,6 +79,10 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "Seed\ndockings do not count" in contract
     assert "read `missing_seeds` from `inspect_run_state`" in contract
     assert "Never use an empty `select_crem_seeds` call" in contract
+    assert "returns only radius-3 seed memberships" in contract
+    assert "selected result's `membership_row_id`" in contract
+    assert "Do not call\n`inspect_fragment` merely to revalidate seed membership" in contract
+    assert "necessary for a specific scientific decision" in contract
     assert "Target-informed seed and fragment selection" in contract
     assert "diverse, testable target-binding hypotheses" in contract
     assert "after each candidate docking batch" in contract

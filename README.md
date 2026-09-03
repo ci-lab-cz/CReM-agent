@@ -264,9 +264,11 @@ The interface includes:
   while package versions, remote repository paths, requested revisions, and commit IDs are retained.
 
 `select_crem_seeds` inserts the complete requested seed batch atomically. A selection
-with unassigned stereochemistry may provide either an explicit `stereoisomer_smiles`
-or `stereoisomer_policy: "DETERMINISTIC_RANDOM"`. The latter samples reproducibly from
-the complete enumeration using the frozen run seed; the selected isomer and policy are
+must include the `fragment_id` and `membership_row_id` from a radius-3
+`query_seed_fragments` result. A selection with unassigned stereochemistry may provide
+either an explicit `stereoisomer_smiles` or
+`stereoisomer_policy: "DETERMINISTIC_RANDOM"`. The latter samples reproducibly from the
+complete enumeration using the frozen run seed; the selected isomer and policy are
 stored in the seed record.
 
 Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-user development/tests only. A production search agent receives neither repository access nor an authoritative DB path and must use the socket tools. Candidate insertion remains internal and goes through `AgentService.submit_for_docking`, which enforces server-token replay and provenance validation.

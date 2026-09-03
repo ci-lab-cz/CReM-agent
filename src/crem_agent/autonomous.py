@@ -80,7 +80,8 @@ _TOOL_NOTES = {
         "select_crem_seeds request without a probing mutation"
     ),
     "select_crem_seeds": (
-        "selections must contain exactly the missing seed count; each item has fragment_id, rationale, "
+        "selections must contain exactly the missing seed count; each item has fragment_id, "
+        "membership_row_id from its radius-3 query_seed_fragments result, rationale, "
         "optional metrics, and either optional stereoisomer_smiles or "
         "stereoisomer_policy=DETERMINISTIC_RANDOM; the latter is reproducible, not uncontrolled randomness"
     ),
@@ -306,7 +307,12 @@ the successful-docking budget and fixed docking protocol.
 
 During initial seeding, read `missing_seeds` from `inspect_run_state` and submit exactly
 that many selections. Never use an empty `select_crem_seeds` call to discover the
-required count.
+required count. `query_seed_fragments` returns only radius-3 seed memberships; preserve
+each selected result's `membership_row_id` in `select_crem_seeds`. Do not call
+`inspect_fragment` merely to revalidate seed membership: the seed query already
+provides the authoritative membership and selection revalidates its exact row. Use
+`inspect_fragment` during seeding only when its detailed environment information is
+necessary for a specific scientific decision.
 
 Target-informed seed and fragment selection:
 

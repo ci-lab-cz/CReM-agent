@@ -705,11 +705,14 @@ class AgentService:
             raise ConfigurationError(f"exactly {remaining} autonomous CReM seed selections are required")
         prepared = []
         for selection in selections:
-            fragment_id = int(selection["fragment_id"])
-            fragment = self.crem.inspect_fragment(fragment_id)
-            if not any(fragment["memberships"][str(radius)]
-                       for radius in range(self.metadata["radius_min"], self.metadata["radius_max"] + 1)):
-                raise ConfigurationError(f"fragment {fragment_id} does not belong to selected set")
+            try:
+                fragment_id = int(selection["fragment_id"])
+                membership_row_id = int(selection["membership_row_id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ConfigurationError(
+                    "each seed selection requires integer fragment_id and membership_row_id"
+                ) from exc
+            fragment = self.crem.seed_fragment(fragment_id, membership_row_id)
             policy = selection.get("stereoisomer_policy")
             explicit = selection.get("stereoisomer_smiles")
             if policy not in (None, "DETERMINISTIC_RANDOM"):

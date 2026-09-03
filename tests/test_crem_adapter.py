@@ -37,7 +37,18 @@ def test_seed_query_returns_valid_capped_structures(cremdb):
     rows = cremdb.seed_fragments(limit=12)
     assert len(rows) == 12
     assert all("*" not in row["capped_smiles"] for row in rows)
-    assert {row["membership_radius"] for row in rows} == {3, 4, 5}
+    assert {row["membership_radius"] for row in rows} == {3}
+
+
+def test_seed_membership_is_validated_by_exact_radius3_row(cremdb):
+    candidate = cremdb.seed_fragments(limit=1)[0]
+    validated = cremdb.seed_fragment(
+        candidate["fragment_id"], candidate["membership_row_id"]
+    )
+    assert validated["fragment_id"] == candidate["fragment_id"]
+    assert validated["membership_radius"] == 3
+    with pytest.raises(ConfigurationError, match="radius-3 membership"):
+        cremdb.seed_fragment(candidate["fragment_id"], -1)
 
 
 def test_fragment_inspection_is_selected_set_only(cremdb):
