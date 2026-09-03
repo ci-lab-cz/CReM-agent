@@ -1,7 +1,13 @@
 import pytest
 
 from crem_agent.chemistry import properties
-from crem_agent.errors import BudgetError, ChemistryError, DuplicateMoleculeError, StateError
+from crem_agent.errors import (
+    BudgetError,
+    ChemistryError,
+    ConfigurationError,
+    DuplicateMoleculeError,
+    StateError,
+)
 from crem_agent.repository import optimization_score, score_direction
 from crem_agent.schema import connect
 from conftest import add_candidate, add_seed, issue_candidate_token
@@ -242,3 +248,15 @@ def test_persisted_direction_controls_ranking(repo):
     with connect(repo.path) as c:
         c.execute("UPDATE run_metadata SET docking_score_direction='maximize' WHERE id=1")
     assert repo.best_molecules(1)[0]["id"] == "seed-01"
+
+
+@pytest.mark.parametrize("limit", [0, -1, 501, True, 1.5, "10"])
+def test_best_molecules_rejects_invalid_limit(repo, limit):
+    with pytest.raises(ConfigurationError, match="limit"):
+        repo.best_molecules(limit=limit)
+
+
+@pytest.mark.parametrize("offset", [-1, True, 1.5, "1"])
+def test_best_molecules_rejects_invalid_offset(repo, offset):
+    with pytest.raises(ConfigurationError, match="offset"):
+        repo.best_molecules(offset=offset)

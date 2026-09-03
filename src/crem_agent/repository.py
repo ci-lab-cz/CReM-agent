@@ -8,7 +8,7 @@ from typing import Any, Iterable
 
 from .chemistry import MolecularProperties, canonical_smiles, select_stereoisomer, validate_final
 from .config import PropertyLimits
-from .errors import BudgetError, ChemistryError, DuplicateMoleculeError, StateError
+from .errors import BudgetError, ChemistryError, ConfigurationError, DuplicateMoleculeError, StateError
 from .schema import connect
 from .util import canonical_json, utcnow
 
@@ -523,6 +523,10 @@ class RunRepository:
         return max((optimization_score(v, backend) for v in scores), default=None)
 
     def best_molecules(self, limit: int = 20, generated_only: bool = False, offset: int = 0) -> list[dict]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+            raise ConfigurationError("limit must be an integer from 1 to 500")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ConfigurationError("offset must be a non-negative integer")
         md = self.metadata()
         direction = "DESC" if md["docking_score_direction"] == "maximize" else "ASC"
         where = "docking_status='SUCCESS' AND docking_score IS NOT NULL"
