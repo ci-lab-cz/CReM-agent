@@ -2,12 +2,14 @@ import json
 import os
 import signal
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from crem_agent.cli import main as cli_main
+from crem_agent.cli import _parse_scientific_inputs, main as cli_main
+from crem_agent.cli_support import CLIError
 from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.isolated import (
@@ -20,6 +22,7 @@ from crem_agent.isolated import (
     preflight_isolated_provider,
     _verify_analysis_inputs,
     _verify_isolation_manifest,
+    _verify_requested_protein_h,
     build_bwrap_command,
     preflight_bwrap,
     prepare_provider_home,
@@ -65,6 +68,8 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     snapshot.touch()
     inputs = tmp_path / "persistent" / "service-runs" / "target-r0" / "inputs"
     inputs.mkdir(parents=True)
+    (inputs / "analysis").mkdir()
+    (inputs / "analysis" / "protein_h.pdb").write_text("ATOM")
     socket_dir = sandbox / "service-host"
     socket_dir.mkdir()
     provider_home = sandbox / "provider-home" / "codex"
@@ -89,6 +94,7 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     assert not any(source == str(tmp_path) for _kind, source, _target in mounts)
     assert "--unshare-user" in command and "--cap-drop" in command
     assert "CREM_AGENT_FILESYSTEM_ISOLATED" in command
+    assert "CREM_AGENT_PROTEIN_H_PATH" in command
     assert command[-2:] != [] and "/workspace/work" in command
 
 
@@ -128,6 +134,31 @@ def test_archived_analysis_inputs_are_hash_verified(tmp_path):
     archived.write_text("changed")
     with pytest.raises(ConfigurationError, match="differs from initialization"):
         _verify_analysis_inputs(run)
+
+
+def test_resumed_protein_h_must_match_immutable_archived_input(tmp_path):
+    from crem_agent.util import file_sha256
+
+    run = tmp_path / "run"
+    metadata = run / "metadata"
+    metadata.mkdir(parents=True)
+    protein_h = tmp_path / "protein_h.pdb"
+    protein_h.write_text("ATOM hydrogenated")
+    (metadata / "boundary.json").write_text(json.dumps({
+        "analysis_inputs": [{
+            "logical_name": "protein_h.pdb",
+            "sha256": file_sha256(protein_h),
+        }],
+    }))
+
+    _verify_requested_protein_h(run, {"protein_h.pdb": protein_h})
+    protein_h.write_text("different")
+    with pytest.raises(ConfigurationError, match="differs from the immutable input"):
+        _verify_requested_protein_h(run, {"protein_h.pdb": protein_h})
+
+    (metadata / "boundary.json").write_text(json.dumps({"analysis_inputs": []}))
+    with pytest.raises(ConfigurationError, match="cannot be added"):
+        _verify_requested_protein_h(run, {"protein_h.pdb": protein_h})
 
 
 def test_isolated_manifest_requires_matching_bwrap_provenance(tmp_path):
@@ -360,6 +391,8 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
     docking = tmp_path / "target" / "config.yml"
     docking.parent.mkdir()
     docking.write_text("{}")
+    protein_h = tmp_path / "target" / "protein_h.pdb"
+    protein_h.write_text("ATOM")
     observed = {}
 
     def fake_run(config):
@@ -371,15 +404,38 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
         "isolated-run", "--run", "r0", "--workspace", str(tmp_path / "local-scratch"),
         "--crem-db", str(crem), "--docking-config", str(docking),
         "--agent", "claude", "--model", "sonnet", "--effort", "low",
+        "--protein-h", str(protein_h),
         "--input", f"reference/ligand.sdf={crem}",
     ])
     assert status == 0
     config = observed["config"]
     assert config.workspace_root == tmp_path / "local-scratch"
     assert config.state_root == docking.parent.resolve() / "service-runs"
-    assert config.scientific_inputs == {"reference/ligand.sdf": crem}
+    assert config.scientific_inputs == {
+        "protein_h.pdb": protein_h,
+        "reference/ligand.sdf": crem,
+    }
     assert config.agent == "claude" and config.effort == "low"
     assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_protein_h_rejects_conflicting_generic_input(tmp_path):
+    with pytest.raises(CLIError, match="conflicts with --input"):
+        _parse_scientific_inputs(
+            [f"protein_h.pdb={tmp_path / 'other.pdb'}"], tmp_path / "protein.pdb"
+        )
+
+
+def test_protein_h_requires_existing_pdb(tmp_path):
+    config = _isolated_config(tmp_path)
+    wrong_format = tmp_path / "protein_h.mol2"
+    wrong_format.write_text("protein")
+    with pytest.raises(ConfigurationError, match=r"\.pdb file"):
+        replace(config, scientific_inputs={"protein_h.pdb": wrong_format}).validate()
+    with pytest.raises(ConfigurationError, match="does not exist"):
+        replace(
+            config, scientific_inputs={"protein_h.pdb": tmp_path / "missing.pdb"}
+        ).validate()
 
 
 def test_server_snapshot_hook_runs_only_for_mutations_and_paths_are_aliased(tmp_path):

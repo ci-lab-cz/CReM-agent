@@ -27,7 +27,7 @@ _SAFE_ENV_NAMES = frozenset({
     "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "VIRTUAL_ENV", "LD_LIBRARY_PATH",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
-    "CREM_AGENT_FILESYSTEM_ISOLATED",
+    "CREM_AGENT_FILESYSTEM_ISOLATED", "CREM_AGENT_PROTEIN_H_PATH",
 })
 _SAFE_ENV_PREFIXES = (
     "CUDA_", "NVIDIA_", "SLURM_", "OMP_", "MKL_", "OPENBLAS_",
@@ -445,6 +445,14 @@ All authoritative mutations must use the typed command prefix above through
 `/workspace/service/agent.sock`. Host paths, the user's normal home, neighboring
 projects, targets, configurations, databases, and previous runs are intentionally not
 visible. Do not attempt to locate or bypass those boundaries.
+"""
+            protein_h = os.environ.get("CREM_AGENT_PROTEIN_H_PATH")
+            if protein_h == "/workspace/inputs/analysis/protein_h.pdb":
+                contract += f"""
+
+The provided hydrogenated protein PDB is available read-only at `{protein_h}`. Use it
+for ProLIF or other interaction analyses when appropriate. It is analysis evidence
+only and cannot replace the frozen receptor used by authoritative docking.
 """
         (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
         _atomic_json(

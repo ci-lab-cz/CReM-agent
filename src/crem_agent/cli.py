@@ -113,6 +113,11 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     isolated.add_argument("--input-seeds", type=Path)
     isolated.add_argument(
+        "--protein-h", "--protein_h", dest="protein_h", type=Path,
+        help=("hydrogenated protein PDB archived for agent analysis/ProLIF only; "
+              "does not change the docking receptor"),
+    )
+    isolated.add_argument(
         "--input", action="append", default=[], metavar="LOGICAL_NAME=PATH",
         help="additional scientific input archived and exposed read-only; may be repeated",
     )
@@ -163,7 +168,7 @@ def _run_autonomous(config: AutonomousConfig):
         raise translate_filesystem_error(exc) from exc
 
 
-def _parse_scientific_inputs(values: list[str]) -> dict[str, Path]:
+def _parse_scientific_inputs(values: list[str], protein_h: Path | None = None) -> dict[str, Path]:
     result = {}
     for value in values:
         name, separator, path = value.partition("=")
@@ -172,6 +177,14 @@ def _parse_scientific_inputs(values: list[str]) -> dict[str, Path]:
         if name in result:
             raise CLIError("InvalidArguments", f"duplicate --input logical name: {name}")
         result[name] = Path(path)
+    if protein_h is not None:
+        logical_name = "protein_h.pdb"
+        if logical_name in result:
+            raise CLIError(
+                "InvalidArguments",
+                "--protein-h conflicts with --input protein_h.pdb=PATH",
+            )
+        result[logical_name] = protein_h
     return result
 
 
@@ -246,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
                 state_root=state_root,
                 run_config=run_config,
                 input_seeds=args.input_seeds,
-                scientific_inputs=_parse_scientific_inputs(args.input),
+                scientific_inputs=_parse_scientific_inputs(args.input, args.protein_h),
                 agent=args.agent,
                 model=args.model,
                 effort=args.effort,

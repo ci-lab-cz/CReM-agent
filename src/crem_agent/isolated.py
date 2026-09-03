@@ -63,6 +63,11 @@ class IsolatedRunConfig:
             raise ConfigurationError("isolated-run requires an explicit model")
         if (self.run_config.agent_provider, self.run_config.agent_model) != (self.agent, self.model):
             raise ConfigurationError("isolated agent/model must match the immutable run configuration")
+        protein_h = (self.scientific_inputs or {}).get("protein_h.pdb")
+        if protein_h is not None and not protein_h.is_file():
+            raise ConfigurationError(f"hydrogenated protein PDB does not exist: {protein_h}")
+        if protein_h is not None and protein_h.suffix.lower() != ".pdb":
+            raise ConfigurationError("--protein-h must reference a .pdb file")
         workspace = self.workspace_root.expanduser().resolve()
         state = self.state_root.expanduser().resolve()
         if workspace == state or workspace.is_relative_to(state) or state.is_relative_to(workspace):
@@ -436,6 +441,33 @@ def _verify_analysis_inputs(run_dir: Path) -> None:
             raise ConfigurationError(f"archived analysis input differs from initialization: {relative}")
 
 
+def _verify_requested_protein_h(run_dir: Path, scientific_inputs: dict[str, Path] | None) -> None:
+    requested = (scientific_inputs or {}).get("protein_h.pdb")
+    if requested is None:
+        return
+    try:
+        manifest = json.loads(
+            (run_dir / "metadata" / "boundary.json").read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError("isolated run boundary manifest is unreadable or invalid") from exc
+    recorded = next(
+        (
+            item for item in manifest.get("analysis_inputs", [])
+            if isinstance(item, dict) and item.get("logical_name") == "protein_h.pdb"
+        ),
+        None,
+    )
+    if recorded is None:
+        raise ConfigurationError(
+            "--protein-h cannot be added when resuming a run initialized without it"
+        )
+    if file_sha256(requested) != recorded.get("sha256"):
+        raise ConfigurationError(
+            "--protein-h differs from the immutable input archived at initialization"
+        )
+
+
 def _verify_isolation_manifest(run_dir: Path, expected: dict) -> None:
     try:
         manifest = json.loads((run_dir / "metadata" / "boundary.json").read_text(encoding="utf-8"))
@@ -656,6 +688,11 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         command.extend(("--setenv", "CODEX_HOME", "/workspace/home/.codex"))
     else:
         command.extend(("--setenv", "CLAUDE_CONFIG_DIR", "/workspace/home/.claude"))
+    if (inputs / "analysis" / "protein_h.pdb").is_file():
+        command.extend((
+            "--setenv", "CREM_AGENT_PROTEIN_H_PATH",
+            "/workspace/inputs/analysis/protein_h.pdb",
+        ))
     if provider_runtime.sandbox_executable != f"/workspace/tool/provider/{config.agent}":
         command.extend((
             "--symlink", provider_runtime.sandbox_executable,
@@ -845,6 +882,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     )
     run_dir = store.run_dir(config.run_id, require_exists=False)
     if run_dir.exists():
+        _verify_requested_protein_h(run_dir, config.scientific_inputs)
         service = AgentService.resume(store.db_path(config.run_id), expected=config.run_config)
         if service.metadata["agent_provider"] != config.agent or service.metadata["agent_model"] != config.model:
             raise ConfigurationError("requested agent/model differs from the existing authoritative run")

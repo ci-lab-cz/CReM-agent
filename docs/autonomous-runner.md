@@ -46,6 +46,11 @@ Network is not isolated, because subscription clients and optional analysis pack
 installation require it. This is a filesystem/provenance boundary, not network
 containment or hostile multi-tenant isolation.
 
+When supplied, `--protein-h PATH` archives the hydrogenated protein PDB at
+`/workspace/inputs/analysis/protein_h.pdb` and tells the autonomous agent to use that
+logical file for ProLIF or related interaction analysis. This input is analysis-only;
+it cannot replace the immutable receptor used by the docking service.
+
 For authentication, the launcher copies only the selected provider's required
 subscription file(s) into the selected provider's private sandbox home. It never mounts
 both provider directories or the full host home. Provider session/cache state persists

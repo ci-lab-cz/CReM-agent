@@ -72,6 +72,9 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     prefix, codex, client = _environment(tmp_path)
     monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
+    monkeypatch.setenv(
+        "CREM_AGENT_PROTEIN_H_PATH", "/workspace/inputs/analysis/protein_h.pdb"
+    )
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
     runner = AutonomousRunner(AutonomousConfig(
@@ -82,6 +85,8 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     contract = runner._write_contract()
     assert "/workspace/run.sqlite3" in contract
     assert "/workspace/crem-db/v2.db" in contract
+    assert "/workspace/inputs/analysis/protein_h.pdb" in contract
+    assert "cannot replace the frozen receptor" in contract
     assert "development_db" not in contract
     manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
     assert "export_readonly_snapshot" not in manifest["tools"]

@@ -63,6 +63,7 @@ crem-agent isolated-run \
   --backend qvina \
   --docking-config /path/to/LTA4H-P09960/config_qvina.yml \
   --receptor /path/to/LTA4H-P09960/receptor.pdbqt \
+  --protein-h /path/to/LTA4H-P09960/protein_h.pdb \
   --agent codex \
   --model gpt-5.4-mini \
   --effort low \
@@ -87,6 +88,11 @@ The provider runtime is mounted read-only as either a native executable or a rec
 official package root with its layout preserved. Unknown wrappers fail before run
 initialization; the launcher never compensates by mounting a whole home, Conda
 environment, or project tree.
+
+`--protein-h` archives a hydrogenated protein PDB as the read-only logical input
+`/workspace/inputs/analysis/protein_h.pdb` and identifies it in the agent contract for
+ProLIF and other interaction analysis. It is analysis-only and never replaces the
+receptor or any other component of the frozen docking protocol.
 
 Inside the namespace only `/workspace/work` and the private analysis/home/tmp areas are
 writable. The run snapshot, exact CReM DB, and archived scientific inputs are mounted
