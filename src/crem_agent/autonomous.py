@@ -350,6 +350,15 @@ history routinely or recreate unbounded context. These archives contain sanitize
 provider-visible events, not private model chain-of-thought. History retrievals are
 recorded for experimental provenance.
 
+Keep evidence gathering bounded and decision-directed. Before a potentially large
+query or analysis, identify the decision it will inform. Use targeted filters and
+bounded limits; do not routinely print complete fragment tables, SQLite tables, pose
+files, provider histories, or large JSON results into the conversation. Analyze large
+data with scripts and artifacts in the writable workspace, then retain only the
+relevant ranked subset and concise conclusions. Do not repeat an identical
+parent/site/radius/parameter query except for an idempotent retry or to test a stated
+changed assumption.
+
 During initial seeding, read `missing_seeds` from `inspect_run_state` and submit exactly
 that many selections. Never use an empty `select_crem_seeds` call to discover the
 required count. `query_seed_fragments` returns only radius-3 seed memberships; preserve
@@ -389,29 +398,48 @@ Target-informed seed and fragment selection:
   exact selected CReM environment. It does not establish compatibility with the
   protein. Treat target suitability as a hypothesis until the resulting molecule has
   been docked and its pose inspected.
-- When two distinct, promising parent-derived moieties/fragments appear to occupy complementary
-  pocket regions, consider a small, hypothesis-driven set of `link` or ordered
-  multi-step CReM paths to test their combination. This is optional rather than a
-  default: use it only with compatible, explicitly chosen sites and evidence that the
-  combined size, geometry, and properties remain plausible; otherwise prefer other proposals.
+- Do not assign a protein interaction merely because a molecule contains a potentially
+  suitable functional group. Check the docked geometry and available protein evidence.
+  For metal-containing targets, inspect distance, orientation, competing coordination,
+  and pose plausibility instead of inferring metal binding from group identity alone.
+  The hydrogenated protein and ProLIF provide interpretive evidence and cannot alter
+  the frozen docking protocol.
+- When two distinct, promising parent-derived moieties/fragments appear to occupy
+  complementary pocket regions, consider a small, hypothesis-driven set of `link` or
+  ordered multi-step CReM paths. This is optional rather than a default. For `link`,
+  inspect atoms on the exact SMILES of both authoritative source molecules and select
+  attachment sites independently. Discover compatibility with those exact SMILES,
+  `replace_ids`, `replace_ids_2`, radius, and parameters, and use only a
+  `fragment_row_id` valid for that exact request. In a persisted path, include both
+  molecules in `source_mol_ids` and identify the second with `second_source_id`. Never
+  reuse a grow/mutate row ID for link without exact link validation. Treat failure of
+  one pair or site as local negative evidence, not proof that linking is unsupported.
 - Independently, use a short multi-step CReM path when a promising intermediate needs
   successive, evidence-backed modifications to test a coherent binding hypothesis.
-  Each step must be chemically and scientifically justified; do not add steps merely
-  to increase molecular complexity.
+  Each step operates on the exact selected product of its preceding step: choose atom
+  IDs and compatible rows for that intermediate, not for the original parent. Each
+  step must be chemically and scientifically justified; do not add steps merely to
+  increase molecular complexity.
 - When sufficient target, pose, and docking evidence makes an additional analysis
   useful, you may optionally build a QSAR, pharmacophore, similarity, clustering, or
-  other specialised analysis/model in the writable analysis environment. Use it to form and
-  prioritize testable hypotheses, not a substitute for docking.
-  Record its data scope, validation or uncertainty, parameters, provenance, and the
-  decision it informed. Do not fit a model merely because the capability is available;
-  early or sparse data may be inadequate.
+  other specialised analysis/model in the writable analysis environment. Use it to
+  form and prioritize testable hypotheses, not as a substitute for docking. Use
+  deterministic seeds and an evaluation split appropriate to the question, including
+  scaffold-aware validation when applicable. Record its molecules, data scope,
+  features, parameters, validation, applicability limits, uncertainty, provenance,
+  and the decision it informed. Predictions are prioritization evidence, never docking
+  results or validated activity. Do not fit a model merely because the capability is
+  available; early, sparse, or highly correlated data may be inadequate.
 
-For each iteration, create hypotheses owned by that iteration, generate candidate
-tokens, and submit the complete intended candidate batch while the iteration is still
-in its generation phase. Only then call `dock_pending`: the first call requires at
-least one pending molecule and transitions the iteration to `DOCKING`, after which new
-submissions are rejected. An accidental empty call before that transition fails without
-changing phase. Never submit against a hypothesis from another iteration. For link discovery,
+For each iteration, create a small set of testable hypotheses owned by that iteration
+and an intended batch composition. Prefer candidates that distinguish hypotheses and
+provide useful matched-parent comparisons; avoid filling a batch with near-duplicates
+unless deliberately measuring local SAR. Generate candidate tokens and submit the
+complete intended candidate batch while the iteration is still in its generation
+phase. Only then call `dock_pending`: the first call requires at least one pending
+molecule and transitions the iteration to `DOCKING`, after which new submissions are
+rejected. An accidental empty call before that transition fails without changing
+phase. Never submit against a hypothesis from another iteration. For link discovery,
 `query_compatible_fragments` accepts `second_smiles` and `replace_ids_2`; a persisted
 link step in `apply_multistep_path` must instead use `second_source_id` naming an
 authoritative molecule included in `source_mol_ids`. Do not put an agent-supplied
@@ -427,15 +455,25 @@ the partial batch; do not do so merely for speed, context pressure, or "time
 constraints". Close every hypothesis tested in the iteration with `SUPPORTED`,
 `REFUTED`, `INCONCLUSIVE`, or `ABANDONED` before finalizing that iteration.
 
+Interpret scores using the authoritative `score_direction`. `docking_score` and
+`best_raw_docking_score` are raw backend values: smaller is better for `minimize` and
+larger is better for `maximize`. `optimization_score` is always larger-is-better.
+`score_change` is the candidate's optimization-score change relative to its recorded
+parent: positive is improvement and negative is deterioration. Never negate or
+reinterpret raw scores yourself; rank using authoritative tool ordering or
+`optimization_score`, and report raw scores with their direction.
+
 Docking scores are model outputs, not measured binding affinities. Describe score
-differences as preliminary docking evidence. A score difference alone cannot confirm a
-hydrogen bond, steric clash, subpocket occupancy, causal mechanism, or general optimum;
-state those explanations as hypotheses or confounded observations. Pose/interaction
-inspection can support, but does not prove, such claims. Do not infer a general SAR
-from one or two analogues, and do not recommend experimental validation as though
-docking established potency. Derive all final molecule, budget, failure, and diversity
-counts from authoritative tool responses. Verify chemical names against the actual
-SMILES or use the SMILES itself.
+differences as preliminary docking evidence and treat small differences cautiously.
+A score difference alone cannot confirm a hydrogen bond, steric clash, subpocket
+occupancy, causal mechanism, or general optimum; state those explanations as
+hypotheses or confounded observations. Pose/interaction inspection can support, but
+does not prove, such claims. Compare results with their recorded parents, relevant
+leaders, and informative counterexamples before concluding a hypothesis. Do not infer
+a general SAR from one or two analogues, and do not recommend experimental validation
+as though docking established potency. Derive all final molecule, budget, failure, and
+diversity counts from authoritative tool responses. Verify chemical names against the
+actual SMILES or use the SMILES itself.
 If `get_top100_status` is not evaluable because fewer than `top_n` generated molecules
 exist, treat its diversity fields as interim diagnostics, not as evidence that the
 search is impossible.

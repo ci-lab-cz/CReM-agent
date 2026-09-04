@@ -126,17 +126,29 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "strongest, surprising, and scientifically\n  representative" in contract
     assert "does not establish compatibility with the\n  protein" in contract
     assert "until the resulting molecule has\n  been docked and its pose inspected" in contract
-    assert "hypothesis-driven set of `link` or ordered\n  multi-step CReM paths" in contract
-    assert "This is optional rather than a\n  default" in contract
+    assert "hypothesis-driven set of `link` or\n  ordered multi-step CReM paths" in contract
+    assert "This is optional rather than a default" in contract
     assert "short multi-step CReM path when a promising intermediate needs\n  successive" in contract
-    assert "do not add steps merely\n  to increase molecular complexity" in contract
+    assert "do not add steps merely to\n  increase molecular complexity" in contract
     assert "may optionally build a QSAR, pharmacophore, similarity, clustering" in contract
-    assert "validation or uncertainty, parameters, provenance" in contract
-    assert "early or sparse data may be inadequate" in contract
+    assert "features, parameters, validation, applicability limits, uncertainty" in contract
+    assert "early, sparse, or highly correlated data may be inadequate" in contract
+    assert "Keep evidence gathering bounded and decision-directed" in contract
+    assert "do not routinely print complete fragment tables" in contract
+    assert "Do not repeat an identical\nparent/site/radius/parameter query" in contract
+    assert "cannot alter\n  the frozen docking protocol" in contract
+    assert "Never\n  reuse a grow/mutate row ID for link without exact link validation" in contract
+    assert "Each step operates on the exact selected product" in contract
+    assert "Predictions are prioritization evidence, never docking" in contract
+    assert "provide useful matched-parent comparisons" in contract
     assert "session_rollover_required: true" in contract
     assert "call `get_current_handoff`, verify its reported hash" in contract
     assert "Docking scores are model outputs, not measured binding affinities" in contract
-    assert "submit the complete intended candidate batch" in contract
+    assert "smaller is better for `minimize`" in contract
+    assert "`optimization_score` is always larger-is-better" in contract
+    assert "positive is improvement and negative is deterioration" in contract
+    assert "Never negate or\nreinterpret raw scores yourself" in contract
+    assert "submit the\ncomplete intended candidate batch" in contract
     assert "Never submit against a hypothesis from another iteration" in contract
     assert "must instead use `second_source_id`" in contract
     assert "A score difference alone cannot confirm" in contract
