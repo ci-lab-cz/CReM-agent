@@ -117,12 +117,86 @@ On the first invocation the launcher:
 6. records JSON events and atomically persists the provider session ID immediately;
 7. allows the agent to use only typed RPC calls for authoritative mutations;
 8. checks authoritative state when the agent completes a turn;
-9. resumes the same thread neutrally if the run is still active;
-10. returns the deterministic final summary only after `stop_run` is recorded.
+9. atomically creates a bounded authoritative handoff and retires the provider session
+   at configured completed-iteration boundaries;
+10. starts a fresh session from that handoff, or resumes the same active thread when no
+    rollover is due;
+11. returns the deterministic final summary only after `stop_run` is recorded.
 
 The generated contract contains scientific responsibilities and invariants, not a
 parent/fragment/site/ranking algorithm. The agent remains free to invent and revise its
 strategy.
+
+## Bounded iteration handoff and session rollover
+
+Provider transcripts grow with every tool result. Resuming one session for a whole run
+therefore makes later turns repeatedly reread an increasingly large context. A compact
+file alone cannot prevent that growth while the same provider session remains active.
+
+The default immutable run policy is `--session-rollover-every 1`. When
+`finish_iteration` successfully completes an eligible iteration, one SQLite transaction
+reconciles its counters, stores its state snapshot, builds a canonical handoff, records
+the rollover, and marks the active provider session `RETIRED`. Eligibility requires no
+pending docking, an authoritative state snapshot, a configured boundary, and remaining
+docking budget. Retrying the identical completion is idempotent; changing the completed
+iteration payload is rejected.
+
+The handoff is generated deterministically from authoritative SQLite state rather than
+by asking the model to summarize itself. It contains bounded structured strategy and
+next-step priorities from `finish_iteration.state`, the top 20 generated molecules,
+active/recent hypotheses, recent iteration conclusions and analysis references,
+diversity status, and budget. Strings, nesting, lists, and each agent-provided state
+section are bounded, and canonical JSON may not exceed 64 KiB. Poses, complete analysis
+payloads, credentials, and host paths are excluded or redacted. Its SHA-256 is stored
+and verified by `get_current_handoff`.
+
+After retirement, `start_iteration` returns `SessionRolloverRequired` until a fresh
+provider session is registered. Read-only inspection and terminal stopping remain
+available. The runner consults SQLite before every resume, so a crash after retirement
+but before updating disposable `orchestrator.json` cannot accidentally resume the old
+session. The new session receives a short instruction to read the contract, inspect the
+run, retrieve the current handoff, and verify its hash. Use
+`--session-rollover-every N` for a wider boundary or `--no-session-rollover` to disable
+rollover. No rollover is created once the successful-docking budget is exhausted.
+
+### On-demand full provider history
+
+Compaction does not discard provider-emitted history. The runner sends each sanitized
+event to the service as it arrives. The service re-sanitizes it, compresses it as an
+independent gzip member, appends it to a session-specific service-owned archive, fsyncs
+the archive, and records its sequence, byte offset, sizes, event type, iteration, and
+SHA-256 in SQLite. Concatenated members keep the complete sanitized archive readable as
+ordinary gzip JSONL while permitting integrity-checked random access to one event.
+
+Archive paths and compressed files are never mounted into the sandbox or returned by an
+RPC. At rollover, the retired session's disposable JSONL transcript is removed from the
+writable workspace after all streamed events have been archived. This makes the typed
+history interface the only path from a fresh session to retired provider transcripts.
+Provider token totals are accumulated separately before that disposable file is
+removed.
+
+The agent may use three read-only scientific-history operations:
+
+```text
+list_provider_sessions
+search_session_history
+get_session_history_page
+```
+
+Session listing uses a stable opaque cursor. Search accepts optional session, iteration,
+tool, molecule, and hypothesis filters, scans at most 2,000 indexed events per call, and
+at most 32 MiB of uncompressed event data per call, and returns short excerpts plus a
+continuation cursor. Page retrieval can continue through an individual large event
+using a sequence and UTF-8 byte offset encoded in its opaque cursor. Content and
+event-count bounds keep the complete JSON response at or below 64 KiB, including JSON
+escaping on the actual RPC wire.
+
+Each listing, search, or page retrieval writes a small audit row containing the active
+requesting session, requested session, sanitized request, result count, and returned
+wire bytes. These audit writes do not alter molecular state and do not trigger an
+analysis-snapshot backup. The archive includes only content actually emitted by the
+provider—messages, tool calls/results, scientific explanations, and errors. It cannot
+contain private model chain-of-thought that the provider never exposed.
 
 ## Restart and failure
 

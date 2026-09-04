@@ -79,7 +79,8 @@ crem-agent isolated-run \
   --model gpt-5.4-mini \
   --effort low \
   --max-successful-dockings 50 \
-  --max-dock-batch 10
+  --max-dock-batch 10 \
+  --session-rollover-every 1
 ```
 
 `--max-successful-dockings` is a completion target as well as a hard upper bound.
@@ -105,6 +106,29 @@ The provider runtime is mounted read-only as either a native executable or a rec
 official package root with its layout preserved. Unknown wrappers fail before run
 initialization; the launcher never compensates by mounting a whole home, Conda
 environment, or project tree.
+
+By default, each completed nonterminal iteration retires the current provider session
+and the next iteration starts in a fresh Claude/Codex session. Before retirement, the
+service atomically stores a deterministic handoff with the top 20 generated molecules,
+bounded strategy/evidence, recent hypotheses and conclusions, diversity status, and
+remaining budget. The canonical handoff is capped at 64 KiB and survives loss of the
+disposable workspace. The fresh session retrieves it with `get_current_handoff`; it
+does not reread the unbounded prior provider transcript. Use
+`--session-rollover-every N` to retain one session for N completed iterations, or
+`--no-session-rollover` to disable this behavior. The policy is immutable on resume,
+and no rollover is created after the docking budget reaches zero.
+
+The complete provider-emitted event stream is also retained after sanitization. Each
+session is stored outside the sandbox as a service-owned concatenated gzip archive with
+per-event SQLite offsets and SHA-256 integrity records. Retired transcripts are removed
+from the writable agent workspace; they are not injected into a fresh session or placed
+in its default context. When older detail is scientifically useful, the agent can call
+`list_provider_sessions`, `search_session_history`, and
+`get_session_history_page`. Searches return bounded excerpts and page reads return
+bounded JSONL fragments with opaque cursors; no response may exceed 64 KiB on the wire.
+Every retrieval is recorded with the requesting session and returned byte count. The
+archive contains agent-visible provider messages and tool events, not private reasoning
+that the provider did not emit.
 
 `--protein-h` archives a hydrogenated protein PDB as the read-only logical input
 `/workspace/inputs/analysis/protein_h.pdb`. In isolated mode `analyze_interactions`
