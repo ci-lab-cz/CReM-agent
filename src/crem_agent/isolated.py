@@ -570,6 +570,7 @@ def _report_provider_usage(run_id: str, usage: dict, *, progress_path: Path | No
         f"[{utcnow()}] CREM-AGENT",
         f"run={run_id}",
         "stage=provider-usage",
+        "usage_scope=run-total",
         f"usage_records={_format_progress_value(usage.get('records'))}",
         f"tokens_input={_format_progress_value(usage.get('input_tokens'))}",
         f"tokens_cache_write={_format_progress_value(usage.get('cache_write_tokens'))}",

@@ -220,6 +220,55 @@ def test_trailing_events_can_be_archived_after_session_retirement(run_db):
     assert "final provider event" in "".join(row["content"] for row in page["records"])
 
 
+def test_provider_usage_is_reconstructed_across_terminal_and_retired_sessions(run_db):
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE run_metadata SET agent_provider='claude',agent_model='test-model'"
+        )
+    service = AgentService(run_db)
+    service.register_provider_session(SESSION_1, "claude", "test-model")
+    service.archive_provider_event(SESSION_1, {
+        "type": "assistant", "request_id": "request-reused-across-sessions",
+        "message": {"role": "assistant", "usage": {
+            "input_tokens": 2, "cache_creation_input_tokens": 3,
+            "cache_read_input_tokens": 5, "output_tokens": 7,
+        }},
+    }, "2026-09-04T10:00:00+00:00")
+    service.archive_provider_event(SESSION_1, {
+        "type": "assistant", "request_id": "request-reused-across-sessions",
+        "message": {"role": "assistant", "usage": {
+            "input_tokens": 200, "cache_creation_input_tokens": 300,
+            "cache_read_input_tokens": 500, "output_tokens": 700,
+        }},
+    }, "2026-09-04T10:00:00+00:00")
+    with connect(run_db) as conn:
+        conn.execute(
+            """UPDATE agent_provider_sessions SET status='RETIRED',retired_at=?,
+               retirement_reason='COMPLETED_ITERATION' WHERE session_id=?""",
+            ("2026-09-04T10:00:01+00:00", SESSION_1),
+        )
+    service.register_provider_session(SESSION_2, "claude", "test-model")
+    service.archive_provider_event(SESSION_2, {
+        "type": "assistant", "request_id": "request-reused-across-sessions",
+        "message": {"role": "assistant", "usage": {
+            "input_tokens": 13, "cache_creation_input_tokens": 17,
+            "cache_read_input_tokens": 19, "output_tokens": 23,
+        }},
+    }, "2026-09-04T10:00:02+00:00")
+    with connect(run_db) as conn:
+        conn.execute(
+            """UPDATE agent_provider_sessions SET status='TERMINAL',retired_at=?,
+               retirement_reason='RUN_TERMINAL' WHERE session_id=?""",
+            ("2026-09-04T10:00:03+00:00", SESSION_2),
+        )
+
+    assert service.provider_usage() == {
+        "provider": "claude", "records": 2, "input_tokens": 15,
+        "cache_write_tokens": 20, "cache_read_tokens": 24,
+        "output_tokens": 30, "reasoning_output_tokens": 0,
+    }
+
+
 def test_history_tools_are_available_through_isolated_rpc_boundary(tmp_path, run_db):
     store = RunStore(tmp_path / "runs", tmp_path / "exports")
     run_dir = store.create_run_layout("history-run")

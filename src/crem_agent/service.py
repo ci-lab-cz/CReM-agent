@@ -27,6 +27,7 @@ from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
 from .errors import (AgentSessionAuthenticationError, ChemistryError,
                      ConfigurationError, DuplicateMoleculeError,
                      SessionRolloverRequiredError, StateError)
+from .provider_usage import summarize_provider_events
 from .repository import RunRepository, optimization_score
 from .schema import SCHEMA_VERSION, connect, migrate, schema_version
 from .util import (acquire_initialization_lock, canonical_json,
@@ -1057,6 +1058,23 @@ class AgentService:
                  len(response.get("sessions", response.get("matches", response.get("records", [])))),
                  returned_bytes, utcnow()),
             )
+
+    def provider_usage(self) -> dict | None:
+        """Reconstruct complete usage from the integrity-checked authoritative archive."""
+        with connect(self.db_path, readonly=True) as conn:
+            rows = list(conn.execute(
+                "SELECT * FROM agent_provider_history_events ORDER BY history_event_id"
+            ))
+
+        def archived_events():
+            for row in rows:
+                payload = self._read_history_payload(row)
+                yield {
+                    "provider_session_id": row["session_id"],
+                    "event": payload["event"],
+                }
+
+        return summarize_provider_events(archived_events(), self.metadata["agent_provider"])
 
     @staticmethod
     def _history_limit(value: int, *, maximum: int) -> int:

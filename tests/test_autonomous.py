@@ -183,6 +183,7 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "search_session_history" in manifest["tools"]
     assert "get_session_history_page" in manifest["tools"]
     assert "archive_provider_event" not in manifest["tools"]
+    assert "get_provider_usage" not in manifest["tools"]
     assert "register_provider_session" not in manifest["tools"]
 
 
@@ -310,6 +311,46 @@ def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, mo
     manifest = json.loads((workspace / "tool-manifest.json").read_text())
     assert "apply_crem_operation" in manifest["tools"]
     assert calls[-1][1] == "summary"
+
+
+def test_already_terminal_run_uses_authoritative_usage_without_disposable_history(
+    tmp_path, monkeypatch,
+):
+    prefix, codex, client = _environment(tmp_path)
+    expected_usage = {
+        "provider": "codex", "records": 9, "input_tokens": 101,
+        "cache_write_tokens": 102, "cache_read_tokens": 103,
+        "output_tokens": 104, "reasoning_output_tokens": 105,
+    }
+    calls = []
+
+    def fake_call(_socket, _run_id, tool, _params, **kwargs):
+        calls.append((tool, kwargs))
+        if tool == "inspect_run_state":
+            return {**_active_state(), "stopped": True}
+        if tool == "summary":
+            return {"stop_reason": "BUDGET_EXHAUSTED"}
+        assert tool == "get_provider_usage"
+        return expected_usage
+
+    monkeypatch.setenv("CREM_AGENT_MANAGEMENT_TOKEN", "m" * 43)
+    monkeypatch.setattr("crem_agent.autonomous.rpc_call", fake_call)
+    monkeypatch.setattr(
+        "crem_agent.autonomous.shutil.which",
+        lambda name: str(client) if name == "crem-agent" else None,
+    )
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", socket_path=tmp_path / "agent.sock", model="gpt-test",
+        workspace=tmp_path / "new-disposable-workspace", analysis_prefix=prefix,
+        codex_executable=codex,
+    ))
+    monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
+
+    result = runner.run()
+
+    assert result["status"] == "already_terminal"
+    assert result["provider_usage"] == expected_usage
+    assert calls[-1] == ("get_provider_usage", {"management_token": "m" * 43})
 
 
 def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path, monkeypatch, capsys):

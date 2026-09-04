@@ -171,9 +171,11 @@ agent-session restarts and includes the selected provider plus the current provi
 session ID when available. It intentionally excludes prompts, credentials, molecule
 payloads, and host environment details, so it can be followed with `tail -f` while the
 complete provider event stream remains in the disposable agent workspace.
-When an agent session reaches a terminal state, the log also records a compact
-`stage=provider-usage` line with deduplicated provider-reported input, cache, and output
-token counts. These are usage metrics, not an estimated billing cost.
+When a run reaches a terminal state, the log also records a compact
+`stage=provider-usage` line with run-total, deduplicated provider-reported input, cache,
+and output token counts. The totals are reconstructed from the integrity-checked
+service-owned event archive, so terminal reruns and loss of disposable scratch do not
+change them. These are usage metrics, not an estimated billing cost.
 
 Unexpected docking-backend incidents are recorded separately in
 `<state-root>/<run-id>/logs/backend-errors.log`. That service-private log contains the

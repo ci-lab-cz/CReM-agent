@@ -21,11 +21,13 @@ ALLOWED_TOOLS = frozenset({
     "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
     "inspect_molecule", "inspect_pose", "inspect_target", "analyze_interactions",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
-    "register_provider_session", "archive_provider_event", "get_current_handoff",
+    "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
     "stop_run", "summary",
 })
-RUNNER_MANAGED_TOOLS = frozenset({"register_provider_session", "archive_provider_event"})
+RUNNER_MANAGED_TOOLS = frozenset({
+    "register_provider_session", "archive_provider_event", "get_provider_usage",
+})
 
 
 def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], frozenset[str]]:
@@ -35,7 +37,7 @@ def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], fro
 TOOL_PARAM_SCHEMAS = {
     **{name: _schema() for name in (
         "inspect_run_state", "resume_run", "inspect_crem_db", "get_budget_status",
-        "get_top100_status", "get_current_handoff", "summary",
+        "get_top100_status", "get_current_handoff", "get_provider_usage", "summary",
     )},
     "query_seed_fragments": _schema(optional="limit offset min_frequency"),
     "select_crem_seeds": _schema("selections"),
@@ -230,6 +232,8 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.register_provider_session(**p)
     if tool == "archive_provider_event":
         return service.archive_provider_event(**p)
+    if tool == "get_provider_usage":
+        return service.provider_usage()
     if tool == "list_provider_sessions":
         return service.list_provider_sessions(**p)
     if tool == "search_session_history":

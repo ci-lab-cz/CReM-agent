@@ -572,6 +572,12 @@ def test_runner_managed_tools_require_management_capability(tmp_path, monkeypatc
     assert server.dispatch({**request, "management_token": token})["tool"] == (
         "register_provider_session"
     )
+    usage_request = {"run_id": "r0", "tool": "get_provider_usage", "params": {}}
+    with pytest.raises(ConfigurationError, match="runner authentication"):
+        server.dispatch(usage_request)
+    assert server.dispatch({
+        **usage_request, "management_token": token,
+    })["tool"] == "get_provider_usage"
     with pytest.raises(ConfigurationError, match="not accepted"):
         server.dispatch({
             "run_id": "r0", "tool": "summary", "params": {},
@@ -675,7 +681,7 @@ def test_provider_usage_is_appended_to_persistent_progress_log(tmp_path):
     )
 
     line = progress_path.read_text().strip()
-    assert "stage=provider-usage usage_records=2" in line
+    assert "stage=provider-usage usage_scope=run-total usage_records=2" in line
     assert "tokens_input=13 tokens_cache_write=16 tokens_cache_read=22 tokens_output=26" in line
     assert "provider=claude session=session-1234" in line
 

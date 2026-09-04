@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import ConfigurationError, StateError
+from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
+                             summarize_provider_usage, usage_value)
 from .rpc import DEFAULT_SOCKET, call as rpc_call
 from .service import AgentService
 from .tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, TOOL_PARAM_SCHEMAS,
@@ -37,10 +39,6 @@ _SAFE_ENV_PREFIXES = (
     "APPTAINER_", "SINGULARITY_",
 )
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}$")
-_USAGE_FIELDS = (
-    "input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens",
-    "reasoning_output_tokens",
-)
 _MANAGEMENT_TOKEN_ENV = "CREM_AGENT_MANAGEMENT_TOKEN"
 _AGENT_SESSION_TOKEN_ENV = "CREM_AGENT_SESSION_TOKEN"
 
@@ -548,71 +546,6 @@ def _session_id_from_event(event: object) -> str | None:
     return None
 
 
-def _usage_value(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
-
-
-def _claude_cache_creation_tokens(usage: dict) -> int:
-    if "cache_creation_input_tokens" in usage:
-        return _usage_value(usage.get("cache_creation_input_tokens"))
-    creation = usage.get("cache_creation")
-    if not isinstance(creation, dict):
-        return 0
-    return sum(
-        _usage_value(value.get("input_tokens"))
-        for value in creation.values() if isinstance(value, dict)
-    )
-
-
-def summarize_provider_usage(event_log: Path, provider: str) -> dict | None:
-    """Summarize provider usage from sanitized streaming events without affecting a run."""
-    if provider not in {"claude", "codex"}:
-        raise ConfigurationError(f"unsupported autonomous agent provider: {provider}")
-    totals = {field: 0 for field in _USAGE_FIELDS}
-    records = 0
-    seen_requests = set()
-    try:
-        stream = event_log.open(encoding="utf-8")
-    except OSError:
-        return None
-    with stream:
-        for line in stream:
-            try:
-                stored = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            event = stored.get("event", stored) if isinstance(stored, dict) else None
-            if not isinstance(event, dict):
-                continue
-            if provider == "claude":
-                message = event.get("message")
-                if not isinstance(message, dict) or message.get("role") != "assistant":
-                    continue
-                usage = message.get("usage")
-                request_id = event.get("request_id")
-                if not isinstance(usage, dict) or not isinstance(request_id, str) or not request_id:
-                    continue
-                if request_id in seen_requests:
-                    continue
-                seen_requests.add(request_id)
-                totals["input_tokens"] += _usage_value(usage.get("input_tokens"))
-                totals["cache_write_tokens"] += _claude_cache_creation_tokens(usage)
-                totals["cache_read_tokens"] += _usage_value(usage.get("cache_read_input_tokens"))
-                totals["output_tokens"] += _usage_value(usage.get("output_tokens"))
-                records += 1
-            elif event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
-                usage = event["usage"]
-                totals["input_tokens"] += _usage_value(usage.get("input_tokens"))
-                totals["cache_write_tokens"] += _usage_value(usage.get("cache_write_input_tokens"))
-                totals["cache_read_tokens"] += _usage_value(usage.get("cached_input_tokens"))
-                totals["output_tokens"] += _usage_value(usage.get("output_tokens"))
-                totals["reasoning_output_tokens"] += _usage_value(usage.get("reasoning_output_tokens"))
-                records += 1
-    if records == 0:
-        return None
-    return {"provider": provider, "records": records, **totals}
-
-
 class AutonomousRunner:
     def __init__(self, config: AutonomousConfig):
         self.management_token = os.environ.pop(_MANAGEMENT_TOKEN_ENV, None)
@@ -654,16 +587,19 @@ class AutonomousRunner:
         for field in _USAGE_FIELDS:
             result[field] = 0
         for value in values:
-            result["records"] += _usage_value(value.get("records"))
+            result["records"] += usage_value(value.get("records"))
             for field in _USAGE_FIELDS:
-                result[field] += _usage_value(value.get(field))
+                result[field] += usage_value(value.get(field))
         return result
 
     def _with_provider_usage(self, result: dict, state: dict | None = None) -> dict:
-        usage = self._merge_provider_usage(
-            state.get("retired_provider_usage") if isinstance(state, dict) else None,
-            summarize_provider_usage(self.event_log, self.config.agent),
-        )
+        if self.management_token is not None:
+            usage = self._tool_call("get_provider_usage", {})
+        else:
+            usage = self._merge_provider_usage(
+                state.get("retired_provider_usage") if isinstance(state, dict) else None,
+                summarize_provider_usage(self.event_log, self.config.agent),
+            )
         return result if usage is None else {**result, "provider_usage": usage}
 
     def _retire_local_event_log(self, state: dict) -> None:

@@ -181,8 +181,10 @@ Archive paths and compressed files are never mounted into the sandbox or returne
 RPC. At rollover, the retired session's disposable JSONL transcript is removed from the
 writable workspace after all streamed events have been archived. This makes the typed
 history interface the only path from a fresh session to retired provider transcripts.
-Provider token totals are accumulated separately before that disposable file is
-removed.
+Terminal provider token totals are reconstructed from every integrity-checked archived
+event across retired and terminal sessions. The accounting therefore survives removal
+of disposable transcripts and reports the same run total when a terminal command is
+repeated. The usage query is runner-managed and is not exposed in the agent manifest.
 
 The agent may use three read-only scientific-history operations:
 
