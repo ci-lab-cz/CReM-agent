@@ -8,6 +8,7 @@ import pytest
 from crem_agent.autonomous import (
     AutonomousConfig, AutonomousRunner, _child_environment, _contract,
     _load_state, _sanitize_event, _session_id_from_event, local_run_id,
+    summarize_provider_usage,
 )
 from crem_agent.cli import main as cli_main
 from crem_agent.errors import ConfigurationError, StateError
@@ -162,6 +163,58 @@ def test_codex_event_log_sanitizes_authentication_material():
     assert safe["candidate_token"] == "scientific-token-is-not-an-auth-field"
 
 
+def test_claude_usage_summary_deduplicates_repeated_request_events(tmp_path):
+    event_log = tmp_path / "claude-events.jsonl"
+    records = [
+        {"event": {"type": "assistant", "request_id": "request-1", "message": {
+            "role": "assistant", "usage": {
+                "input_tokens": 2, "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 5, "output_tokens": 7,
+            },
+        }}},
+        {"event": {"type": "assistant", "request_id": "request-1", "message": {
+            "role": "assistant", "usage": {
+                "input_tokens": 200, "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 500, "output_tokens": 700,
+            },
+        }}},
+        {"event": {"type": "assistant", "request_id": "request-2", "message": {
+            "role": "assistant", "usage": {
+                "input_tokens": 11, "cache_creation_input_tokens": 13,
+                "cache_read_input_tokens": 17, "output_tokens": 19,
+            },
+        }}},
+    ]
+    event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    assert summarize_provider_usage(event_log, "claude") == {
+        "provider": "claude", "records": 2, "input_tokens": 13,
+        "cache_write_tokens": 16, "cache_read_tokens": 22, "output_tokens": 26,
+        "reasoning_output_tokens": 0,
+    }
+
+
+def test_codex_usage_summary_uses_completed_turns(tmp_path):
+    event_log = tmp_path / "codex-events.jsonl"
+    records = [
+        {"event": {"type": "turn.completed", "usage": {
+            "input_tokens": 2, "cache_write_input_tokens": 3, "cached_input_tokens": 5,
+            "output_tokens": 7, "reasoning_output_tokens": 11,
+        }}},
+        {"event": {"type": "turn.completed", "usage": {
+            "input_tokens": 13, "cache_write_input_tokens": 17, "cached_input_tokens": 19,
+            "output_tokens": 23, "reasoning_output_tokens": 29,
+        }}},
+    ]
+    event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    assert summarize_provider_usage(event_log, "codex") == {
+        "provider": "codex", "records": 2, "input_tokens": 15,
+        "cache_write_tokens": 20, "cache_read_tokens": 24, "output_tokens": 30,
+        "reasoning_output_tokens": 40,
+    }
+
+
 def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, monkeypatch):
     prefix, codex, client = _environment(tmp_path)
     workspace = tmp_path / "workspace"
@@ -185,6 +238,13 @@ def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, mo
         run_id="run-1", socket_path=tmp_path / "agent.sock", model="gpt-test",
         workspace=workspace, analysis_prefix=prefix, codex_executable=codex,
     ))
+    runner.event_log.write_text(json.dumps({
+        "event": {"type": "turn.completed", "usage": {
+            "input_tokens": 2, "cache_write_input_tokens": 3,
+            "cached_input_tokens": 5, "output_tokens": 7,
+            "reasoning_output_tokens": 11,
+        }},
+    }) + "\n")
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
     monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, callback: (
         callback("0199aabb-1234-5678-9abc-0123456789ab") or
@@ -194,6 +254,11 @@ def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, mo
     result = runner.run()
 
     assert result["status"] == "terminal" and result["turn_count"] == 1
+    assert result["provider_usage"] == {
+        "provider": "codex", "records": 1, "input_tokens": 2,
+        "cache_write_tokens": 3, "cache_read_tokens": 5,
+        "output_tokens": 7, "reasoning_output_tokens": 11,
+    }
     state = json.loads((workspace / "orchestrator.json").read_text())
     assert state["session_id"] == result["session_id"]
     assert state["model"] == "gpt-test" and "terminal_at" in state

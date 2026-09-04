@@ -563,6 +563,27 @@ def _print_lifecycle(run_id: str, stage: str, *, progress_path: Path | None = No
     )
 
 
+def _report_provider_usage(run_id: str, usage: dict, *, progress_path: Path | None = None,
+                           provider: str | None = None, session_state: Path | None = None) -> None:
+    fields = [
+        f"[{utcnow()}] CREM-AGENT",
+        f"run={run_id}",
+        "stage=provider-usage",
+        f"usage_records={_format_progress_value(usage.get('records'))}",
+        f"tokens_input={_format_progress_value(usage.get('input_tokens'))}",
+        f"tokens_cache_write={_format_progress_value(usage.get('cache_write_tokens'))}",
+        f"tokens_cache_read={_format_progress_value(usage.get('cache_read_tokens'))}",
+        f"tokens_output={_format_progress_value(usage.get('output_tokens'))}",
+    ]
+    reasoning = usage.get("reasoning_output_tokens")
+    if isinstance(reasoning, int) and reasoning:
+        fields.append(f"tokens_reasoning_output={reasoning}")
+    _emit_progress(
+        " ".join(fields), progress_path=progress_path, provider=provider,
+        session_state=session_state,
+    )
+
+
 def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
                              service: AgentService, error: Exception | None, *,
                              progress_path: Path | None = None,
@@ -1105,6 +1126,9 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         if result is None:
             raise StateError("isolated autonomous child returned no result")
         _print_lifecycle(config.run_id, "agent-complete", **progress_context)
+        usage = result.get("provider_usage")
+        if isinstance(usage, dict) and usage.get("provider") == config.agent:
+            _report_provider_usage(config.run_id, usage, **progress_context)
         return result
     finally:
         if started and process is not None:

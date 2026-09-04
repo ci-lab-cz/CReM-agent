@@ -17,6 +17,7 @@ from crem_agent.isolated import (
     ProviderRuntime,
     _PathAliases,
     _create_service_socket_directory,
+    _report_provider_usage,
     _report_service_progress,
     _run_child,
     _terminate_process_group,
@@ -575,6 +576,26 @@ def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
     assert "seeds=10/10 docked_seeds=10/10" in lines[1]
     assert all("provider=claude session=session-1234" in line for line in lines)
     assert progress_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_provider_usage_is_appended_to_persistent_progress_log(tmp_path):
+    (tmp_path / "run").mkdir()
+    progress_path = tmp_path / "run" / "logs" / "progress.log"
+    session_state = tmp_path / "orchestrator.json"
+    session_state.write_text(json.dumps({"session_id": "session-1234"}))
+
+    _report_provider_usage(
+        "lta4h-r0", {
+            "provider": "claude", "records": 2, "input_tokens": 13,
+            "cache_write_tokens": 16, "cache_read_tokens": 22, "output_tokens": 26,
+            "reasoning_output_tokens": 0,
+        }, progress_path=progress_path, provider="claude", session_state=session_state,
+    )
+
+    line = progress_path.read_text().strip()
+    assert "stage=provider-usage usage_records=2" in line
+    assert "tokens_input=13 tokens_cache_write=16 tokens_cache_read=22 tokens_output=26" in line
+    assert "provider=claude session=session-1234" in line
 
 
 def test_completed_progress_queries_seed_state_after_commit(run_db, repo, capsys):

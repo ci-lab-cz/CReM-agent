@@ -40,6 +40,10 @@ _SENSITIVE_TEXT = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
 )
 _SENSITIVE_FIELDS = frozenset({"authorization", "credential", "api_key", "access_token", "refresh_token"})
+_USAGE_FIELDS = (
+    "input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens",
+    "reasoning_output_tokens",
+)
 
 
 def subscription_status_command(agent: str, executable: str | Path) -> list[str]:
@@ -506,6 +510,71 @@ def _session_id_from_event(event: object) -> str | None:
     return None
 
 
+def _usage_value(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _claude_cache_creation_tokens(usage: dict) -> int:
+    if "cache_creation_input_tokens" in usage:
+        return _usage_value(usage.get("cache_creation_input_tokens"))
+    creation = usage.get("cache_creation")
+    if not isinstance(creation, dict):
+        return 0
+    return sum(
+        _usage_value(value.get("input_tokens"))
+        for value in creation.values() if isinstance(value, dict)
+    )
+
+
+def summarize_provider_usage(event_log: Path, provider: str) -> dict | None:
+    """Summarize provider usage from sanitized streaming events without affecting a run."""
+    if provider not in {"claude", "codex"}:
+        raise ConfigurationError(f"unsupported autonomous agent provider: {provider}")
+    totals = {field: 0 for field in _USAGE_FIELDS}
+    records = 0
+    seen_requests = set()
+    try:
+        stream = event_log.open(encoding="utf-8")
+    except OSError:
+        return None
+    with stream:
+        for line in stream:
+            try:
+                stored = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            event = stored.get("event", stored) if isinstance(stored, dict) else None
+            if not isinstance(event, dict):
+                continue
+            if provider == "claude":
+                message = event.get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                usage = message.get("usage")
+                request_id = event.get("request_id")
+                if not isinstance(usage, dict) or not isinstance(request_id, str) or not request_id:
+                    continue
+                if request_id in seen_requests:
+                    continue
+                seen_requests.add(request_id)
+                totals["input_tokens"] += _usage_value(usage.get("input_tokens"))
+                totals["cache_write_tokens"] += _claude_cache_creation_tokens(usage)
+                totals["cache_read_tokens"] += _usage_value(usage.get("cache_read_input_tokens"))
+                totals["output_tokens"] += _usage_value(usage.get("output_tokens"))
+                records += 1
+            elif event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+                totals["input_tokens"] += _usage_value(usage.get("input_tokens"))
+                totals["cache_write_tokens"] += _usage_value(usage.get("cache_write_input_tokens"))
+                totals["cache_read_tokens"] += _usage_value(usage.get("cached_input_tokens"))
+                totals["output_tokens"] += _usage_value(usage.get("output_tokens"))
+                totals["reasoning_output_tokens"] += _usage_value(usage.get("reasoning_output_tokens"))
+                records += 1
+    if records == 0:
+        return None
+    return {"provider": provider, "records": records, **totals}
+
+
 class AutonomousRunner:
     def __init__(self, config: AutonomousConfig):
         config.validate()
@@ -532,6 +601,10 @@ class AutonomousRunner:
             raise ConfigurationError("crem-agent client executable was not found")
         self.client_executable = Path(client).resolve()
         self.environment = _child_environment(config.analysis_prefix.resolve())
+
+    def _with_provider_usage(self, result: dict) -> dict:
+        usage = summarize_provider_usage(self.event_log, self.config.agent)
+        return result if usage is None else {**result, "provider_usage": usage}
 
     def _preflight_subscription(self) -> None:
         try:
@@ -716,8 +789,10 @@ docking.
         self._preflight_subscription()
         initial = self._tool_call("inspect_run_state", {})
         if initial["stopped"]:
-            return {"status": "already_terminal", "run_id": self.config.run_id,
-                    "summary": self._tool_call("summary", {})}
+            return self._with_provider_usage({
+                "status": "already_terminal", "run_id": self.config.run_id,
+                "summary": self._tool_call("summary", {}),
+            })
         recorded_model = initial.get("agent_model")
         recorded_provider = initial.get("agent_provider", "codex")
         if recorded_provider != self.config.agent:
@@ -788,9 +863,11 @@ docking.
                 if current["stopped"]:
                     state["terminal_at"] = utcnow()
                     _atomic_json(self.state_path, state)
-                    return {"status": "terminal", "run_id": self.config.run_id,
-                            "session_id": state["session_id"], "turn_count": state["turn_count"],
-                            "summary": self._tool_call("summary", {})}
+                    return self._with_provider_usage({
+                        "status": "terminal", "run_id": self.config.run_id,
+                        "session_id": state["session_id"], "turn_count": state["turn_count"],
+                        "summary": self._tool_call("summary", {}),
+                    })
                 fingerprint = canonical_json(current)
                 stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint else 0
                 previous_fingerprint = fingerprint
