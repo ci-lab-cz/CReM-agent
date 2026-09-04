@@ -130,6 +130,13 @@ Every retrieval is recorded with the requesting session and returned byte count.
 archive contains agent-visible provider messages and tool events, not private reasoning
 that the provider did not emit.
 
+In isolated mode, session registration and event archival are runner-authenticated and
+cannot be invoked through an ordinary model tool call. Scientific mutations require a
+rotating active-provider-session capability; retiring a session closes its mutation
+authority, and registering the next session invalidates any detached predecessor. The
+service stores only capability hashes, and capability values are excluded from prompts,
+process arguments, progress logs, handoffs, and archived events.
+
 `--protein-h` archives a hydrogenated protein PDB as the read-only logical input
 `/workspace/inputs/analysis/protein_h.pdb`. In isolated mode `analyze_interactions`
 automatically uses and hash-validates this archived PDB; the agent does not select a

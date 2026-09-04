@@ -150,9 +150,18 @@ section are bounded, and canonical JSON may not exceed 64 KiB. Poses, complete a
 payloads, credentials, and host paths are excluded or redacted. Its SHA-256 is stored
 and verified by `get_current_handoff`.
 
-After retirement, `start_iteration` returns `SessionRolloverRequired` until a fresh
-provider session is registered. Read-only inspection and terminal stopping remain
-available. The runner consults SQLite before every resume, so a crash after retirement
+The isolated service authenticates runner-only session registration/event archival with
+a private management capability that is not inherited by the provider process. Every
+scientific mutation carries a separate capability for the active provider-session
+generation; only its SHA-256 is stored. A fresh or resumed provider invocation rotates
+that capability, so a detached old process cannot mutate state after its replacement is
+registered. Neither capability is placed in prompts, command arguments, progress logs,
+handoffs, or provider-event archives.
+
+After retirement, all scientific mutations return `SessionRolloverRequired` until a
+fresh provider session is registered. Read-only inspection remains available, and the
+most recently retired session may still terminate the run before its replacement is
+registered. The runner consults SQLite before every resume, so a crash after retirement
 but before updating disposable `orchestrator.json` cannot accidentally resume the old
 session. The new session receives a short instruction to read the contract, inspect the
 run, retrieve the current handoff, and verify its hash. Use
