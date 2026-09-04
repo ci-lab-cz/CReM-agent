@@ -348,6 +348,23 @@ Target-informed seed and fragment selection:
   exact selected CReM environment. It does not establish compatibility with the
   protein. Treat target suitability as a hypothesis until the resulting molecule has
   been docked and its pose inspected.
+- When two distinct, promising parent-derived moieties/fragments appear to occupy complementary
+  pocket regions, consider a small, hypothesis-driven set of `link` or ordered
+  multi-step CReM paths to test their combination. This is optional rather than a
+  default: use it only with compatible, explicitly chosen sites and evidence that the
+  combined size, geometry, and properties remain plausible; otherwise prefer simpler
+  grow or mutate proposals.
+- Independently, use a short multi-step CReM path when a promising intermediate needs
+  successive, evidence-backed modifications to test a coherent binding hypothesis.
+  Each step must be chemically and scientifically justified; do not add steps merely
+  to increase molecular complexity.
+- When sufficient target, pose, and docking evidence makes an additional analysis
+  useful, you may optionally build a QSAR, pharmacophore, similarity, clustering, or
+  other specialised model in the writable analysis environment. Use it to form and
+  prioritize testable hypotheses, not as proof of binding or a substitute for docking.
+  Record its data scope, validation or uncertainty, parameters, provenance, and the
+  decision it informed. Do not fit a model merely because the capability is available;
+  early or sparse data may be inadequate.
 
 For each iteration, create hypotheses owned by that iteration, generate candidate
 tokens, and submit the complete intended candidate batch while the iteration is still

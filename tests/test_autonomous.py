@@ -89,6 +89,13 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "strongest, surprising, and scientifically\n  representative" in contract
     assert "does not establish compatibility with the\n  protein" in contract
     assert "until the resulting molecule has\n  been docked and its pose inspected" in contract
+    assert "hypothesis-driven set of `link` or ordered\n  multi-step CReM paths" in contract
+    assert "This is optional rather than a\n  default" in contract
+    assert "short multi-step CReM path when a promising intermediate needs\n  successive" in contract
+    assert "do not add steps merely\n  to increase molecular complexity" in contract
+    assert "may optionally build a QSAR, pharmacophore, similarity, clustering" in contract
+    assert "validation or uncertainty, parameters, provenance" in contract
+    assert "early or sparse data may be inadequate" in contract
     assert "Docking scores are model outputs, not measured binding affinities" in contract
     assert "submit the complete intended candidate batch" in contract
     assert "Never submit against a hypothesis from another iteration" in contract
