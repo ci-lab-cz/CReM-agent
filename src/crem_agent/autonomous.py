@@ -138,6 +138,10 @@ _TOOL_NOTES = {
         "stores bounded agent-generated evidence; parameters/result/provenance are JSON and optional artifact_ids "
         "refer to separately imported artifacts"
     ),
+    "analyze_interactions": (
+        "calculates and records a ProLIF fingerprint for mol_id; in isolated mode the service automatically uses "
+        "the immutable archived protein_h.pdb when supplied, so do not pass receptor"
+    ),
     "stop_run": (
         "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
         "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED; AGENT_STOP before then is "
@@ -583,9 +587,11 @@ visible. Do not attempt to locate or bypass those boundaries.
             if protein_h == "/workspace/inputs/analysis/protein_h.pdb":
                 contract += f"""
 
-The provided hydrogenated protein PDB is available read-only at `{protein_h}`. Use it
-for ProLIF or other interaction analyses when appropriate. It is analysis evidence
-only and cannot replace the frozen receptor used by authoritative docking.
+The provided hydrogenated protein PDB is available read-only at `{protein_h}` for
+custom analysis. For typed ProLIF analysis, call `analyze_interactions` without a
+`receptor` argument; the service automatically uses this immutable archived PDB. It is
+analysis evidence only and cannot replace the frozen receptor used by authoritative
+docking.
 """
         (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
         _atomic_json(

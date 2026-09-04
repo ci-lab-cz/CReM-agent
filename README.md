@@ -107,9 +107,10 @@ initialization; the launcher never compensates by mounting a whole home, Conda
 environment, or project tree.
 
 `--protein-h` archives a hydrogenated protein PDB as the read-only logical input
-`/workspace/inputs/analysis/protein_h.pdb` and identifies it in the agent contract for
-ProLIF and other interaction analysis. It is analysis-only and never replaces the
-receptor or any other component of the frozen docking protocol.
+`/workspace/inputs/analysis/protein_h.pdb`. In isolated mode `analyze_interactions`
+automatically uses and hash-validates this archived PDB; the agent does not select a
+receptor path. The file is also available for custom analysis. It is analysis-only and
+never replaces the receptor or any other component of the frozen docking protocol.
 
 Inside the namespace only `/workspace/work` and the private analysis/home/tmp areas are
 writable. The run snapshot, exact CReM DB, and archived scientific inputs are mounted

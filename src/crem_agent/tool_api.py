@@ -7,7 +7,7 @@ from .analysis import inspect_pose, inspect_target
 from .chemistry import canonical_smiles, filter_reasons, properties, stereoisomers
 from .errors import ConfigurationError, InvalidArgumentsError
 from .service import AgentService
-from .util import resolve_run_path
+from .util import file_sha256, resolve_run_path
 
 
 ALLOWED_TOOLS = frozenset({
@@ -155,6 +155,41 @@ def _owned_input(service: AgentService, role: str) -> Path:
     return resolve_run_path(service.db_path.parent, row[0])
 
 
+def _owned_analysis_input(service: AgentService, logical_name: str) -> Path | None:
+    """Resolve one immutable analysis input recorded by the run boundary manifest."""
+    relative = Path(logical_name)
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or "\\" in logical_name
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        raise ConfigurationError("isolated run analysis-input name is invalid")
+    manifest_path = service.db_path.parent / "metadata" / "boundary.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError("isolated run boundary manifest is unreadable or invalid") from exc
+    entries = manifest.get("analysis_inputs", [])
+    if not isinstance(entries, list):
+        raise ConfigurationError("isolated run analysis-input manifest is invalid")
+    matches = [
+        item for item in entries
+        if isinstance(item, dict) and item.get("logical_name") == logical_name
+    ]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ConfigurationError(f"isolated run has ambiguous archived {logical_name}")
+    expected_hash = matches[0].get("sha256")
+    path = resolve_run_path(
+        service.db_path.parent, Path("inputs") / "analysis" / relative, strict=False
+    )
+    if not path.is_file() or file_sha256(path) != expected_hash:
+        raise ConfigurationError(f"archived analysis input differs from initialization: {logical_name}")
+    return path
+
+
 def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: bool = False):
     validate_tool_params(tool, params, isolated=isolated)
     if tool in _ACTIVE_RUN_REQUIRED_TOOLS or (
@@ -291,10 +326,16 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
             raise ConfigurationError("analyze_interactions cannot select a filesystem path in isolated mode")
         config = json.loads(service.metadata["config_json"])
         receptor_value = p.pop("receptor", None) or config.get("receptor") or ""
-        receptor = _owned_input(service, "receptor") if isolated else (
-            Path(receptor_value) if Path(receptor_value).is_absolute()
-            else resolve_run_path(service.db_path.parent, receptor_value)
-        )
+        if isolated:
+            receptor = (
+                _owned_analysis_input(service, "protein_h.pdb")
+                or _owned_input(service, "receptor")
+            )
+        else:
+            receptor = (
+                Path(receptor_value) if Path(receptor_value).is_absolute()
+                else resolve_run_path(service.db_path.parent, receptor_value)
+            )
         return service.analyze_interactions(receptor=receptor, **p)
     if tool == "get_budget_status":
         return service.repo.budget_status()

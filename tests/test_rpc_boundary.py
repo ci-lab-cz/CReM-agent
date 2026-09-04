@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ from crem_agent.rpc import call
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
 from crem_agent.service import AgentService
-from crem_agent.tool_api import TOOL_PARAM_SCHEMAS, validate_tool_params
+from crem_agent.tool_api import TOOL_PARAM_SCHEMAS, dispatch_tool, validate_tool_params
 
 
 def _store_with_run(tmp_path, run_db):
@@ -191,6 +192,66 @@ def test_server_allowlist_custom_analysis_artifact_and_snapshot(tmp_path, run_db
         conn.execute("UPDATE run_metadata SET final_stop_reason='TAMPERED' WHERE id=1")
     with connect(store.db_path("test-run"), readonly=True) as conn:
         assert conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0] is None
+
+
+def test_isolated_interactions_prefer_hash_validated_archived_protein_h(tmp_path, run_db):
+    store = _store_with_run(tmp_path, run_db)
+    run_dir = store.run_dir("test-run")
+    protein_h = run_dir / "inputs" / "analysis" / "protein_h.pdb"
+    protein_h.parent.mkdir(parents=True)
+    protein_h.write_text("ATOM hydrogenated\n")
+    digest = hashlib.sha256(protein_h.read_bytes()).hexdigest()
+    metadata = run_dir / "metadata"
+    (metadata / "boundary.json").write_text(json.dumps({
+        "analysis_inputs": [{"logical_name": "protein_h.pdb", "sha256": digest}],
+    }))
+    captured = {}
+    service = SimpleNamespace(
+        db_path=store.db_path("test-run"),
+        metadata={"config_json": "{}"},
+        analyze_interactions=lambda **kwargs: captured.update(kwargs) or {"ok": True},
+    )
+
+    assert dispatch_tool(
+        service, "analyze_interactions", {"mol_id": "mol-1"}, isolated=True
+    ) == {"ok": True}
+    assert captured["receptor"] == protein_h
+
+    protein_h.write_text("ATOM changed\n")
+    with pytest.raises(ConfigurationError, match="differs from initialization"):
+        dispatch_tool(
+            service, "analyze_interactions", {"mol_id": "mol-1"}, isolated=True
+        )
+    protein_h.unlink()
+    with pytest.raises(ConfigurationError, match="differs from initialization"):
+        dispatch_tool(
+            service, "analyze_interactions", {"mol_id": "mol-1"}, isolated=True
+        )
+
+
+def test_isolated_interactions_fall_back_to_archived_receptor(tmp_path, run_db):
+    store = _store_with_run(tmp_path, run_db)
+    run_dir = store.run_dir("test-run")
+    receptor = run_dir / "inputs" / "receptor"
+    receptor.write_text("RECEPTOR\n")
+    digest = hashlib.sha256(receptor.read_bytes()).hexdigest()
+    with connect(store.db_path("test-run")) as conn:
+        conn.execute(
+            "INSERT INTO run_input_files(role,original_path,sha256,content) VALUES(?,?,?,?)",
+            ("receptor", "inputs/receptor", digest, receptor.read_bytes()),
+        )
+    (run_dir / "metadata" / "boundary.json").write_text(
+        json.dumps({"analysis_inputs": []})
+    )
+    captured = {}
+    service = SimpleNamespace(
+        db_path=store.db_path("test-run"),
+        metadata={"config_json": "{}"},
+        analyze_interactions=lambda **kwargs: captured.update(kwargs) or {"ok": True},
+    )
+
+    dispatch_tool(service, "analyze_interactions", {"mol_id": "mol-1"}, isolated=True)
+    assert captured["receptor"] == receptor
 
 
 def test_server_rejects_service_source_drift(tmp_path, run_db):

@@ -116,12 +116,14 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "/workspace/run.sqlite3" in contract
     assert "/workspace/crem-db/v2.db" in contract
     assert "/workspace/inputs/analysis/protein_h.pdb" in contract
+    assert "call `analyze_interactions` without a" in contract
     assert "cannot replace the frozen receptor" in contract
     assert "development_db" not in contract
     manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
     assert "export_readonly_snapshot" not in manifest["tools"]
     assert "exactly one SMILES string" in manifest["tools"]["get_candidate_properties"]["notes"]
     assert "scope is IN_RUN or POSTHOC" in manifest["tools"]["apply_crem_operation"]["notes"]
+    assert "automatically uses" in manifest["tools"]["analyze_interactions"]["notes"]
     assert (
         "exact queried parent"
         in manifest["tools"]["query_compatible_fragments"]["notes"]
