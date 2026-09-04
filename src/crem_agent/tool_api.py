@@ -82,7 +82,7 @@ TOOL_PARAM_SCHEMAS = {
     "analyze_interactions": _schema("mol_id", "interactions iteration receptor"),
     "finish_iteration": _schema("iteration observation conclusion ranking_method state"),
     "record_agent_state": _schema("iteration observation conclusion ranking_method state"),
-    "register_provider_session": _schema("session_id provider model"),
+    "register_provider_session": _schema("session_id provider model", "session_token"),
     "archive_provider_event": _schema("session_id event recorded_at"),
     "list_provider_sessions": _schema(optional="limit cursor"),
     "search_session_history": _schema(

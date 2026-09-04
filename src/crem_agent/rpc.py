@@ -53,8 +53,15 @@ def recv_message(stream: socket.socket) -> dict:
     return value
 
 
-def call(socket_path: Path | str, run_id: str, tool: str, params: dict) -> dict:
-    request = encode_message({"run_id": run_id, "tool": tool, "params": params})
+def call(socket_path: Path | str, run_id: str, tool: str, params: dict, *,
+         management_token: str | None = None,
+         session_token: str | None = None) -> dict:
+    request_value = {"run_id": run_id, "tool": tool, "params": params}
+    if management_token is not None:
+        request_value["management_token"] = management_token
+    if session_token is not None:
+        request_value["session_token"] = session_token
+    request = encode_message(request_value)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.connect(str(socket_path))

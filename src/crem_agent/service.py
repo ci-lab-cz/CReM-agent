@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hmac
 import json
 import os
 import random
@@ -23,7 +24,8 @@ from .analysis import analyze_interactions as calculate_interactions
 from .config import RunConfig
 from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
-from .errors import (ChemistryError, ConfigurationError, DuplicateMoleculeError,
+from .errors import (AgentSessionAuthenticationError, ChemistryError,
+                     ConfigurationError, DuplicateMoleculeError,
                      SessionRolloverRequiredError, StateError)
 from .repository import RunRepository, optimization_score
 from .schema import SCHEMA_VERSION, connect, migrate, schema_version
@@ -662,12 +664,21 @@ class AgentService:
         if canonical_json(current) != stored_json:
             raise ConfigurationError("frozen docking protocol differs from run initialization")
 
-    def register_provider_session(self, session_id: str, provider: str, model: str) -> dict:
+    def register_provider_session(self, session_id: str, provider: str, model: str,
+                                  session_token: str | None = None) -> dict:
         """Persist the provider session before it can perform authoritative work."""
         if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
             raise ConfigurationError("provider session ID is invalid")
         if (provider, model) != (self.metadata["agent_provider"], self.metadata["agent_model"]):
             raise ConfigurationError("provider session does not match immutable run metadata")
+        if session_token is not None and (
+            not isinstance(session_token, str) or len(session_token) < 32
+        ):
+            raise ConfigurationError("provider session capability is invalid")
+        token_sha256 = (
+            hashlib.sha256(session_token.encode()).hexdigest()
+            if session_token is not None else None
+        )
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
@@ -679,13 +690,38 @@ class AgentService:
                     raise StateError("provider session identity conflicts with persistent history")
                 if existing["status"] != "ACTIVE":
                     raise SessionRolloverRequiredError("provider session is already retired")
-                conn.rollback()
+                if token_sha256 is not None:
+                    conn.execute(
+                        "UPDATE agent_provider_sessions SET session_token_sha256=? WHERE session_id=?",
+                        (token_sha256, session_id),
+                    )
+                    conn.commit()
+                    existing = conn.execute(
+                        "SELECT * FROM agent_provider_sessions WHERE session_id=?", (session_id,)
+                    ).fetchone()
+                else:
+                    conn.rollback()
                 return {**dict(existing), "already_registered": True}
             active = conn.execute(
                 "SELECT session_id FROM agent_provider_sessions WHERE status='ACTIVE'"
             ).fetchone()
             if active is not None:
                 raise StateError(f"another provider session is already active: {active[0]}")
+            rollover = conn.execute(
+                "SELECT * FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"
+            ).fetchone()
+            if rollover is not None:
+                if conn.execute(
+                    "SELECT 1 FROM agent_iterations WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')"
+                ).fetchone() is not None:
+                    raise StateError("cannot register a rollover session while an iteration is open")
+                if conn.execute(
+                    "SELECT 1 FROM mols WHERE docking_status='PENDING'"
+                ).fetchone() is not None:
+                    raise StateError("cannot register a rollover session while docking is pending")
+                serialized = rollover["handoff_json"]
+                if hashlib.sha256(serialized.encode()).hexdigest() != rollover["handoff_sha256"]:
+                    raise StateError("cannot register a provider session with an invalid handoff")
             latest = conn.execute(
                 "SELECT COALESCE(MAX(iteration_id),0) FROM agent_iterations"
             ).fetchone()[0]
@@ -696,9 +732,9 @@ class AgentService:
             now = utcnow()
             conn.execute(
                 """INSERT INTO agent_provider_sessions(
-                   session_id,provider,model,status,started_at,start_iteration)
-                   VALUES (?,?,?,'ACTIVE',?,?)""",
-                (session_id, provider, model, now, start_iteration),
+                   session_id,provider,model,session_token_sha256,status,started_at,start_iteration)
+                   VALUES (?,?,?,?,'ACTIVE',?,?)""",
+                (session_id, provider, model, token_sha256, now, start_iteration),
             )
             conn.commit()
         return {
@@ -706,6 +742,35 @@ class AgentService:
             "status": "ACTIVE", "started_at": now, "start_iteration": start_iteration,
             "already_registered": False,
         }
+
+    def authorize_agent_session(self, session_token: str | None, *,
+                                allow_latest_retired: bool = False) -> str:
+        """Authorize one scientific mutation against the active provider generation."""
+        if not isinstance(session_token, str) or len(session_token) < 32:
+            raise AgentSessionAuthenticationError("agent session authentication is required")
+        digest = hashlib.sha256(session_token.encode()).hexdigest()
+        with connect(self.db_path, readonly=True) as conn:
+            active = conn.execute(
+                "SELECT session_id,session_token_sha256 FROM agent_provider_sessions WHERE status='ACTIVE'"
+            ).fetchone()
+            if active is not None:
+                if (active["session_token_sha256"] is not None
+                        and hmac.compare_digest(active["session_token_sha256"], digest)):
+                    return active["session_id"]
+                raise AgentSessionAuthenticationError("agent session authentication is invalid")
+            if allow_latest_retired:
+                retired = conn.execute(
+                    """SELECT s.session_id,s.session_token_sha256
+                       FROM agent_session_rollovers r
+                       JOIN agent_provider_sessions s ON s.session_id=r.retired_session_id
+                       ORDER BY r.completed_iteration DESC LIMIT 1"""
+                ).fetchone()
+                if (retired is not None and retired["session_token_sha256"] is not None
+                        and hmac.compare_digest(retired["session_token_sha256"], digest)):
+                    return retired["session_id"]
+            if conn.execute("SELECT 1 FROM agent_session_rollovers LIMIT 1").fetchone() is not None:
+                raise SessionRolloverRequiredError("a fresh provider session must be registered")
+        raise AgentSessionAuthenticationError("agent session authentication is invalid")
 
     @staticmethod
     def _handoff_json_value(value: str | None, fallback: Any) -> Any:

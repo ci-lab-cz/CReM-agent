@@ -4,7 +4,8 @@ import json
 import pytest
 
 from crem_agent.cli import build_parser
-from crem_agent.errors import ConfigurationError, SessionRolloverRequiredError, StateError
+from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationError,
+                               SessionRolloverRequiredError, StateError)
 from crem_agent.schema import connect
 from crem_agent.service import AgentService
 from crem_agent.tool_api import dispatch_tool, validate_tool_params
@@ -24,14 +25,57 @@ def _state(**extra):
     }
 
 
-def _register(service, session_id=SESSION_1):
+def _register(service, session_id=SESSION_1, session_token=None):
     if service.metadata["agent_model"] is None:
         with connect(service.db_path) as conn:
             conn.execute("UPDATE run_metadata SET agent_model='test-model'")
         service.metadata["agent_model"] = "test-model"
     return service.register_provider_session(
-        session_id, service.metadata["agent_provider"], service.metadata["agent_model"]
+        session_id, service.metadata["agent_provider"], service.metadata["agent_model"],
+        session_token,
     )
+
+
+def test_provider_session_capability_rotates_and_invalidates_retired_process(
+        run_db, repo):
+    token_a = "a" * 43
+    token_b = "b" * 43
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service, SESSION_1, token_a)
+
+    assert service.authorize_agent_session(token_a) == SESSION_1
+    with pytest.raises(AgentSessionAuthenticationError):
+        service.authorize_agent_session("x" * 43)
+
+    service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+    # A fresh service instance represents process/job restart: it reads the
+    # persisted lifecycle state and must not revive the retired capability.
+    service = AgentService(run_db)
+    with pytest.raises(SessionRolloverRequiredError):
+        service.authorize_agent_session(token_a)
+    assert service.authorize_agent_session(
+        token_a, allow_latest_retired=True
+    ) == SESSION_1
+
+    _register(service, SESSION_2, token_b)
+    assert service.authorize_agent_session(token_b) == SESSION_2
+    with pytest.raises(AgentSessionAuthenticationError):
+        service.authorize_agent_session(token_a, allow_latest_retired=True)
+
+    with connect(run_db, readonly=True) as conn:
+        stored = dict(conn.execute(
+            "SELECT session_id,session_token_sha256 FROM agent_provider_sessions"
+        ))
+    assert stored == {
+        SESSION_1: hashlib.sha256(token_a.encode()).hexdigest(),
+        SESSION_2: hashlib.sha256(token_b.encode()).hexdigest(),
+    }
+    assert token_a not in json.dumps(service.inspect_run_state())
+    assert token_b not in json.dumps(service.inspect_run_state())
 
 
 def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, repo):

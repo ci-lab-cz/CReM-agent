@@ -17,13 +17,16 @@ from crem_agent.boundary import (RunStore, _copy_regular, _open_regular_readonly
                                  _validate_additional_input_name)
 from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
-from crem_agent.errors import (ConfigurationError, DockingBackendError,
-                               InvalidArgumentsError, QueryTooBroadError)
+from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationError,
+                               DockingBackendError, InvalidArgumentsError,
+                               QueryTooBroadError, SessionRolloverRequiredError)
 from crem_agent.rpc import call
+from crem_agent.repository import RunRepository
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
 from crem_agent.service import AgentService
 from crem_agent.tool_api import TOOL_PARAM_SCHEMAS, dispatch_tool, validate_tool_params
+from conftest import add_seed
 
 
 def _store_with_run(tmp_path, run_db):
@@ -137,6 +140,90 @@ def test_cli_reports_missing_service_as_structured_error(tmp_path, capsys):
                      "summary", "--json", "{}"]) == 2
     output = capsys.readouterr().out
     assert '"ok": false' in output and "Traceback" not in output
+
+
+def test_cli_forwards_agent_session_capability_from_environment(
+        tmp_path, capsys, monkeypatch):
+    calls = []
+    token = "s" * 43
+    monkeypatch.setenv("CREM_AGENT_SESSION_TOKEN", token)
+    monkeypatch.setattr(
+        "crem_agent.cli.rpc_call",
+        lambda socket_path, run_id, tool, params, **kwargs:
+            calls.append((socket_path, run_id, tool, params, kwargs)) or {"status": "ok"},
+    )
+
+    assert cli_main([
+        "call", "--run", "abc123", "--socket", str(tmp_path / "agent.sock"),
+        "summary", "--json", "{}",
+    ]) == 0
+
+    assert calls == [(
+        tmp_path / "agent.sock", "abc123", "summary", {},
+        {"session_token": token},
+    )]
+    assert token not in capsys.readouterr().out
+
+
+def test_isolated_server_enforces_provider_generation_capabilities(tmp_path, run_db):
+    """Retired providers cannot mutate, even if they retain the normal socket."""
+    store = _store_with_run(tmp_path, run_db)
+    with connect(store.db_path("test-run")) as conn:
+        conn.execute("UPDATE run_metadata SET agent_model='test-model',n_seeds=1")
+    add_seed(RunRepository(store.db_path("test-run")))
+    manager = "m" * 43
+    token_a = "a" * 43
+    token_b = "b" * 43
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", store, service_factory=AgentService,
+        management_token=manager,
+    )
+
+    def managed(tool, params):
+        return server.dispatch({
+            "run_id": "test-run", "tool": tool, "params": params,
+            "management_token": manager,
+        })
+
+    def mutate(tool, params, token):
+        return server.dispatch({
+            "run_id": "test-run", "tool": tool, "params": params,
+            "session_token": token,
+        })
+
+    registration_a = {
+        "session_id": "session-00000001", "provider": "codex", "model": "test-model",
+        "session_token": token_a,
+    }
+    with pytest.raises(ConfigurationError, match="runner authentication"):
+        server.dispatch({
+            "run_id": "test-run", "tool": "register_provider_session",
+            "params": registration_a, "session_token": token_a,
+        })
+    managed("register_provider_session", registration_a)
+    analysis = {
+        "analysis_type": "TEST", "parameters": {}, "result": {}, "provenance": {},
+    }
+    with pytest.raises(AgentSessionAuthenticationError):
+        server.dispatch({"run_id": "test-run", "tool": "record_custom_analysis", "params": analysis})
+    assert mutate("record_custom_analysis", analysis, token_a)["analysis_type"] == "TEST"
+
+    iteration = mutate("start_iteration", {}, token_a)["iteration_id"]
+    mutate("finish_iteration", {
+        "iteration": iteration, "observation": "test", "conclusion": "complete",
+        "ranking_method": {},
+        "state": {"current_strategy": {}, "next_step_priorities": []},
+    }, token_a)
+    with pytest.raises(SessionRolloverRequiredError):
+        mutate("record_custom_analysis", analysis, token_a)
+
+    managed("register_provider_session", {
+        "session_id": "session-00000002", "provider": "codex", "model": "test-model",
+        "session_token": token_b,
+    })
+    assert mutate("record_custom_analysis", analysis, token_b)["analysis_type"] == "TEST"
+    with pytest.raises(AgentSessionAuthenticationError):
+        mutate("record_custom_analysis", analysis, token_a)
 
 
 def test_server_allowlist_custom_analysis_artifact_and_snapshot(tmp_path, run_db):

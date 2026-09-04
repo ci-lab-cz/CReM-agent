@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -299,7 +300,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.run:
                 if args.local_dev:
                     raise CLIError("InvalidArguments", "--local-dev may only be used with --db")
-                result = rpc_call(args.socket, args.run, args.tool, payload)
+                result = rpc_call(
+                    args.socket, args.run, args.tool, payload,
+                    session_token=os.environ.get("CREM_AGENT_SESSION_TOKEN"),
+                )
             else:
                 if not args.local_dev:
                     raise CLIError(

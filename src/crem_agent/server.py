@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import grp
+import hmac
 import json
 import logging
 import os
@@ -24,7 +25,8 @@ from .config import PropertyLimits, RunConfig
 from .errors import AgentToolError, ConfigurationError, DockingBackendError
 from .rpc import DEFAULT_SOCKET, encode_message, recv_message
 from .service import AgentService
-from .tool_api import ALLOWED_TOOLS, dispatch_tool, tool_mutates, validate_tool_params
+from .tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, dispatch_tool,
+                       tool_mutates, validate_tool_params)
 from .util import source_tree_sha256, utcnow
 
 
@@ -87,7 +89,8 @@ class AgentRPCServer:
     def __init__(self, socket_path: Path | str, store: RunStore, *, allowed_uids: set[int] | None = None,
                  socket_mode: int = 0o660, socket_gid: int | None = None,
                  service_factory=None, after_dispatch=None, response_transform=None,
-                 disabled_tools: set[str] | None = None, progress_callback=None):
+                 disabled_tools: set[str] | None = None, progress_callback=None,
+                 management_token: str | None = None):
         self.socket_path = Path(socket_path)
         self.store = store
         self.allowed_uids = allowed_uids
@@ -99,6 +102,11 @@ class AgentRPCServer:
         self.after_dispatch = after_dispatch
         self.response_transform = response_transform
         self.progress_callback = progress_callback
+        if management_token is not None and (
+            not isinstance(management_token, str) or len(management_token) < 32
+        ):
+            raise ConfigurationError("service management capability is invalid")
+        self.management_token = management_token
         self.disabled_tools = frozenset(disabled_tools or ())
         repository_root = Path(__file__).resolve().parents[2]
         source_root = repository_root if (repository_root / "src" / "crem_agent").is_dir() else Path(__file__).resolve().parent
@@ -158,7 +166,7 @@ class AgentRPCServer:
     def _dispatch(self, request: dict) -> tuple[object, list[dict[str, str]]]:
         if not isinstance(request, dict):
             raise ConfigurationError("RPC request must be a JSON object")
-        if set(request) - {"run_id", "tool", "params"}:
+        if set(request) - {"run_id", "tool", "params", "management_token", "session_token"}:
             raise ConfigurationError("RPC request contains unknown top-level fields")
         run_id = validate_run_id(request.get("run_id"))
         tool = request.get("tool")
@@ -167,6 +175,16 @@ class AgentRPCServer:
             raise ConfigurationError(f"unknown or disallowed tool: {tool}")
         if tool in self.disabled_tools:
             raise ConfigurationError(f"tool is unavailable in this execution mode: {tool}")
+        supplied_management_token = request.get("management_token")
+        supplied_session_token = request.get("session_token")
+        if tool in RUNNER_MANAGED_TOOLS and self.management_token is not None:
+            if (not isinstance(supplied_management_token, str)
+                    or not hmac.compare_digest(supplied_management_token, self.management_token)):
+                raise ConfigurationError("runner-managed tool requires runner authentication")
+        elif supplied_management_token is not None:
+            raise ConfigurationError("management capability is not accepted for this operation")
+        if tool in RUNNER_MANAGED_TOOLS and supplied_session_token is not None:
+            raise ConfigurationError("agent session capability is not accepted for runner operations")
         if not isinstance(params, dict):
             raise ConfigurationError("params must be a JSON object")
         if tool in BOUNDARY_TOOLS:
@@ -187,6 +205,11 @@ class AgentRPCServer:
             tool not in BOUNDARY_TOOLS and tool_mutates(tool, params)
         )
         with lock:
+            if (self.management_token is not None and mutates
+                    and tool not in RUNNER_MANAGED_TOOLS):
+                service.authorize_agent_session(
+                    supplied_session_token, allow_latest_retired=(tool == "stop_run")
+                )
             self._notify_progress("started", run_id, tool, params, service)
             try:
                 if tool == "import_artifact":

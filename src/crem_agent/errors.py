@@ -18,6 +18,10 @@ class SessionRolloverRequiredError(StateError):
     error_code = "SessionRolloverRequired"
 
 
+class AgentSessionAuthenticationError(StateError):
+    error_code = "AgentSessionAuthentication"
+
+
 class DuplicateMoleculeError(AgentToolError):
     pass
 
