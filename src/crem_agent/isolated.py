@@ -5,6 +5,7 @@ import logging
 import multiprocessing
 import os
 import re
+import secrets
 import signal
 import shutil
 import sqlite3
@@ -644,7 +645,8 @@ def _validate_manifest_relative_input(value) -> Path:
 
 def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: str,
                snapshot: Path, aliases: dict[str, str], launcher_pid: int,
-               progress_path: Path, provider: str, session_state: Path) -> None:
+               progress_path: Path, provider: str, session_state: Path,
+               management_token: str) -> None:
     os.setsid()
     _set_parent_death_signal(signal.SIGTERM)
     if os.getppid() != launcher_pid:
@@ -665,6 +667,7 @@ def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: s
                 progress_path=progress_path, provider=provider,
                 session_state=session_state,
             ),
+        management_token=management_token,
     )
     stopping = False
 
@@ -909,8 +912,45 @@ def _wait_for_service(socket_path: Path, run_id: str, process: multiprocessing.P
     raise StateError("job-local deterministic service did not become ready") from last_error
 
 
-def _run_child(command: list[str]) -> tuple[int, dict | None]:
-    process = subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = None
+               ) -> tuple[int, dict | None]:
+    actual_command = command
+    pass_fds: tuple[int, ...] = ()
+    arguments_fd = None
+    if private_bwrap_args:
+        try:
+            child_separator = command.index("--")
+        except ValueError as exc:
+            raise ConfigurationError(
+                "private Bubblewrap arguments require an explicit child separator"
+            ) from exc
+        arguments_fd, write_fd = os.pipe()
+        try:
+            payload = b"\0".join(item.encode() for item in private_bwrap_args) + b"\0"
+            view = memoryview(payload)
+            while view:
+                written = os.write(write_fd, view)
+                if written <= 0:
+                    raise OSError("private Bubblewrap argument pipe made no progress")
+                view = view[written:]
+        finally:
+            os.close(write_fd)
+        # Apply private options after the shared builder's --clearenv and public
+        # --setenv options, but before the child command. In particular, placing
+        # these options at argv[1] would cause the later --clearenv to erase them.
+        actual_command = [
+            *command[:child_separator], "--args", str(arguments_fd),
+            *command[child_separator:],
+        ]
+        pass_fds = (arguments_fd,)
+    try:
+        process = subprocess.Popen(
+            actual_command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            pass_fds=pass_fds,
+        )
+    finally:
+        if arguments_fd is not None:
+            os.close(arguments_fd)
     envelope_lines = None
     try:
         assert process.stdout is not None
@@ -981,6 +1021,10 @@ def preflight_isolated_provider(config: IsolatedRunConfig, sandbox: Path,
 import os
 import pathlib
 import sys
+import ctypes
+
+if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:
+    raise SystemExit('cannot make the autonomous runner non-dumpable')
 
 probe = pathlib.Path('/workspace/work/.crem-agent-preflight')
 probe.write_text('ok', encoding='utf-8')
@@ -1101,6 +1145,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     aliases.update(_external_path_aliases(store.db_path(config.run_id)))
     socket_directory = _create_service_socket_directory()
     socket_path = socket_directory / "agent.sock"
+    management_token = secrets.token_urlsafe(32)
     process = None
     started = False
     try:
@@ -1108,7 +1153,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             target=_serve_job,
             args=(socket_path, state_root, state_root / ".exports", config.run_id,
                   snapshot, aliases, os.getpid(), progress_path, config.agent,
-                  session_state),
+                  session_state, management_token),
             daemon=False,
         )
         _print_lifecycle(config.run_id, "start-service", **progress_context)
@@ -1120,7 +1165,9 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             config, sandbox, socket_path, snapshot, inputs, provider_home,
             provider_runtime, bwrap,
         )
-        exit_code, result = _run_child(command)
+        exit_code, result = _run_child(command, private_bwrap_args=[
+            "--setenv", "CREM_AGENT_MANAGEMENT_TOKEN", management_token,
+        ])
         if exit_code != 0:
             raise StateError(f"isolated autonomous agent exited with status {exit_code}")
         if result is None:

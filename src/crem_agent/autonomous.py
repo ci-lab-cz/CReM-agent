@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -39,6 +41,29 @@ _USAGE_FIELDS = (
     "input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens",
     "reasoning_output_tokens",
 )
+_MANAGEMENT_TOKEN_ENV = "CREM_AGENT_MANAGEMENT_TOKEN"
+_AGENT_SESSION_TOKEN_ENV = "CREM_AGENT_SESSION_TOKEN"
+
+
+def _make_process_nondumpable() -> None:
+    """Prevent sandbox descendants from reading runner memory or environment via procfs."""
+    if sys.platform != "linux":
+        raise ConfigurationError("isolated runner authentication requires Linux")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        raise ConfigurationError("could not protect isolated runner credentials")
+
+
+def _redact_exact_secret(value, secret: str | None):
+    if not secret:
+        return value
+    if isinstance(value, dict):
+        return {key: _redact_exact_secret(item, secret) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_exact_secret(item, secret) for item in value]
+    if isinstance(value, str):
+        return value.replace(secret, "REDACTED")
+    return value
 
 
 def subscription_status_command(agent: str, executable: str | Path) -> list[str]:
@@ -590,6 +615,11 @@ def summarize_provider_usage(event_log: Path, provider: str) -> dict | None:
 
 class AutonomousRunner:
     def __init__(self, config: AutonomousConfig):
+        self.management_token = os.environ.pop(_MANAGEMENT_TOKEN_ENV, None)
+        if self.management_token is not None:
+            if len(self.management_token) < 32:
+                raise ConfigurationError("runner management capability is invalid")
+            _make_process_nondumpable()
         config.validate()
         self.config = config
         self.socket_path = config.socket_path.expanduser().resolve()
@@ -648,12 +678,16 @@ class AutonomousRunner:
         )
         self.event_log.unlink()
 
-    def _register_provider_session(self, session_id: str, model: str) -> None:
-        self._tool_call("register_provider_session", {
+    def _register_provider_session(self, session_id: str, model: str,
+                                   session_token: str | None = None) -> None:
+        params = {
             "session_id": session_id,
             "provider": self.config.agent,
             "model": model,
-        })
+        }
+        if session_token is not None:
+            params["session_token"] = session_token
+        self._tool_call("register_provider_session", params)
 
     def _archive_provider_event(self, session_id: str, event: object, recorded_at: str) -> None:
         self._tool_call("archive_provider_event", {
@@ -772,6 +806,11 @@ docking.
 
     def _tool_call(self, tool: str, params: dict) -> dict:
         if self.db_path is None:
+            if tool in RUNNER_MANAGED_TOOLS and self.management_token is not None:
+                return rpc_call(
+                    self.socket_path, self.config.run_id, tool, params,
+                    management_token=self.management_token,
+                )
             return rpc_call(self.socket_path, self.config.run_id, tool, params)
         return dispatch_tool(AgentService.resume(self.db_path), tool, params)
 
@@ -823,11 +862,17 @@ docking.
             command.extend(("--resume", state["session_id"]))
         return command
 
-    def _run_turn(self, state: dict, prompt: str, session_callback=None) -> tuple[int, str | None]:
+    def _run_turn(self, state: dict, prompt: str, session_callback=None, *,
+                  session_token: str | None = None) -> tuple[int, str | None]:
         command = self._command(state)
+        if self.management_token is not None and session_token is None:
+            session_token = secrets.token_urlsafe(32)
+        turn_environment = dict(self.environment)
+        if session_token is not None:
+            turn_environment[_AGENT_SESSION_TOKEN_ENV] = session_token
         try:
             process = subprocess.Popen(
-                command, cwd=self.workspace, env=self.environment, text=True,
+                command, cwd=self.workspace, env=turn_environment, text=True,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 bufsize=1,
             )
@@ -849,8 +894,8 @@ docking.
                     if session_id is not None:
                         discovered_session = session_id
                         if session_callback is not None:
-                            session_callback(session_id)
-                    safe_event = _sanitize_event(event)
+                            session_callback(session_id, session_token)
+                    safe_event = _redact_exact_secret(_sanitize_event(event), session_token)
                     recorded_at = utcnow()
                     archive_session = discovered_session or state.get("session_id")
                     if archive_session is None:
@@ -932,18 +977,28 @@ docking.
                         "inspect authoritative run state first, recover the persisted strategy, and continue until "
                         "you call stop_run for a scientifically valid terminal reason.\n"
                     )
-                def persist_session(session_id: str) -> None:
+                turn_session_token = (
+                    secrets.token_urlsafe(32) if self.management_token is not None else None
+                )
+                if state.get("session_id") is not None and turn_session_token is not None:
+                    self._register_provider_session(
+                        state["session_id"], recorded_model, turn_session_token
+                    )
+
+                def persist_session(session_id: str, session_token: str | None = None) -> None:
                     existing = state.get("session_id")
                     if existing is not None and existing != session_id:
                         raise StateError("agent resume returned a different session ID")
+                    self._register_provider_session(session_id, recorded_model, session_token)
                     if existing is None:
-                        self._register_provider_session(session_id, recorded_model)
                         state["session_id"] = session_id
                         state["model"] = recorded_model
                         state["updated_at"] = utcnow()
                         _atomic_json(self.state_path, state)
 
-                exit_code, discovered = self._run_turn(state, prompt, persist_session)
+                exit_code, discovered = self._run_turn(
+                    state, prompt, persist_session, session_token=turn_session_token
+                )
                 if state.get("session_id") is None:
                     if discovered is None:
                         raise StateError("agent did not report a persistent session ID; run cannot be resumed safely")

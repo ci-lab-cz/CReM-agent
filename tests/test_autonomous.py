@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,13 +39,48 @@ def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, mon
     monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-be-inherited")
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "must-not-be-inherited")
     monkeypatch.setenv("ARBITRARY_PARENT_VALUE", "must-not-be-inherited")
+    monkeypatch.setenv("CREM_AGENT_MANAGEMENT_TOKEN", "must-not-be-inherited")
     environment = _child_environment(prefix)
     assert "OPENAI_API_KEY" not in environment
     assert "ANTHROPIC_API_KEY" not in environment
     assert "CLAUDE_CODE_USE_BEDROCK" not in environment
     assert "ARBITRARY_PARENT_VALUE" not in environment
+    assert "CREM_AGENT_MANAGEMENT_TOKEN" not in environment
     assert environment["PATH"].split(":", 1)[0] == str(prefix / "bin")
     assert environment["CONDA_PREFIX"] == str(prefix)
+
+
+def test_runner_capability_is_consumed_and_used_only_for_management_calls(
+        tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    token = "m" * 43
+    protected = []
+    calls = []
+    monkeypatch.setenv("CREM_AGENT_MANAGEMENT_TOKEN", token)
+    monkeypatch.setattr(
+        "crem_agent.autonomous._make_process_nondumpable", lambda: protected.append(True)
+    )
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    monkeypatch.setattr(
+        "crem_agent.autonomous.rpc_call",
+        lambda socket, run, tool, params, **kwargs:
+            calls.append((tool, kwargs.get("management_token"))) or {"ok": True},
+    )
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+
+    runner._tool_call("register_provider_session", {
+        "session_id": "session-auth-0001", "provider": "codex", "model": "gpt-test",
+    })
+    runner._tool_call("inspect_run_state", {})
+
+    assert protected == [True]
+    assert "CREM_AGENT_MANAGEMENT_TOKEN" not in os.environ
+    assert "CREM_AGENT_MANAGEMENT_TOKEN" not in runner.environment
+    assert calls == [("register_provider_session", token), ("inspect_run_state", None)]
 
 
 def test_autonomous_config_preserves_original_positional_field_order(tmp_path):
@@ -254,8 +290,8 @@ def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, mo
         }},
     }) + "\n")
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
-    monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, callback: (
-        callback("0199aabb-1234-5678-9abc-0123456789ab") or
+    monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, callback, **_kwargs: (
+        callback("0199aabb-1234-5678-9abc-0123456789ab", None) or
         0, "0199aabb-1234-5678-9abc-0123456789ab"
     ))
 
@@ -281,6 +317,7 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
     session_id = "0199aabb-1234-5678-9abc-0123456789ab"
+    session_token = "session-capability-value-that-must-be-redacted"
 
     class Input(io.StringIO):
         def close(self):
@@ -291,7 +328,10 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
             self.stdin = Input()
             self.stdout = iter([
                 json.dumps({"type": "thread.started", "thread_id": session_id}) + "\n",
-                json.dumps({"type": "item.completed", "message": "sk-abcdefghijklmnopqrstuvwxyz"}) + "\n",
+                json.dumps({
+                    "type": "item.completed",
+                    "message": f"sk-abcdefghijklmnopqrstuvwxyz {session_token}",
+                }) + "\n",
             ])
 
         def wait(self, timeout=None):
@@ -318,16 +358,20 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
     )
     observed = []
     exit_code, discovered = runner._run_turn(
-        {"session_id": None, "model": "gpt-test"}, "contract", observed.append,
+        {"session_id": None, "model": "gpt-test"}, "contract",
+        lambda session, token: observed.append((session, token)),
+        session_token=session_token,
     )
-    assert exit_code == 0 and discovered == session_id and observed == [session_id]
+    assert exit_code == 0 and discovered == session_id
+    assert observed == [(session_id, session_token)]
     assert process.stdin.saved == "contract"
     output = capsys.readouterr().out
-    assert "sk-" not in output and "REDACTED" in output
+    assert "sk-" not in output and session_token not in output and "REDACTED" in output
     log = (runner.workspace / "codex-events.jsonl").read_text()
-    assert "sk-" not in log and session_id in log
+    assert "sk-" not in log and session_token not in log and session_id in log
     assert [item[0] for item in archived] == [session_id, session_id]
-    assert "sk-" not in json.dumps([item[1] for item in archived])
+    archive_json = json.dumps([item[1] for item in archived])
+    assert "sk-" not in archive_json and session_token not in archive_json
 
 
 def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, monkeypatch):
@@ -348,7 +392,9 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
         analysis_prefix=prefix, codex_executable=codex, max_stalled_turns=1,
     ))
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
-    monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, _callback: (0, None))
+    monkeypatch.setattr(
+        runner, "_run_turn", lambda _state, _prompt, _callback, **_kwargs: (0, None)
+    )
 
     assert "resume" in runner._command(json.loads((workspace / "orchestrator.json").read_text()))
     with pytest.raises(StateError, match="without changing authoritative run state"):
@@ -395,10 +441,10 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
     prompts = []
 
-    def run_turn(state, prompt, callback):
+    def run_turn(state, prompt, callback, **_kwargs):
         assert state["session_id"] is None
         prompts.append(prompt)
-        callback(replacement)
+        callback(replacement, None)
         return 0, replacement
 
     monkeypatch.setattr(runner, "_run_turn", run_turn)

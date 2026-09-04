@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import signal
@@ -100,6 +101,7 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     assert "--unshare-user" in command and "--cap-drop" in command
     assert "CREM_AGENT_FILESYSTEM_ISOLATED" in command
     assert "CREM_AGENT_PROTEIN_H_PATH" in command
+    assert "CREM_AGENT_MANAGEMENT_TOKEN" not in command
     assert command[-2:] != [] and "/workspace/work" in command
 
 
@@ -330,6 +332,37 @@ def test_child_streams_events_and_extracts_pretty_cli_envelope(tmp_path, capsys)
     assert capsys.readouterr().out.strip() == '{"type":"event"}'
 
 
+def test_child_passes_private_bwrap_arguments_outside_process_argv(monkeypatch):
+    secret = "management-secret-value"
+    captured = {}
+
+    class Process:
+        stdout = io.StringIO('{\n  "ok": true,\n  "result": {"status": "ok"}\n}\n')
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        captured["payload"] = os.read(kwargs["pass_fds"][0], 4096)
+        return Process()
+
+    monkeypatch.setattr("crem_agent.isolated.subprocess.Popen", fake_popen)
+    status, result = _run_child(
+        ["/usr/bin/bwrap", "--clearenv", "--setenv", "HOME", "/workspace/home",
+         "--", "/bin/true"],
+        private_bwrap_args=["--setenv", "CREM_AGENT_MANAGEMENT_TOKEN", secret],
+    )
+
+    assert status == 0 and result == {"status": "ok"}
+    assert secret not in captured["command"]
+    assert captured["command"].index("--clearenv") < captured["command"].index("--args")
+    assert captured["command"].index("--args") < captured["command"].index("--")
+    assert captured["payload"] == (
+        b"--setenv\0CREM_AGENT_MANAGEMENT_TOKEN\0management-secret-value\0"
+    )
+
+
 @pytest.mark.parametrize("output", ("", "{\nnot-json\n"))
 def test_child_rejects_success_without_valid_result_envelope(output):
     with pytest.raises(StateError, match="without a valid result envelope"):
@@ -504,6 +537,55 @@ def test_server_snapshot_hook_runs_only_for_mutations_and_paths_are_aliased(tmp_
         AgentRPCServer(
             tmp_path / "agent2.sock", Store(), disabled_tools={"export_readonly_snapshot"}
         ).dispatch({"run_id": "r0", "tool": "export_readonly_snapshot", "params": {}})
+
+
+def test_runner_managed_tools_require_management_capability(tmp_path, monkeypatch):
+    class Store:
+        def db_path(self, _run_id):
+            return tmp_path / "run.sqlite"
+
+    token = "r" * 43
+    authorized = []
+    service = SimpleNamespace(
+        metadata={"tool_source_sha256": "UNKNOWN"},
+        authorize_agent_session=lambda supplied, **kwargs:
+            authorized.append((supplied, kwargs)) or "session-auth-0001",
+    )
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", Store(), service_factory=lambda _path: service,
+        management_token=token,
+    )
+    monkeypatch.setattr(
+        "crem_agent.server.dispatch_tool",
+        lambda _service, tool, params, **_kwargs: {"tool": tool, "params": params},
+    )
+    request = {
+        "run_id": "r0", "tool": "register_provider_session", "params": {
+            "session_id": "session-auth-0001", "provider": "codex", "model": "gpt-test",
+        },
+    }
+
+    with pytest.raises(ConfigurationError, match="runner authentication"):
+        server.dispatch(request)
+    with pytest.raises(ConfigurationError, match="runner authentication"):
+        server.dispatch({**request, "management_token": "w" * 43})
+    assert server.dispatch({**request, "management_token": token})["tool"] == (
+        "register_provider_session"
+    )
+    with pytest.raises(ConfigurationError, match="not accepted"):
+        server.dispatch({
+            "run_id": "r0", "tool": "summary", "params": {},
+            "management_token": token,
+        })
+    mutation = server.dispatch({
+        "run_id": "r0", "tool": "record_custom_analysis",
+        "session_token": "s" * 43,
+        "params": {
+            "analysis_type": "TEST", "parameters": {}, "result": {}, "provenance": {},
+        },
+    })
+    assert mutation["tool"] == "record_custom_analysis"
+    assert authorized == [("s" * 43, {"allow_latest_retired": False})]
 
 
 def test_human_progress_reports_task_and_authoritative_counts(capsys):
