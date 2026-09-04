@@ -157,7 +157,7 @@ class RunRepository:
             md = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
             count = self.generated_success_count(conn)
             iteration = int(conn.execute("SELECT COALESCE(MAX(iteration_id),0)+1 FROM agent_iterations").fetchone()[0])
-            best = self._best_optimization_score(conn, md["docking_score_direction"])
+            best = self._best_raw_docking_score(conn, md["docking_score_direction"])
             conn.execute(
                 """INSERT INTO agent_iterations(iteration_id,status,start_time,success_count_before,remaining_budget,
                    best_score_before,observation_summary) VALUES (?,'STARTED',?,?,?,?,?)""",
@@ -565,9 +565,13 @@ class RunRepository:
             conn.commit()
 
     @staticmethod
-    def _best_optimization_score(conn: sqlite3.Connection, backend: str) -> float | None:
-        scores = [r[0] for r in conn.execute("SELECT docking_score FROM mols WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL")]
-        return max((optimization_score(v, backend) for v in scores), default=None)
+    def _best_raw_docking_score(conn: sqlite3.Connection, backend: str) -> float | None:
+        aggregate = "MAX" if score_direction(backend) == "maximize" else "MIN"
+        row = conn.execute(
+            f"SELECT {aggregate}(docking_score) FROM mols "
+            "WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL"
+        ).fetchone()
+        return float(row[0]) if row is not None and row[0] is not None else None
 
     def best_molecules(self, limit: int = 20, generated_only: bool = False, offset: int = 0) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:

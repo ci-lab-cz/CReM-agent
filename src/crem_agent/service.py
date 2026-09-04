@@ -2128,7 +2128,7 @@ class AgentService:
             if before is None:
                 raise StateError(f"unknown iteration: {iteration}")
             after = self.repo.generated_success_count(conn)
-            best = self.repo._best_optimization_score(conn, self.metadata["docking_score_direction"])
+            best = self.repo._best_raw_docking_score(conn, self.metadata["docking_score_direction"])
             conn.execute(
                 """UPDATE agent_iterations SET status='COMPLETE',end_time=?,success_count_after=?,remaining_budget=?,
                    best_score_after=?,top_scaffold_count=?,top_ringless_fraction=?,observation_summary=?,
@@ -2234,7 +2234,7 @@ class AgentService:
             conn.execute(
                 """UPDATE run_metadata SET run_end=?,final_stop_reason=?,final_success_count=?,final_best_score=?,
                    final_diversity_json=? WHERE id=1""",
-                (now, reason, summary["successfully_docked_generated_molecules"], summary["best_optimization_score"],
+                (now, reason, summary["successfully_docked_generated_molecules"], summary["best_raw_docking_score"],
                  canonical_json({**summary["top_status"], "detail": detail})),
             )
             conn.execute(

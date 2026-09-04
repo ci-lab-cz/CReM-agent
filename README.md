@@ -320,7 +320,11 @@ Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-
 - External `KeyboardInterrupt`/`SystemExit` during EasyDock propagates to the caller after temporary-config cleanup. Results yielded before interruption remain persisted; unreturned molecules remain `PENDING` for restart.
 - Canonical isomeric SMILES is unique across seeds, successes, failures, and pending rows.
 - The successful generated budget is reconstructed from `parent_id IS NOT NULL`, `docking_status='SUCCESS'`, and non-null raw docking score.
-- Raw scores are never normalized in `mols`. Score direction is fixed and persisted at initialization. GNINA direction is derived from EasyDock's configured scoring mode; generic/server adapters require it explicitly.
+- Raw scores are never normalized in `mols`, `agent_iterations.best_score_before/after`,
+  or `run_metadata.final_best_score`. Only explicitly named `optimization_score` values
+  and `agent_actions.score_change` use the larger-is-better normalization. Score
+  direction is fixed and persisted at initialization. GNINA direction is derived from
+  EasyDock's configured scoring mode; generic/server adapters require it explicitly.
 - `--protonation` accepts EasyDock built-ins or an Apptainer/Singularity `.sif` path. SIF images currently use the EasyDock 1.2 file protocol (`protonate -i INPUT -o OUTPUT`) for compatibility with the pinned MolGpKa image. This compatibility path should be retired after the image supports EasyDock 1.3 streaming and both modes have proven equivalent outputs. Container paths are resolved, validated, hashed, persisted, and verified on resume.
 - The actual score-ranked top N is evaluated directly. It is never repaired by diversity substitution.
 - `number_transformation_steps` counts chosen steps actually executed in tracked paths; `number_generated_candidates` counts products materialized/returned by tracked CReM calls, not the theoretical compatible space. These values and `number_chemically_valid` are derived from idempotent `agent_generation_events`, never manually incremented. Production RPC generation requires an `event_key`; an omitted iteration resolves to the single open iteration, while generation with no open iteration requires explicit `scope: "POSTHOC"`. Low-level `CReMDatabase` calls remain deliberately untracked development primitives. Duplicate and physicochemical counters are independently derived from idempotent events in `agent_rejections`.
