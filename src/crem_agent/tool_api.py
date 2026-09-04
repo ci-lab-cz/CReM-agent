@@ -21,8 +21,11 @@ ALLOWED_TOOLS = frozenset({
     "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
     "inspect_molecule", "inspect_pose", "inspect_target", "analyze_interactions",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
+    "register_provider_session", "archive_provider_event", "get_current_handoff",
+    "list_provider_sessions", "search_session_history", "get_session_history_page",
     "stop_run", "summary",
 })
+RUNNER_MANAGED_TOOLS = frozenset({"register_provider_session", "archive_provider_event"})
 
 
 def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], frozenset[str]]:
@@ -32,7 +35,7 @@ def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], fro
 TOOL_PARAM_SCHEMAS = {
     **{name: _schema() for name in (
         "inspect_run_state", "resume_run", "inspect_crem_db", "get_budget_status",
-        "get_top100_status", "summary",
+        "get_top100_status", "get_current_handoff", "summary",
     )},
     "query_seed_fragments": _schema(optional="limit offset min_frequency"),
     "select_crem_seeds": _schema("selections"),
@@ -79,6 +82,13 @@ TOOL_PARAM_SCHEMAS = {
     "analyze_interactions": _schema("mol_id", "interactions iteration receptor"),
     "finish_iteration": _schema("iteration observation conclusion ranking_method state"),
     "record_agent_state": _schema("iteration observation conclusion ranking_method state"),
+    "register_provider_session": _schema("session_id provider model"),
+    "archive_provider_event": _schema("session_id event recorded_at"),
+    "list_provider_sessions": _schema(optional="limit cursor"),
+    "search_session_history": _schema(
+        "query", "session_id iteration tool mol_id hypothesis_id limit cursor"
+    ),
+    "get_session_history_page": _schema("session_id", "cursor limit max_bytes"),
     "stop_run": _schema("reason", "detail"),
 }
 
@@ -89,6 +99,7 @@ _ACTIVE_RUN_REQUIRED_TOOLS = frozenset({
     "record_service_environment_snapshot", "record_analysis_environment",
     "submit_for_docking", "dock_pending", "dock_seeds", "finish_iteration",
     "record_agent_state",
+    "register_provider_session",
 })
 MUTATING_TOOLS = _ACTIVE_RUN_REQUIRED_TOOLS | frozenset({
     "apply_crem_operation", "record_custom_analysis", "analyze_interactions", "stop_run",
@@ -121,6 +132,20 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
             raise ConfigurationError("inspect_target accepts no filesystem path in isolated mode")
         if tool == "analyze_interactions" and "receptor" in params:
             raise ConfigurationError("analyze_interactions cannot select a filesystem path in isolated mode")
+        if tool in {"finish_iteration", "record_agent_state"}:
+            state = params.get("state")
+            if not isinstance(state, dict):
+                raise ConfigurationError("finish_iteration.state must be a JSON object")
+            missing_state = {"current_strategy", "next_step_priorities"} - state.keys()
+            if missing_state:
+                raise ConfigurationError(
+                    "isolated finish_iteration.state is missing required fields: "
+                    f"{sorted(missing_state)}"
+                )
+            if not isinstance(state["current_strategy"], dict):
+                raise ConfigurationError("finish_iteration.state.current_strategy must be an object")
+            if not isinstance(state["next_step_priorities"], list):
+                raise ConfigurationError("finish_iteration.state.next_step_priorities must be a list")
 
 
 def tool_mutates(tool: str, params: dict) -> bool:
@@ -199,6 +224,18 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
     p = dict(params)
     if tool in {"inspect_run_state", "resume_run"}:
         return service.inspect_run_state()
+    if tool == "get_current_handoff":
+        return service.get_current_handoff()
+    if tool == "register_provider_session":
+        return service.register_provider_session(**p)
+    if tool == "archive_provider_event":
+        return service.archive_provider_event(**p)
+    if tool == "list_provider_sessions":
+        return service.list_provider_sessions(**p)
+    if tool == "search_session_history":
+        return service.search_session_history(**p)
+    if tool == "get_session_history_page":
+        return service.get_session_history_page(**p)
     if tool == "inspect_crem_db":
         return service.crem.inspect()
     if tool == "query_seed_fragments":

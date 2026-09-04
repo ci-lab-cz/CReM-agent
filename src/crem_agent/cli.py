@@ -58,6 +58,15 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--ncpu", type=int)
     init.add_argument("--compatible-query-timeout-seconds", type=float, default=360.0)
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
+    init_rollover = init.add_mutually_exclusive_group()
+    init_rollover.add_argument(
+        "--session-rollover-every", type=int, default=1, metavar="N",
+        help="start a fresh provider session every N completed iterations (default: 1)",
+    )
+    init_rollover.add_argument(
+        "--no-session-rollover", dest="session_rollover_every",
+        action="store_const", const=0, help="keep one provider session for the complete run",
+    )
     init.add_argument("--input-seeds", type=Path)
     run = sub.add_parser("run", help="start or resume a subscription-authenticated Codex/Claude policy")
     run_target = run.add_mutually_exclusive_group(required=True)
@@ -119,6 +128,15 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--ncpu", type=int)
     isolated.add_argument("--compatible-query-timeout-seconds", type=float, default=360.0)
     isolated.add_argument("--compatible-query-memory-mb", type=int, default=8192)
+    isolated_rollover = isolated.add_mutually_exclusive_group()
+    isolated_rollover.add_argument(
+        "--session-rollover-every", type=int, default=1, metavar="N",
+        help="start a fresh provider session every N completed iterations (default: 1)",
+    )
+    isolated_rollover.add_argument(
+        "--no-session-rollover", dest="session_rollover_every",
+        action="store_const", const=0, help="keep one provider session for the complete run",
+    )
     isolated.add_argument("--input-seeds", type=Path)
     isolated.add_argument(
         "--protein-h", "--protein_h", dest="protein_h", type=Path,
@@ -250,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
                     "allow_agent_early_stop", "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",
                     "max_ringless_fraction", "compatible_query_timeout_seconds",
-                    "compatible_query_memory_mb",
+                    "compatible_query_memory_mb", "session_rollover_every",
                 )
             }
             if args.ncpu is not None:

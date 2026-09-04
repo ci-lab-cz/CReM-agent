@@ -277,7 +277,7 @@ class RunStore:
 
     @staticmethod
     def _create_layout(path: Path) -> None:
-        for name in ("inputs", "metadata", "artifacts"):
+        for name in ("inputs", "metadata", "artifacts", "provider-history"):
             (path / name).mkdir(mode=0o700)
 
     def initialize(self, run_id: str, config: RunConfig, input_seeds: Path | None = None,

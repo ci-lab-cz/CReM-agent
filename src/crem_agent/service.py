@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import os
 import random
@@ -21,7 +23,8 @@ from .analysis import analyze_interactions as calculate_interactions
 from .config import RunConfig
 from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
-from .errors import ChemistryError, ConfigurationError, DuplicateMoleculeError, StateError
+from .errors import (ChemistryError, ConfigurationError, DuplicateMoleculeError,
+                     SessionRolloverRequiredError, StateError)
 from .repository import RunRepository, optimization_score
 from .schema import SCHEMA_VERSION, connect, migrate, schema_version
 from .util import (acquire_initialization_lock, canonical_json,
@@ -29,11 +32,102 @@ from .util import (acquire_initialization_lock, canonical_json,
                    environment_inventory, file_sha256, finalize_sqlite,
                    file_identity, fsync_directory, git_commit, relative_run_path,
                    release_initialization_lock, resolve_run_path,
-                   sanitize_provenance, source_tree_sha256, stable_child_seed, utcnow)
+                   sanitize_provenance, sanitize_provider_event, source_tree_sha256,
+                   stable_child_seed, utcnow)
 
 
 _DOCKING_DEPENDENCIES = ("rdkit", "easydock", "meeko", "vina", "gemmi")
 _RUN_DEPENDENCIES = ("crem", *_DOCKING_DEPENDENCIES, "prolif", "MDAnalysis")
+_HANDOFF_SCHEMA_VERSION = 1
+_HANDOFF_MAX_BYTES = 64 * 1024
+_HANDOFF_TEXT_LIMIT = 512
+_HANDOFF_STATE_SECTION_MAX_BYTES = 8 * 1024
+_HISTORY_EVENT_MAX_BYTES = 20 * 1024 * 1024
+# Leave room for the RPC success envelope and any response-path rewriting.
+_HISTORY_RESPONSE_MAX_BYTES = 60 * 1024
+_HISTORY_PAGE_CONTENT_MAX_BYTES = 28 * 1024
+_HISTORY_SEARCH_SCAN_EVENTS = 2000
+_HISTORY_SEARCH_SCAN_BYTES = 32 * 1024 * 1024
+_PROVIDER_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}\Z")
+_HANDOFF_HOST_PATH = re.compile(r"(?<![A-Za-z0-9])/(?!workspace(?:/|\b))[^\s\"'<>]+")
+_HANDOFF_CREDENTIAL = re.compile(
+    r"(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|password|passwd|secret)"
+    r"(?:\s*[:=]\s*|\s+)([^\s,;'\"\)\]}]+)"
+)
+_HANDOFF_SENSITIVE_KEY = re.compile(
+    r"(?i)(?:^|[_-])(?:access|auth|authorization|credential|key|pass|password|private|"
+    r"secret|token|jwt)(?:$|[_-])"
+)
+
+
+def _handoff_text(value: str) -> str:
+    sanitized = _HANDOFF_CREDENTIAL.sub(r"\1=REDACTED", value)
+    sanitized = _HANDOFF_HOST_PATH.sub("[REDACTED_PATH]", sanitized)
+    return sanitized[:_HANDOFF_TEXT_LIMIT]
+
+
+def _bounded_handoff_value(value: Any, depth: int = 0) -> Any:
+    if depth >= 5:
+        return "[MAX_DEPTH]"
+    if isinstance(value, dict):
+        return {
+            _handoff_text(str(key))[:128]: (
+                "REDACTED" if _is_sensitive_handoff_key(str(key))
+                else _bounded_handoff_value(item, depth + 1)
+            )
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))[:20]
+        }
+    if isinstance(value, (list, tuple)):
+        return [_bounded_handoff_value(item, depth + 1) for item in value[:20]]
+    if isinstance(value, str):
+        return _handoff_text(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _handoff_text(str(value))
+
+
+def _is_sensitive_handoff_key(key: str) -> bool:
+    if _HANDOFF_SENSITIVE_KEY.search(key):
+        return True
+    collapsed = re.sub(r"[^a-z0-9]", "", key.lower())
+    return any(marker in collapsed for marker in (
+        "accesstoken", "apikey", "authorization", "bearertoken", "clientsecret",
+        "credential", "jwt", "password", "passwd", "privatekey", "refreshtoken",
+        "secret",
+    ))
+
+
+def _bounded_state_section(value: Any, name: str) -> Any:
+    bounded = _bounded_handoff_value(value)
+    if len(canonical_json(bounded).encode()) > _HANDOFF_STATE_SECTION_MAX_BYTES:
+        raise ConfigurationError(f"finish_iteration.state.{name} exceeds 8 KiB after bounding")
+    return bounded
+
+
+def _history_cursor(kind: str, position: Any) -> str:
+    raw = canonical_json({"kind": kind, "position": position}).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_history_cursor(cursor: str | None, kind: str, default: Any) -> Any:
+    if cursor is None:
+        return default
+    if not isinstance(cursor, str) or not cursor or len(cursor) > 1024:
+        raise ConfigurationError("history cursor is invalid")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        value = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise ConfigurationError("history cursor is invalid") from exc
+    if not isinstance(value, dict) or value.get("kind") != kind or "position" not in value:
+        raise ConfigurationError("history cursor does not match this operation")
+    return value["position"]
+
+
+def _history_wire_size(value: Any) -> int:
+    return len(json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    ).encode())
 
 
 def _initialization_stage(_stage: str) -> None:
@@ -247,8 +341,8 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
                docking_score_direction,
                docking_backend_version,protonation_config,agent_provider,agent_model,agent_environment_json,dependency_versions_json,
                random_seed,property_limits_json,radius_min,radius_max,n_seeds,max_successful_dockings,max_dock_batch,
-               top_n,min_top_scaffolds,max_ringless_fraction,store_shortlist,ncpu,config_json)
-               VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               top_n,min_top_scaffolds,max_ringless_fraction,store_shortlist,ncpu,session_rollover_every,config_json)
+               VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (utcnow(), _tool_commit(root), tool_source_hash, _crem_commit(versions["crem"] or ""), versions["crem"] or "UNKNOWN",
              str(config.crem_db.resolve()), canonical_json(file_identity(config.crem_db)),
              crem_database.info["version"], config.crem_set,
@@ -259,6 +353,7 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
              canonical_json(dependency_metadata), master_seed, canonical_json(config.limits.__dict__), config.radius_min,
              config.radius_max, config.n_seeds, config.max_successful_dockings, config.max_dock_batch, config.top_n,
              config.min_top_scaffolds, config.max_ringless_fraction, config.store_shortlist, config.ncpu,
+             config.session_rollover_every,
              canonical_json(_serializable_config(config, run_root, published_output))),
         )
         _initialization_stage("after_metadata")
@@ -325,6 +420,8 @@ def _validate_initialized_run(db_path: Path, expected_input_seeds: int | None = 
             "agent_hypotheses", "agent_actions", "agent_rejections",
             "agent_candidate_shortlist", "agent_state_snapshots",
             "agent_environment_snapshots", "agent_analyses",
+            "agent_provider_sessions", "agent_session_rollovers",
+            "agent_provider_history_events", "agent_provider_history_retrievals",
         )
         if any(
             conn.execute(f'PRAGMA foreign_key_check("{table}")').fetchone() is not None
@@ -462,6 +559,7 @@ class AgentService:
                 "compatible_query_timeout_seconds": expected.compatible_query_timeout_seconds,
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
                 "allow_agent_early_stop": expected.allow_agent_early_stop,
+                "session_rollover_every": expected.session_rollover_every,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
@@ -470,6 +568,8 @@ class AgentService:
                     actual = bool(stored_config.get(key, False))
                 elif key.startswith("compatible_query_"):
                     actual = stored_config.get(key)
+                elif key == "session_rollover_every":
+                    actual = service.metadata[key]
                 else:
                     actual = service.metadata[key]
                 if actual != expected_value:
@@ -562,6 +662,624 @@ class AgentService:
         if canonical_json(current) != stored_json:
             raise ConfigurationError("frozen docking protocol differs from run initialization")
 
+    def register_provider_session(self, session_id: str, provider: str, model: str) -> dict:
+        """Persist the provider session before it can perform authoritative work."""
+        if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
+            raise ConfigurationError("provider session ID is invalid")
+        if (provider, model) != (self.metadata["agent_provider"], self.metadata["agent_model"]):
+            raise ConfigurationError("provider session does not match immutable run metadata")
+        with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
+            existing = conn.execute(
+                "SELECT * FROM agent_provider_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if existing is not None:
+                if existing["provider"] != provider or existing["model"] != model:
+                    raise StateError("provider session identity conflicts with persistent history")
+                if existing["status"] != "ACTIVE":
+                    raise SessionRolloverRequiredError("provider session is already retired")
+                conn.rollback()
+                return {**dict(existing), "already_registered": True}
+            active = conn.execute(
+                "SELECT session_id FROM agent_provider_sessions WHERE status='ACTIVE'"
+            ).fetchone()
+            if active is not None:
+                raise StateError(f"another provider session is already active: {active[0]}")
+            latest = conn.execute(
+                "SELECT COALESCE(MAX(iteration_id),0) FROM agent_iterations"
+            ).fetchone()[0]
+            start_iteration = int(latest) if conn.execute(
+                "SELECT 1 FROM agent_iterations WHERE iteration_id=? AND status NOT IN ('COMPLETE','FAILED','ABORTED')",
+                (latest,),
+            ).fetchone() else int(latest) + 1
+            now = utcnow()
+            conn.execute(
+                """INSERT INTO agent_provider_sessions(
+                   session_id,provider,model,status,started_at,start_iteration)
+                   VALUES (?,?,?,'ACTIVE',?,?)""",
+                (session_id, provider, model, now, start_iteration),
+            )
+            conn.commit()
+        return {
+            "session_id": session_id, "provider": provider, "model": model,
+            "status": "ACTIVE", "started_at": now, "start_iteration": start_iteration,
+            "already_registered": False,
+        }
+
+    @staticmethod
+    def _handoff_json_value(value: str | None, fallback: Any) -> Any:
+        if value is None:
+            return fallback
+        try:
+            return json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return fallback
+
+    def _build_iteration_handoff(self, conn, iteration: int, state: dict, after: int) -> str:
+        metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+        direction = "ASC" if metadata["docking_score_direction"] == "minimize" else "DESC"
+        best = [dict(row) for row in conn.execute(
+            f"""SELECT id AS mol_id,smi AS canonical_smiles,docking_score,iteration,parent_id,
+                       scaffold,mw,rtb,logp,tpsa,qed,fcsp3_bm
+                FROM mols
+                WHERE parent_id IS NOT NULL AND docking_status='SUCCESS'
+                  AND docking_score IS NOT NULL
+                ORDER BY docking_score {direction},id ASC LIMIT 20"""
+        )]
+        active_hypotheses = [dict(row) for row in conn.execute(
+            """SELECT hypothesis_id,iteration_id,hypothesis,expected_effect,references_json,status
+               FROM agent_hypotheses WHERE status='ACTIVE'
+               ORDER BY hypothesis_id DESC LIMIT 20"""
+        )]
+        for hypothesis in active_hypotheses:
+            hypothesis["references"] = self._handoff_json_value(
+                hypothesis.pop("references_json"), []
+            )
+        concluded = [dict(row) for row in conn.execute(
+            """SELECT hypothesis_id,iteration_id,hypothesis,expected_effect,status,conclusion
+               FROM agent_hypotheses
+               WHERE status!='ACTIVE' OR conclusion IS NOT NULL
+               ORDER BY hypothesis_id DESC LIMIT 10"""
+        )]
+        conclusions = [dict(row) for row in conn.execute(
+            """SELECT iteration_id,observation_summary,iteration_conclusion,best_score_after,
+                      success_count_after,top_scaffold_count,top_ringless_fraction
+               FROM agent_iterations
+               WHERE status='COMPLETE' AND iteration_conclusion IS NOT NULL
+               ORDER BY iteration_id DESC LIMIT 5"""
+        )]
+        analyses = [dict(row) for row in conn.execute(
+            """SELECT analysis_id,iteration_id,mol_id,analysis_type,evidence_class,
+                      analysis_scope,artifact_ids_json,created_at
+               FROM agent_analyses ORDER BY analysis_id DESC LIMIT 10"""
+        )]
+        for analysis in analyses:
+            analysis["artifact_ids"] = self._handoff_json_value(
+                analysis.pop("artifact_ids_json"), []
+            )
+        top_n = int(metadata["top_n"])
+        top_scaffolds = [row[0] for row in conn.execute(
+            f"""SELECT scaffold FROM mols
+                WHERE parent_id IS NOT NULL AND docking_status='SUCCESS'
+                  AND docking_score IS NOT NULL
+                ORDER BY docking_score {direction},id ASC LIMIT ?""",
+            (top_n,),
+        )]
+        current_n = len(top_scaffolds)
+        ringless = sum(not scaffold for scaffold in top_scaffolds)
+        diversity = {
+            "requested_top_n": top_n,
+            "current_n": current_n,
+            "distinct_scaffolds": len({item for item in top_scaffolds if item}),
+            "ringless_count": ringless,
+            "ringless_fraction": ringless / current_n if current_n else 0.0,
+        }
+        current_strategy = state.get("current_strategy", state)
+        handoff = {
+            "schema_version": _HANDOFF_SCHEMA_VERSION,
+            "completed_iteration": iteration,
+            "current_strategy": _bounded_state_section(current_strategy, "current_strategy"),
+            "next_step_priorities": _bounded_state_section(
+                state.get("next_step_priorities", []), "next_step_priorities"
+            ),
+            "important_evidence": _bounded_state_section(
+                state.get("important_evidence", []), "important_evidence"
+            ),
+            "best_molecules": best,
+            "active_hypotheses": active_hypotheses,
+            "recent_hypothesis_conclusions": concluded,
+            "recent_iteration_conclusions": conclusions,
+            "recent_analysis_references": analyses,
+            "diversity_status": diversity,
+            "budget": {
+                "successful_generated_dockings": after,
+                "maximum": int(metadata["max_successful_dockings"]),
+                "remaining": max(int(metadata["max_successful_dockings"]) - after, 0),
+                "allowed_batch": min(
+                    int(metadata["max_dock_batch"]),
+                    max(int(metadata["max_successful_dockings"]) - after, 0),
+                ),
+            },
+        }
+        serialized = canonical_json(_bounded_handoff_value(handoff))
+        if len(serialized.encode()) > _HANDOFF_MAX_BYTES:
+            raise StateError("deterministic iteration handoff exceeds the 64 KiB ceiling")
+        return serialized
+
+    def _create_rollover_if_due(self, conn, iteration: int, state: dict, after: int) -> dict | None:
+        metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+        every = int(metadata["session_rollover_every"])
+        if every == 0 or iteration % every != 0 or after >= int(metadata["max_successful_dockings"]):
+            return None
+        existing = conn.execute(
+            "SELECT * FROM agent_session_rollovers WHERE completed_iteration=?", (iteration,)
+        ).fetchone()
+        if existing is not None:
+            return dict(existing)
+        if conn.execute(
+            "SELECT 1 FROM agent_state_snapshots WHERE iteration_id=?", (iteration,)
+        ).fetchone() is None:
+            raise StateError("provider-session rollover requires an authoritative state snapshot")
+        active = conn.execute(
+            "SELECT * FROM agent_provider_sessions WHERE status='ACTIVE'"
+        ).fetchone()
+        # Direct-library development calls have no registered provider session and
+        # retain their historical behavior.
+        if active is None:
+            return None
+        handoff_json = self._build_iteration_handoff(conn, iteration, state, after)
+        digest = hashlib.sha256(handoff_json.encode()).hexdigest()
+        now = utcnow()
+        cursor = conn.execute(
+            """INSERT INTO agent_session_rollovers(
+               completed_iteration,provider,model,retired_session_id,
+               handoff_json,handoff_sha256,created_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (iteration, active["provider"], active["model"], active["session_id"],
+             handoff_json, digest, now),
+        )
+        conn.execute(
+            """UPDATE agent_provider_sessions
+               SET status='RETIRED',retired_at=?,retirement_reason='COMPLETED_ITERATION',
+                   end_iteration=? WHERE session_id=? AND status='ACTIVE'""",
+            (now, iteration, active["session_id"]),
+        )
+        return dict(conn.execute(
+            "SELECT * FROM agent_session_rollovers WHERE rollover_id=?", (cursor.lastrowid,)
+        ).fetchone())
+
+    def get_current_handoff(self) -> dict | None:
+        with connect(self.db_path, readonly=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        serialized = result.pop("handoff_json")
+        if hashlib.sha256(serialized.encode()).hexdigest() != result["handoff_sha256"]:
+            raise StateError("authoritative iteration handoff hash is invalid")
+        result["handoff"] = json.loads(serialized)
+        return result
+
+    def _history_directory(self) -> Path:
+        directory = self.db_path.parent / "provider-history"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if directory.is_symlink() or not directory.is_dir() or info.st_mode & 0o077:
+            raise StateError("provider history directory is not private service storage")
+        return directory
+
+    @staticmethod
+    def _history_archive_name(session_id: str) -> str:
+        return hashlib.sha256(session_id.encode()).hexdigest() + ".jsonl.gz"
+
+    def archive_provider_event(self, session_id: str, event: Any, recorded_at: str) -> dict:
+        """Append one sanitized provider event as an independently readable gzip member."""
+        if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
+            raise ConfigurationError("provider session ID is invalid")
+        if not isinstance(recorded_at, str) or not recorded_at or len(recorded_at) > 64:
+            raise ConfigurationError("provider history timestamp is invalid")
+        safe_event = sanitize_provider_event(event)
+        try:
+            json.dumps(safe_event, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError("provider history event is not valid JSON") from exc
+        payload = (canonical_json({"recorded_at": recorded_at, "event": safe_event}) + "\n").encode()
+        if len(payload) > _HISTORY_EVENT_MAX_BYTES:
+            raise ConfigurationError("sanitized provider history event exceeds 20 MiB")
+        compressed = gzip.compress(payload, compresslevel=6, mtime=0)
+        archive_name = self._history_archive_name(session_id)
+        archive = self._history_directory() / archive_name
+        archive_existed = archive.exists()
+        with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            session = conn.execute(
+                "SELECT 1 FROM agent_provider_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if session is None:
+                raise StateError("provider history requires a registered provider session")
+            sequence = int(conn.execute(
+                """SELECT COALESCE(MAX(sequence),0)+1
+                   FROM agent_provider_history_events WHERE session_id=?""",
+                (session_id,),
+            ).fetchone()[0])
+            iteration = conn.execute(
+                "SELECT iteration_id FROM agent_iterations ORDER BY iteration_id DESC LIMIT 1"
+            ).fetchone()
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            descriptor = os.open(archive, flags, 0o600)
+            try:
+                os.fchmod(descriptor, 0o600)
+                offset = os.lseek(descriptor, 0, os.SEEK_END)
+                view = memoryview(compressed)
+                while view:
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise OSError("provider history archive append made no progress")
+                    view = view[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            if not archive_existed:
+                fsync_directory(archive.parent)
+            conn.execute(
+                """INSERT INTO agent_provider_history_events(
+                   session_id,sequence,archive_name,archive_offset,compressed_size,
+                   uncompressed_size,payload_sha256,event_type,iteration_id,recorded_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (session_id, sequence, archive_name, offset, len(compressed), len(payload),
+                 hashlib.sha256(payload).hexdigest(),
+                 (str(safe_event.get("type"))[:128]
+                  if isinstance(safe_event, dict) and safe_event.get("type") is not None else None),
+                 iteration[0] if iteration else None, recorded_at),
+            )
+            conn.commit()
+        return {"session_id": session_id, "sequence": sequence, "archived": True}
+
+    def _read_history_payload(self, row) -> dict:
+        archive_name = row["archive_name"]
+        if archive_name != self._history_archive_name(row["session_id"]):
+            raise StateError("provider history archive identity is invalid")
+        archive = self._history_directory() / archive_name
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(archive, flags)
+        try:
+            os.lseek(descriptor, int(row["archive_offset"]), os.SEEK_SET)
+            remaining = int(row["compressed_size"])
+            chunks = bytearray()
+            while remaining:
+                chunk = os.read(descriptor, remaining)
+                if not chunk:
+                    raise StateError("provider history archive is truncated")
+                chunks.extend(chunk)
+                remaining -= len(chunk)
+        finally:
+            os.close(descriptor)
+        try:
+            payload = gzip.decompress(bytes(chunks))
+        except (gzip.BadGzipFile, EOFError, OSError) as exc:
+            raise StateError("provider history archive member is corrupt") from exc
+        if (len(payload) != int(row["uncompressed_size"])
+                or hashlib.sha256(payload).hexdigest() != row["payload_sha256"]):
+            raise StateError("provider history archive member failed integrity validation")
+        try:
+            value = json.loads(payload)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise StateError("provider history archive member is not valid JSON") from exc
+        if not isinstance(value, dict) or "event" not in value:
+            raise StateError("provider history archive member has an invalid structure")
+        return value
+
+    def _record_history_retrieval(self, tool: str, requested_session_id: str | None,
+                                  request: dict, response: dict) -> None:
+        safe_request = canonical_json(sanitize_provider_event(request))
+        returned_bytes = _history_wire_size(response)
+        with connect(self.db_path) as conn:
+            active = conn.execute(
+                "SELECT session_id FROM agent_provider_sessions WHERE status='ACTIVE'"
+            ).fetchone()
+            conn.execute(
+                """INSERT INTO agent_provider_history_retrievals(
+                   requesting_session_id,requested_session_id,tool,request_json,
+                   result_count,returned_bytes,created_at) VALUES (?,?,?,?,?,?,?)""",
+                (active[0] if active else None, requested_session_id, tool, safe_request,
+                 len(response.get("sessions", response.get("matches", response.get("records", [])))),
+                 returned_bytes, utcnow()),
+            )
+
+    @staticmethod
+    def _history_limit(value: int, *, maximum: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+            raise ConfigurationError(f"history limit must be an integer from 1 to {maximum}")
+        return value
+
+    def list_provider_sessions(self, limit: int = 20, cursor: str | None = None) -> dict:
+        limit = self._history_limit(limit, maximum=50)
+        position = _decode_history_cursor(cursor, "provider-sessions", None)
+        args: list[Any] = []
+        where = ""
+        if position is not None:
+            if (not isinstance(position, list) or len(position) != 2
+                    or not all(isinstance(item, str) for item in position)):
+                raise ConfigurationError("history cursor is invalid")
+            where = "WHERE s.started_at>? OR (s.started_at=? AND s.session_id>?)"
+            args.extend((position[0], position[0], position[1]))
+        args.append(limit + 1)
+        with connect(self.db_path, readonly=True) as conn:
+            rows = [dict(row) for row in conn.execute(
+                f"""SELECT s.session_id,s.provider,s.model,s.status,s.started_at,s.retired_at,
+                           s.retirement_reason,s.start_iteration,s.end_iteration,
+                           COUNT(h.history_event_id) AS archived_events,
+                           COALESCE(SUM(h.uncompressed_size),0) AS uncompressed_bytes,
+                           COALESCE(SUM(h.compressed_size),0) AS compressed_bytes
+                    FROM agent_provider_sessions s
+                    LEFT JOIN agent_provider_history_events h ON h.session_id=s.session_id
+                    {where}
+                    GROUP BY s.session_id
+                    ORDER BY s.started_at,s.session_id LIMIT ?""",
+                args,
+            )]
+        selected = rows[:limit]
+        response = {
+            "sessions": selected,
+            "has_more": len(rows) > limit,
+            "next_cursor": (
+                _history_cursor("provider-sessions", [selected[-1]["started_at"], selected[-1]["session_id"]])
+                if len(rows) > limit and selected else None
+            ),
+        }
+        if _history_wire_size(response) > _HISTORY_RESPONSE_MAX_BYTES:
+            raise StateError("bounded provider-session listing exceeded 64 KiB")
+        self._record_history_retrieval("list_provider_sessions", None, {
+            "limit": limit, "cursor": cursor,
+        }, response)
+        return response
+
+    @staticmethod
+    def _history_excerpt(text: str, query: str | None) -> str:
+        start = 0
+        if query:
+            found = text.casefold().find(query.casefold())
+            start = max(found - 160, 0) if found >= 0 else 0
+        return text[start:start + 256]
+
+    def search_session_history(self, query: str, *, session_id: str | None = None,
+                               iteration: int | None = None, tool: str | None = None,
+                               mol_id: str | None = None, hypothesis_id: int | None = None,
+                               limit: int = 20, cursor: str | None = None) -> dict:
+        if not isinstance(query, str) or not query.strip() or len(query) > 256:
+            raise ConfigurationError("history search query must contain 1 to 256 characters")
+        limit = self._history_limit(limit, maximum=20)
+        if session_id is not None and (
+            not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None
+        ):
+            raise ConfigurationError("provider session ID is invalid")
+        if iteration is not None and (
+            isinstance(iteration, bool) or not isinstance(iteration, int) or iteration < 1
+        ):
+            raise ConfigurationError("history iteration filter must be a positive integer")
+        for name, value in (("tool", tool), ("mol_id", mol_id)):
+            if value is not None and (not isinstance(value, str) or not value or len(value) > 256):
+                raise ConfigurationError(f"history {name} filter is invalid")
+        if hypothesis_id is not None and (
+            isinstance(hypothesis_id, bool) or not isinstance(hypothesis_id, int)
+            or hypothesis_id < 1
+        ):
+            raise ConfigurationError("history hypothesis_id filter must be a positive integer")
+        after = _decode_history_cursor(cursor, "provider-history-search", 0)
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            raise ConfigurationError("history cursor is invalid")
+        clauses = ["history_event_id>?"]
+        args: list[Any] = [after]
+        if session_id is not None:
+            clauses.append("session_id=?")
+            args.append(session_id)
+        if iteration is not None:
+            clauses.append("iteration_id=?")
+            args.append(iteration)
+        args.append(_HISTORY_SEARCH_SCAN_EVENTS + 1)
+        with connect(self.db_path, readonly=True) as conn:
+            rows = list(conn.execute(
+                f"""SELECT * FROM agent_provider_history_events
+                    WHERE {' AND '.join(clauses)} ORDER BY history_event_id LIMIT ?""",
+                args,
+            ))
+        matches = []
+        last_scanned = after
+        scanned_events = 0
+        scanned_bytes = 0
+        stopped_early = False
+        needles = [item.casefold() for item in (query, tool, mol_id) if item is not None]
+        if hypothesis_id is not None:
+            needles.append(str(hypothesis_id))
+        candidates = rows[:_HISTORY_SEARCH_SCAN_EVENTS]
+        for index, row in enumerate(candidates):
+            row_bytes = int(row["uncompressed_size"])
+            if scanned_events and scanned_bytes + row_bytes > _HISTORY_SEARCH_SCAN_BYTES:
+                stopped_early = True
+                break
+            last_scanned = int(row["history_event_id"])
+            scanned_events += 1
+            scanned_bytes += row_bytes
+            payload = self._read_history_payload(row)
+            text = canonical_json(payload)
+            folded = text.casefold()
+            if all(needle in folded for needle in needles):
+                matches.append({
+                    "session_id": row["session_id"], "sequence": int(row["sequence"]),
+                    "iteration": row["iteration_id"], "event_type": row["event_type"],
+                    "excerpt": self._history_excerpt(text, query),
+                })
+                if len(matches) >= limit:
+                    stopped_early = index + 1 < len(candidates) or len(rows) > len(candidates)
+                    break
+        has_more = stopped_early or len(rows) > len(candidates)
+        response = {
+            "matches": matches,
+            "scanned_events": scanned_events,
+            "scanned_bytes": scanned_bytes,
+            "has_more": has_more,
+            "next_cursor": (
+                _history_cursor("provider-history-search", last_scanned)
+                if has_more else None
+            ),
+        }
+        if _history_wire_size(response) > _HISTORY_RESPONSE_MAX_BYTES:
+            raise StateError("bounded provider-history search response exceeded 64 KiB")
+        request = {
+            "query": query, "session_id": session_id, "iteration": iteration,
+            "tool": tool, "mol_id": mol_id, "hypothesis_id": hypothesis_id,
+            "limit": limit, "cursor": cursor,
+        }
+        self._record_history_retrieval(
+            "search_session_history", session_id, request, response
+        )
+        return response
+
+    def get_session_history_page(self, session_id: str, *, cursor: str | None = None,
+                                 limit: int = 20, max_bytes: int = 24576) -> dict:
+        if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
+            raise ConfigurationError("provider session ID is invalid")
+        limit = self._history_limit(limit, maximum=20)
+        if (isinstance(max_bytes, bool) or not isinstance(max_bytes, int)
+                or not 1024 <= max_bytes <= _HISTORY_PAGE_CONTENT_MAX_BYTES):
+            raise ConfigurationError("history max_bytes must be an integer from 1024 to 28672")
+        position = _decode_history_cursor(
+            cursor, "provider-history-page", {"sequence": 1, "byte_offset": 0}
+        )
+        if (not isinstance(position, dict)
+                or set(position) != {"sequence", "byte_offset"}
+                or isinstance(position["sequence"], bool)
+                or not isinstance(position["sequence"], int)
+                or position["sequence"] < 1
+                or isinstance(position["byte_offset"], bool)
+                or not isinstance(position["byte_offset"], int)
+                or position["byte_offset"] < 0):
+            raise ConfigurationError("history cursor is invalid")
+        with connect(self.db_path, readonly=True) as conn:
+            if conn.execute(
+                "SELECT 1 FROM agent_provider_sessions WHERE session_id=?", (session_id,)
+            ).fetchone() is None:
+                raise StateError("unknown provider session")
+            rows = list(conn.execute(
+                """SELECT * FROM agent_provider_history_events
+                   WHERE session_id=? AND sequence>=? ORDER BY sequence LIMIT ?""",
+                (session_id, position["sequence"], limit + 1),
+            ))
+        records = []
+        content_bytes = 0
+        next_sequence = position["sequence"]
+        next_offset = position["byte_offset"]
+        partial = False
+        for row in rows[:limit]:
+            payload = (canonical_json(self._read_history_payload(row)) + "\n").encode()
+            offset = next_offset if int(row["sequence"]) == next_sequence else 0
+            if offset > len(payload):
+                raise ConfigurationError("history cursor byte offset is invalid")
+            try:
+                payload[:offset].decode()
+            except UnicodeDecodeError as exc:
+                raise ConfigurationError("history cursor is not on a UTF-8 boundary") from exc
+            if offset == len(payload):
+                next_sequence = int(row["sequence"]) + 1
+                next_offset = 0
+                continue
+            available = max_bytes - content_bytes
+            if available <= 0:
+                break
+            end = min(offset + available, len(payload))
+            while end > offset:
+                try:
+                    fragment = payload[offset:end].decode()
+                    break
+                except UnicodeDecodeError:
+                    end -= 1
+            else:
+                break
+            complete = end == len(payload)
+            records.append({
+                "sequence": int(row["sequence"]), "iteration": row["iteration_id"],
+                "event_type": row["event_type"], "byte_offset": offset,
+                "content": fragment, "complete": complete,
+            })
+            content_bytes += end - offset
+            if complete:
+                next_sequence = int(row["sequence"]) + 1
+                next_offset = 0
+            else:
+                next_sequence = int(row["sequence"])
+                next_offset = end
+                partial = True
+                break
+        with connect(self.db_path, readonly=True) as conn:
+            more_rows = conn.execute(
+                """SELECT 1 FROM agent_provider_history_events
+                   WHERE session_id=? AND sequence>=? LIMIT 1""",
+                (session_id, next_sequence),
+            ).fetchone() is not None
+        has_more = partial or more_rows
+        response = {
+            "session_id": session_id, "records": records,
+            "content_bytes": content_bytes, "has_more": has_more,
+            "next_cursor": (
+                _history_cursor("provider-history-page", {
+                    "sequence": next_sequence, "byte_offset": next_offset,
+                }) if has_more else None
+            ),
+        }
+        while _history_wire_size(response) > _HISTORY_RESPONSE_MAX_BYTES and records:
+            last = records[-1]
+            original = last["content"]
+            low, high = 0, len(original)
+            while low < high:
+                middle = (low + high + 1) // 2
+                last["content"] = original[:middle]
+                last["complete"] = False
+                response["content_bytes"] = sum(
+                    len(record["content"].encode()) for record in records
+                )
+                response["has_more"] = True
+                response["next_cursor"] = _history_cursor("provider-history-page", {
+                    "sequence": last["sequence"],
+                    "byte_offset": last["byte_offset"] + len(last["content"].encode()),
+                })
+                if _history_wire_size(response) <= _HISTORY_RESPONSE_MAX_BYTES:
+                    low = middle
+                else:
+                    high = middle - 1
+            if low:
+                last["content"] = original[:low]
+                last["complete"] = False
+                response["content_bytes"] = sum(
+                    len(record["content"].encode()) for record in records
+                )
+                response["has_more"] = True
+                response["next_cursor"] = _history_cursor("provider-history-page", {
+                    "sequence": last["sequence"],
+                    "byte_offset": last["byte_offset"] + len(last["content"].encode()),
+                })
+                break
+            removed = records.pop()
+            response["content_bytes"] = sum(
+                len(record["content"].encode()) for record in records
+            )
+            response["has_more"] = True
+            response["next_cursor"] = _history_cursor("provider-history-page", {
+                "sequence": removed["sequence"], "byte_offset": removed["byte_offset"],
+            })
+        if _history_wire_size(response) > _HISTORY_RESPONSE_MAX_BYTES:
+            raise StateError("bounded provider history response exceeded 64 KiB")
+        self._record_history_retrieval("get_session_history_page", session_id, {
+            "session_id": session_id, "cursor": cursor, "limit": limit, "max_bytes": max_bytes,
+        }, response)
+        return response
+
     def inspect_run_state(self) -> dict:
         with connect(self.db_path, readonly=True) as conn:
             seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
@@ -591,6 +1309,15 @@ class AgentService:
             protocol = conn.execute(
                 "SELECT manifest_sha256 FROM run_docking_protocol WHERE id=1"
             ).fetchone()
+            active_session = conn.execute(
+                """SELECT session_id,provider,model,status,started_at,start_iteration
+                   FROM agent_provider_sessions WHERE status='ACTIVE'"""
+            ).fetchone()
+            rollover = conn.execute(
+                """SELECT rollover_id,completed_iteration,provider,model,retired_session_id,
+                          handoff_sha256,created_at
+                   FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"""
+            ).fetchone()
         return {
             "seeds": seeds,
             "required_seeds": int(run_state["n_seeds"]),
@@ -603,6 +1330,8 @@ class AgentService:
             "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
             "top_status": self.top_status(), "stopped": run_state["final_stop_reason"] is not None,
             "docking_protocol_sha256": protocol[0] if protocol else None,
+            "active_provider_session": dict(active_session) if active_session else None,
+            "current_session_rollover": dict(rollover) if rollover else None,
         }
 
     def progress_status(self) -> dict:
@@ -750,6 +1479,21 @@ class AgentService:
 
     def start_iteration(self, observation: str | None = None) -> dict:
         self.require_active_run()
+        with connect(self.db_path, readonly=True) as conn:
+            rollover = conn.execute(
+                """SELECT completed_iteration FROM agent_session_rollovers
+                   ORDER BY completed_iteration DESC LIMIT 1"""
+            ).fetchone()
+            active = conn.execute(
+                """SELECT start_iteration FROM agent_provider_sessions
+                   WHERE status='ACTIVE'"""
+            ).fetchone()
+        if rollover is not None and (
+            active is None or int(active["start_iteration"]) <= int(rollover["completed_iteration"])
+        ):
+            raise SessionRolloverRequiredError(
+                "a fresh provider session must be registered before starting the next iteration"
+            )
         if self._seed_count() != self.metadata["n_seeds"]:
             raise StateError("all 10 seeds must be selected once before optimization iterations")
         with connect(self.db_path, readonly=True) as conn:
@@ -1266,13 +2010,52 @@ class AgentService:
 
     def finish_iteration(self, iteration: int, *, observation: str, conclusion: str, ranking_method: dict | None, state: dict) -> dict:
         self.require_active_run()
-        if self.repo.pending(iteration):
-            raise StateError("cannot finish an iteration while docking rows are PENDING")
-        top = self.top_status()
+        if not isinstance(state, dict):
+            raise ConfigurationError("finish_iteration.state must be a JSON object")
+        if ranking_method is not None and not isinstance(ranking_method, dict):
+            raise ConfigurationError("finish_iteration.ranking_method must be a JSON object or null")
+        state_json = canonical_json(state)
+        ranking_json = canonical_json(ranking_method) if ranking_method is not None else None
+        rollover = None
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
+            existing_iteration = conn.execute(
+                "SELECT * FROM agent_iterations WHERE iteration_id=?", (iteration,)
+            ).fetchone()
+            if existing_iteration is None:
+                raise StateError(f"unknown iteration: {iteration}")
+            if existing_iteration["status"] == "COMPLETE":
+                snapshot = conn.execute(
+                    "SELECT state_json FROM agent_state_snapshots WHERE iteration_id=?", (iteration,)
+                ).fetchone()
+                unchanged = (
+                    existing_iteration["observation_summary"] == observation
+                    and existing_iteration["iteration_conclusion"] == conclusion
+                    and existing_iteration["ranking_method_json"] == ranking_json
+                    and snapshot is not None and snapshot["state_json"] == state_json
+                )
+                if not unchanged:
+                    raise StateError("completed iteration cannot be rewritten with different final state")
+                rollover = conn.execute(
+                    "SELECT * FROM agent_session_rollovers WHERE completed_iteration=?", (iteration,)
+                ).fetchone()
+                conn.rollback()
+                result = self.inspect_run_state()
+                return {
+                    **result,
+                    "session_rollover_required": rollover is not None,
+                    "completed_iteration": iteration,
+                    "handoff_sha256": rollover["handoff_sha256"] if rollover else None,
+                    "already_finished": True,
+                }
             self.repo._require_open_iteration(conn, iteration)
+            if conn.execute(
+                "SELECT 1 FROM mols WHERE iteration=? AND docking_status='PENDING' LIMIT 1",
+                (iteration,),
+            ).fetchone() is not None:
+                raise StateError("cannot finish an iteration while docking rows are PENDING")
+            top = self._top_status(conn)
             self.repo._reconcile_iteration_docking_counts(conn, iteration)
             self.repo._reconcile_iteration_rejection_counts(conn, iteration)
             self.repo._reconcile_iteration_generation_counts(conn, iteration)
@@ -1287,18 +2070,33 @@ class AgentService:
                    iteration_conclusion=?,ranking_method_json=? WHERE iteration_id=?""",
                 (utcnow(), after, max(self.metadata["max_successful_dockings"] - after, 0), best,
                  top["distinct_scaffolds"], top["ringless_fraction"], observation, conclusion,
-                 canonical_json(ranking_method) if ranking_method is not None else None, iteration),
+                 ranking_json, iteration),
             )
             conn.execute(
                 "INSERT INTO agent_state_snapshots(iteration_id,state_json,created_at) VALUES (?,?,?)",
-                (iteration, canonical_json(state), utcnow()),
+                (iteration, state_json, utcnow()),
             )
+            rollover = self._create_rollover_if_due(conn, iteration, state, after)
             conn.commit()
-        return self.inspect_run_state()
+        result = self.inspect_run_state()
+        return {
+            **result,
+            "session_rollover_required": rollover is not None,
+            "completed_iteration": iteration,
+            "handoff_sha256": rollover["handoff_sha256"] if rollover else None,
+            "already_finished": False,
+        }
 
-    def top_status(self) -> dict:
+    def _top_status(self, conn) -> dict:
         top_n = self.metadata["top_n"]
-        rows = self.repo.best_molecules(top_n, generated_only=True)
+        direction = "ASC" if self.metadata["docking_score_direction"] == "minimize" else "DESC"
+        rows = list(conn.execute(
+            f"""SELECT scaffold FROM mols
+                WHERE parent_id IS NOT NULL AND docking_status='SUCCESS'
+                  AND docking_score IS NOT NULL
+                ORDER BY docking_score {direction},smi ASC LIMIT ?""",
+            (top_n,),
+        ))
         evaluable = len(rows) >= top_n
         selected = rows[:top_n]
         distinct = len({r["scaffold"] for r in selected if r["scaffold"]})
@@ -1318,6 +2116,10 @@ class AgentService:
             "overall_satisfied": scaffold_ok and ringless_ok,
             "ringless_scaffold_policy": "ringless molecules count as zero distinct Murcko scaffolds",
         }
+
+    def top_status(self) -> dict:
+        with connect(self.db_path, readonly=True) as conn:
+            return self._top_status(conn)
 
     def stop_run(self, reason: str, detail: str | None = None) -> dict:
         if reason not in {"BUDGET_EXHAUSTED", "NO_VALID_ACTIONS", "AGENT_STOP", "ERROR"}:
@@ -1369,6 +2171,13 @@ class AgentService:
                    final_diversity_json=? WHERE id=1""",
                 (now, reason, summary["successfully_docked_generated_molecules"], summary["best_optimization_score"],
                  canonical_json({**summary["top_status"], "detail": detail})),
+            )
+            conn.execute(
+                """UPDATE agent_provider_sessions
+                   SET status='TERMINAL',retired_at=?,retirement_reason='RUN_TERMINAL',
+                       end_iteration=(SELECT MAX(iteration_id) FROM agent_iterations)
+                   WHERE status='ACTIVE'""",
+                (now,),
             )
             conn.commit()
         self.metadata = self.repo.metadata()

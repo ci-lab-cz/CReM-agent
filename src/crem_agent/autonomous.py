@@ -16,8 +16,9 @@ from pathlib import Path
 from .errors import ConfigurationError, StateError
 from .rpc import DEFAULT_SOCKET, call as rpc_call
 from .service import AgentService
-from .tool_api import ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS, dispatch_tool
-from .util import canonical_json, utcnow
+from .tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, TOOL_PARAM_SCHEMAS,
+                       dispatch_tool)
+from .util import canonical_json, sanitize_provider_event, utcnow
 
 
 _SAFE_ENV_NAMES = frozenset({
@@ -34,12 +35,6 @@ _SAFE_ENV_PREFIXES = (
     "APPTAINER_", "SINGULARITY_",
 )
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}$")
-_SENSITIVE_TEXT = (
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-)
-_SENSITIVE_FIELDS = frozenset({"authorization", "credential", "api_key", "access_token", "refresh_token"})
 _USAGE_FIELDS = (
     "input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens",
     "reasoning_output_tokens",
@@ -135,9 +130,23 @@ _TOOL_NOTES = {
     ),
     "finish_iteration": (
         "requires no pending rows; observation/conclusion are strings, ranking_method and state are structured JSON; "
-        "persists the authoritative strategy snapshot"
+        "state requires current_strategy and next_step_priorities in isolated mode; persists the authoritative "
+        "strategy snapshot and may require a provider-session rollover"
     ),
     "record_agent_state": "compatibility alias of finish_iteration with the same required payload",
+    "get_current_handoff": (
+        "returns the latest authoritative bounded session handoff and SHA-256, or null before the first rollover"
+    ),
+    "list_provider_sessions": (
+        "lists bounded authoritative provider-session history metadata without loading transcripts"
+    ),
+    "search_session_history": (
+        "searches sanitized archived provider events with bounded excerpts and an opaque continuation cursor"
+    ),
+    "get_session_history_page": (
+        "retrieves one bounded page of sanitized archived provider events; use only when older detail is useful"
+    ),
+    "register_provider_session": "runner-managed session lifecycle operation; do not call manually",
     "record_custom_analysis": (
         "stores bounded agent-generated evidence; parameters/result/provenance are JSON and optional artifact_ids "
         "refer to separately imported artifacts"
@@ -218,7 +227,7 @@ def _child_environment(analysis_prefix: Path) -> dict[str, str]:
 
 def _tool_manifest(*, filesystem_isolated: bool = False) -> dict:
     tools = {}
-    for name in sorted(ALLOWED_TOOLS):
+    for name in sorted(ALLOWED_TOOLS - RUNNER_MANAGED_TOOLS):
         required, optional = TOOL_PARAM_SCHEMAS[name]
         tools[name] = {"required": sorted(required), "optional": sorted(optional),
                        "notes": _TOOL_NOTES.get(name, "read-only inspection or direct typed operation")}
@@ -236,17 +245,8 @@ def _tool_manifest(*, filesystem_isolated: bool = False) -> dict:
 
 
 def _sanitize_event(value):
-    if isinstance(value, dict):
-        return {
-            key: "REDACTED" if key.lower() in _SENSITIVE_FIELDS else _sanitize_event(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_sanitize_event(item) for item in value]
-    if isinstance(value, str):
-        for pattern in _SENSITIVE_TEXT:
-            value = pattern.sub("REDACTED", value)
-    return value
+    """Backward-compatible wrapper for the shared provider-event sanitizer."""
+    return sanitize_provider_event(value)
 
 
 def _contract(run_id: str, call_prefix: str, analysis_prefix: Path, agent_name: str = "Codex") -> str:
@@ -312,6 +312,20 @@ rejections, custom analyses where useful, and a compact `record_agent_state` sna
 when an iteration is finalized. Persist reasoning needed to resume; conversational
 memory is not authoritative. Dock initial seeds explicitly before iteration 1. Respect
 the successful-docking budget and fixed docking protocol.
+
+Every isolated `finish_iteration.state` must contain a structured `current_strategy`
+object and `next_step_priorities` list. Include `important_evidence` when useful. If
+`finish_iteration` returns `session_rollover_required: true`, do not start another
+iteration: end the current provider turn immediately. The runner will start a fresh
+session, which must call `get_current_handoff`, verify its reported hash, and continue
+from that authoritative bounded handoff.
+
+Older provider-emitted messages and tool transcripts remain available on demand through
+`list_provider_sessions`, `search_session_history`, and `get_session_history_page`.
+Consult them only when older detail is scientifically useful; do not load the full
+history routinely or recreate unbounded context. These archives contain sanitized
+provider-visible events, not private model chain-of-thought. History retrievals are
+recorded for experimental provenance.
 
 During initial seeding, read `missing_seeds` from `inspect_run_state` and submit exactly
 that many selections. Never use an empty `select_crem_seeds` call to discover the
@@ -601,9 +615,74 @@ class AutonomousRunner:
         self.client_executable = Path(client).resolve()
         self.environment = _child_environment(config.analysis_prefix.resolve())
 
-    def _with_provider_usage(self, result: dict) -> dict:
-        usage = summarize_provider_usage(self.event_log, self.config.agent)
+    @staticmethod
+    def _merge_provider_usage(first: dict | None, second: dict | None) -> dict | None:
+        values = [item for item in (first, second) if isinstance(item, dict)]
+        if not values:
+            return None
+        result = {"provider": values[0].get("provider"), "records": 0}
+        for field in _USAGE_FIELDS:
+            result[field] = 0
+        for value in values:
+            result["records"] += _usage_value(value.get("records"))
+            for field in _USAGE_FIELDS:
+                result[field] += _usage_value(value.get(field))
+        return result
+
+    def _with_provider_usage(self, result: dict, state: dict | None = None) -> dict:
+        usage = self._merge_provider_usage(
+            state.get("retired_provider_usage") if isinstance(state, dict) else None,
+            summarize_provider_usage(self.event_log, self.config.agent),
+        )
         return result if usage is None else {**result, "provider_usage": usage}
+
+    def _retire_local_event_log(self, state: dict) -> None:
+        """Keep retired transcripts accessible only through bounded audited history tools."""
+        if not self.event_log.exists():
+            return
+        if self.event_log.is_symlink() or not self.event_log.is_file():
+            raise StateError("provider event log is not a regular file")
+        current = summarize_provider_usage(self.event_log, self.config.agent)
+        state["retired_provider_usage"] = self._merge_provider_usage(
+            state.get("retired_provider_usage"), current,
+        )
+        self.event_log.unlink()
+
+    def _register_provider_session(self, session_id: str, model: str) -> None:
+        self._tool_call("register_provider_session", {
+            "session_id": session_id,
+            "provider": self.config.agent,
+            "model": model,
+        })
+
+    def _archive_provider_event(self, session_id: str, event: object, recorded_at: str) -> None:
+        self._tool_call("archive_provider_event", {
+            "session_id": session_id, "event": event, "recorded_at": recorded_at,
+        })
+
+    def _synchronize_provider_session(self, state: dict, run_state: dict, model: str) -> bool:
+        """Make disposable session state follow the authoritative lifecycle record."""
+        local = state.get("session_id")
+        active = run_state.get("active_provider_session")
+        rollover = run_state.get("current_session_rollover")
+        active_id = active.get("session_id") if isinstance(active, dict) else None
+        retired_id = rollover.get("retired_session_id") if isinstance(rollover, dict) else None
+        if local is not None and local == retired_id:
+            self._retire_local_event_log(state)
+            state["session_id"] = None
+            state["last_retired_session_id"] = local
+            state["updated_at"] = utcnow()
+            return True
+        if local is None and active_id is not None:
+            state["session_id"] = active_id
+            state["updated_at"] = utcnow()
+            return True
+        if local is not None and active_id is None:
+            self._register_provider_session(local, model)
+            return False
+        if local is not None and active_id != local:
+            raise StateError("disposable provider session differs from authoritative session state")
+        return False
 
     def _preflight_subscription(self) -> None:
         try:
@@ -755,6 +834,7 @@ docking.
         except OSError as exc:
             raise ConfigurationError(f"failed to start {self.config.agent.title()} CLI") from exc
         discovered_session = None
+        pending_history: list[tuple[str, object]] = []
         try:
             assert process.stdin is not None and process.stdout is not None
             process.stdin.write(prompt)
@@ -771,8 +851,19 @@ docking.
                         if session_callback is not None:
                             session_callback(session_id)
                     safe_event = _sanitize_event(event)
+                    recorded_at = utcnow()
+                    archive_session = discovered_session or state.get("session_id")
+                    if archive_session is None:
+                        pending_history.append((recorded_at, safe_event))
+                    else:
+                        for pending_at, pending_event in pending_history:
+                            self._archive_provider_event(
+                                archive_session, pending_event, pending_at
+                            )
+                        pending_history.clear()
+                        self._archive_provider_event(archive_session, safe_event, recorded_at)
                     print(canonical_json(safe_event), flush=True)
-                    log.write(canonical_json({"recorded_at": utcnow(), "event": safe_event}) + "\n")
+                    log.write(canonical_json({"recorded_at": recorded_at, "event": safe_event}) + "\n")
                     log.flush()
             return process.wait(), discovered_session
         except BaseException:
@@ -819,23 +910,34 @@ docking.
             if state.get("model") not in (None, recorded_model):
                 raise ConfigurationError("persisted agent model differs from immutable run metadata")
             state["model"] = recorded_model
+            if self._synchronize_provider_session(state, initial, recorded_model):
+                _atomic_json(self.state_path, state)
             contract = self._write_contract()
+            current_state = initial
             previous_fingerprint = canonical_json(initial)
             stalled_turns = 0
             while True:
                 turn_count = int(state.get("turn_count", 0))
                 if self.config.max_agent_turns and turn_count >= self.config.max_agent_turns:
                     raise StateError("maximum agent turn count reached while the run is still active")
-                prompt = contract if not state.get("session_id") else (
-                    "Resume the same autonomous molecular-search run. Read AGENT_CONTRACT.md, "
-                    "inspect authoritative run state first, recover the persisted strategy, and continue until "
-                    "you call stop_run for a scientifically valid terminal reason.\n"
-                )
+                if not state.get("session_id") and current_state.get("current_session_rollover"):
+                    prompt = (
+                        "Read AGENT_CONTRACT.md. Call inspect_run_state. Call get_current_handoff "
+                        "and verify its hash. Continue the autonomous optimization from that "
+                        "authoritative state.\n"
+                    )
+                else:
+                    prompt = contract if not state.get("session_id") else (
+                        "Resume the same autonomous molecular-search run. Read AGENT_CONTRACT.md, "
+                        "inspect authoritative run state first, recover the persisted strategy, and continue until "
+                        "you call stop_run for a scientifically valid terminal reason.\n"
+                    )
                 def persist_session(session_id: str) -> None:
                     existing = state.get("session_id")
                     if existing is not None and existing != session_id:
                         raise StateError("agent resume returned a different session ID")
                     if existing is None:
+                        self._register_provider_session(session_id, recorded_model)
                         state["session_id"] = session_id
                         state["model"] = recorded_model
                         state["updated_at"] = utcnow()
@@ -866,9 +968,13 @@ docking.
                         "status": "terminal", "run_id": self.config.run_id,
                         "session_id": state["session_id"], "turn_count": state["turn_count"],
                         "summary": self._tool_call("summary", {}),
-                    })
+                    }, state)
+                rolled_over = self._synchronize_provider_session(state, current, recorded_model)
+                if rolled_over:
+                    _atomic_json(self.state_path, state)
+                current_state = current
                 fingerprint = canonical_json(current)
-                stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint else 0
+                stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint and not rolled_over else 0
                 previous_fingerprint = fingerprint
                 if stalled_turns >= self.config.max_stalled_turns:
                     raise StateError(

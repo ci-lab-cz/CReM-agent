@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 16
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -155,6 +155,8 @@ def _create_base(conn: sqlite3.Connection) -> None:
             max_ringless_fraction REAL NOT NULL,
             store_shortlist INTEGER NOT NULL,
             ncpu INTEGER NOT NULL,
+            session_rollover_every INTEGER NOT NULL DEFAULT 1
+              CHECK (session_rollover_every >= 0),
             config_json TEXT NOT NULL,
             final_stop_reason TEXT,
             final_success_count INTEGER,
@@ -332,6 +334,60 @@ def _create_base(conn: sqlite3.Connection) -> None:
             state_json TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS agent_provider_sessions (
+            session_id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL CHECK (provider IN ('codex','claude')),
+            model TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('ACTIVE','RETIRED','TERMINAL')),
+            started_at TEXT NOT NULL,
+            retired_at TEXT,
+            retirement_reason TEXT,
+            start_iteration INTEGER,
+            end_iteration INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_provider_sessions_one_active
+            ON agent_provider_sessions(status) WHERE status='ACTIVE';
+        CREATE TABLE IF NOT EXISTS agent_session_rollovers (
+            rollover_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            completed_iteration INTEGER NOT NULL UNIQUE
+              REFERENCES agent_iterations(iteration_id),
+            provider TEXT NOT NULL CHECK (provider IN ('codex','claude')),
+            model TEXT NOT NULL,
+            retired_session_id TEXT NOT NULL UNIQUE
+              REFERENCES agent_provider_sessions(session_id),
+            handoff_json TEXT NOT NULL,
+            handoff_sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_provider_history_events (
+            history_event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL REFERENCES agent_provider_sessions(session_id),
+            sequence INTEGER NOT NULL CHECK (sequence > 0),
+            archive_name TEXT NOT NULL,
+            archive_offset INTEGER NOT NULL CHECK (archive_offset >= 0),
+            compressed_size INTEGER NOT NULL CHECK (compressed_size > 0),
+            uncompressed_size INTEGER NOT NULL CHECK (uncompressed_size > 0),
+            payload_sha256 TEXT NOT NULL,
+            event_type TEXT,
+            iteration_id INTEGER REFERENCES agent_iterations(iteration_id),
+            recorded_at TEXT NOT NULL,
+            UNIQUE(session_id, sequence)
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_provider_history_session
+            ON agent_provider_history_events(session_id, sequence);
+        CREATE INDEX IF NOT EXISTS idx_agent_provider_history_iteration
+            ON agent_provider_history_events(iteration_id, history_event_id);
+        CREATE TABLE IF NOT EXISTS agent_provider_history_retrievals (
+            retrieval_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            requesting_session_id TEXT REFERENCES agent_provider_sessions(session_id),
+            requested_session_id TEXT REFERENCES agent_provider_sessions(session_id),
+            tool TEXT NOT NULL CHECK (tool IN ('list_provider_sessions','search_session_history',
+                                               'get_session_history_page')),
+            request_json TEXT NOT NULL,
+            result_count INTEGER NOT NULL CHECK (result_count >= 0),
+            returned_bytes INTEGER NOT NULL CHECK (returned_bytes >= 0),
+            created_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS agent_environment_snapshots (
             environment_snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
             iteration_id INTEGER REFERENCES agent_iterations(iteration_id),
@@ -441,6 +497,10 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("ALTER TABLE run_metadata ADD COLUMN crem_db_identity_json TEXT NOT NULL DEFAULT '{}'")
         if "agent_provider" not in metadata_columns:
             conn.execute("ALTER TABLE run_metadata ADD COLUMN agent_provider TEXT NOT NULL DEFAULT 'codex'")
+        if "session_rollover_every" not in metadata_columns:
+            conn.execute(
+                "ALTER TABLE run_metadata ADD COLUMN session_rollover_every INTEGER NOT NULL DEFAULT 1"
+            )
         iteration_columns = _columns(conn, "agent_iterations")
         if "number_transformation_steps" not in iteration_columns:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_transformation_steps INTEGER NOT NULL DEFAULT 0")
@@ -512,6 +572,8 @@ def migrate(path: Path | str, now: str) -> None:
             "agent_hypotheses", "agent_actions", "agent_rejections",
             "agent_candidate_shortlist", "agent_state_snapshots",
             "agent_environment_snapshots", "agent_analyses", "agent_generation_events",
+            "agent_session_rollovers", "agent_provider_history_events",
+            "agent_provider_history_retrievals",
         )
         violations = [
             violation

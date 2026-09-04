@@ -1,0 +1,357 @@
+import hashlib
+import json
+
+import pytest
+
+from crem_agent.cli import build_parser
+from crem_agent.errors import ConfigurationError, SessionRolloverRequiredError, StateError
+from crem_agent.schema import connect
+from crem_agent.service import AgentService
+from crem_agent.tool_api import dispatch_tool, validate_tool_params
+from conftest import add_candidate, add_seed
+
+
+SESSION_1 = "session-00000001"
+SESSION_2 = "session-00000002"
+
+
+def _state(**extra):
+    return {
+        "current_strategy": {"approach": "test focused growth"},
+        "next_step_priorities": ["inspect the best new pose"],
+        "important_evidence": [{"mol_id": "candidate-1", "finding": "improved score"}],
+        **extra,
+    }
+
+
+def _register(service, session_id=SESSION_1):
+    if service.metadata["agent_model"] is None:
+        with connect(service.db_path) as conn:
+            conn.execute("UPDATE run_metadata SET agent_model='test-model'")
+        service.metadata["agent_model"] = "test-model"
+    return service.register_provider_session(
+        session_id, service.metadata["agent_provider"], service.metadata["agent_model"]
+    )
+
+
+def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, repo):
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+
+    result = service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={"method": "score"}, state=_state(),
+    )
+
+    assert result["session_rollover_required"] is True
+    handoff = service.get_current_handoff()
+    assert handoff["completed_iteration"] == iteration
+    assert handoff["retired_session_id"] == SESSION_1
+    assert handoff["handoff"]["current_strategy"] == _state()["current_strategy"]
+    serialized = json.dumps(
+        handoff["handoff"], sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    assert hashlib.sha256(serialized.encode()).hexdigest() == handoff["handoff_sha256"]
+    assert len(serialized.encode()) <= 64 * 1024
+    with connect(run_db, readonly=True) as conn:
+        session = conn.execute(
+            "SELECT status,end_iteration FROM agent_provider_sessions WHERE session_id=?",
+            (SESSION_1,),
+        ).fetchone()
+        snapshot = conn.execute(
+            "SELECT COUNT(*) FROM agent_state_snapshots WHERE iteration_id=?", (iteration,)
+        ).fetchone()[0]
+    assert tuple(session) == ("RETIRED", iteration)
+    assert snapshot == 1
+
+
+def test_rollover_failure_rolls_back_iteration_snapshot_and_session(run_db, repo, monkeypatch):
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+    monkeypatch.setattr(
+        service, "_build_iteration_handoff",
+        lambda *_args: (_ for _ in ()).throw(StateError("handoff failed")),
+    )
+
+    with pytest.raises(StateError, match="handoff failed"):
+        service.finish_iteration(
+            iteration, observation="observed", conclusion="complete",
+            ranking_method={}, state=_state(),
+        )
+
+    with connect(run_db, readonly=True) as conn:
+        status = conn.execute(
+            "SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)
+        ).fetchone()[0]
+        snapshots = conn.execute("SELECT COUNT(*) FROM agent_state_snapshots").fetchone()[0]
+        session = conn.execute(
+            "SELECT status FROM agent_provider_sessions WHERE session_id=?", (SESSION_1,)
+        ).fetchone()[0]
+    assert (status, snapshots, session) == ("STARTED", 0, "ACTIVE")
+
+
+def test_rollover_is_idempotent_and_completed_state_cannot_be_rewritten(run_db, repo):
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+    payload = dict(
+        iteration=iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    first = service.finish_iteration(**payload)
+    repeated = service.finish_iteration(**payload)
+
+    assert repeated["already_finished"] is True
+    assert repeated["handoff_sha256"] == first["handoff_sha256"]
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_session_rollovers").fetchone()[0] == 1
+    with pytest.raises(StateError, match="cannot be rewritten"):
+        service.finish_iteration(**{**payload, "conclusion": "different"})
+
+
+def test_next_iteration_requires_fresh_registered_session(run_db, repo):
+    add_seed(repo)
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET n_seeds=1")
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+    service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    with pytest.raises(SessionRolloverRequiredError):
+        service.start_iteration()
+    _register(service, SESSION_2)
+    assert service.start_iteration()["iteration_id"] == iteration + 1
+
+
+@pytest.mark.parametrize("every,expected", [(1, True), (2, False), (5, False), (0, False)])
+def test_rollover_policy_boundaries(run_db, repo, every, expected):
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=?", (every,))
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+
+    result = service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    assert result["session_rollover_required"] is expected
+
+
+def test_rollover_every_two_iterations_occurs_on_second_boundary(run_db, repo):
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=2")
+    service = AgentService(run_db)
+    _register(service)
+    first = repo.start_iteration()["iteration_id"]
+    assert service.finish_iteration(
+        first, observation="one", conclusion="one", ranking_method={}, state=_state()
+    )["session_rollover_required"] is False
+    second = repo.start_iteration()["iteration_id"]
+    assert service.finish_iteration(
+        second, observation="two", conclusion="two", ranking_method={}, state=_state()
+    )["session_rollover_required"] is True
+
+
+def test_no_rollover_when_budget_is_exhausted(run_db, repo):
+    add_seed(repo)
+    iteration = repo.start_iteration()["iteration_id"]
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET max_successful_dockings=1")
+        conn.execute(
+            """INSERT INTO mols(id,smi,iteration,parent_id,docking_score,docking_status)
+               VALUES ('candidate-01','CCN',?,'seed-01',-6.0,'SUCCESS')""",
+            (iteration,),
+        )
+    service = AgentService(run_db)
+    _register(service)
+
+    result = service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    assert result["session_rollover_required"] is False
+    assert service.inspect_run_state()["active_provider_session"]["session_id"] == SESSION_1
+
+
+def test_terminal_run_marks_active_provider_session_terminal(run_db):
+    service = AgentService(run_db)
+    _register(service)
+
+    service.stop_run("NO_VALID_ACTIONS", "fixture terminal condition")
+
+    with connect(run_db, readonly=True) as conn:
+        session = conn.execute(
+            "SELECT status,retirement_reason FROM agent_provider_sessions WHERE session_id=?",
+            (SESSION_1,),
+        ).fetchone()
+        assert tuple(session) == ("TERMINAL", "RUN_TERMINAL")
+
+
+def test_pending_docking_prevents_completion_and_rollover(run_db, repo):
+    add_seed(repo)
+    iteration = repo.start_iteration()["iteration_id"]
+    add_candidate(repo, iteration, "CCN")
+    service = AgentService(run_db)
+    _register(service)
+
+    with pytest.raises(StateError, match="PENDING"):
+        service.finish_iteration(
+            iteration, observation="observed", conclusion="complete",
+            ranking_method={}, state=_state(),
+        )
+
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_session_rollovers").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT status FROM agent_provider_sessions WHERE session_id=?", (SESSION_1,)
+        ).fetchone()[0] == "ACTIVE"
+
+
+def test_rollover_helper_requires_authoritative_snapshot(run_db, repo):
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+
+    with connect(run_db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        with pytest.raises(StateError, match="authoritative state snapshot"):
+            service._create_rollover_if_due(conn, iteration, _state(), 0)
+        conn.rollback()
+
+
+def test_handoff_contains_only_top_twenty_molecules(run_db, repo):
+    add_seed(repo)
+    iteration = repo.start_iteration()["iteration_id"]
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET max_successful_dockings=50")
+        conn.executemany(
+            """INSERT INTO mols(id,smi,iteration,parent_id,docking_score,docking_status)
+               VALUES (?,?,?,?,?,'SUCCESS')""",
+            [
+                (f"candidate-{index:02d}", f"fixture-smiles-{index:02d}", iteration,
+                 "seed-01", -float(index))
+                for index in range(25)
+            ],
+        )
+    service = AgentService(run_db)
+    _register(service)
+    service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    best = service.get_current_handoff()["handoff"]["best_molecules"]
+    assert len(best) == 20
+    assert [row["mol_id"] for row in best[:2]] == ["candidate-24", "candidate-23"]
+
+
+def test_handoff_rejects_oversized_strategy_without_partial_commit(run_db, repo):
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+    huge = {f"item-{index:02d}": "x" * 2000 for index in range(20)}
+
+    with pytest.raises(ConfigurationError, match="exceeds 8 KiB"):
+        service.finish_iteration(
+            iteration, observation="observed", conclusion="complete",
+            ranking_method={}, state=_state(current_strategy=huge),
+        )
+
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)
+        ).fetchone()[0] == "STARTED"
+
+
+def test_handoff_redacts_credentials_and_host_paths(run_db, repo):
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+    service.finish_iteration(
+        iteration, observation="observed", conclusion="complete", ranking_method={},
+        state=_state(current_strategy={
+            "source": "/home/user/private/result.sdf",
+            "api_token": "secret-value",
+            "refreshToken": "refresh-secret",
+            "note": "password=visible /tmp/private.txt",
+            "authorization_note": "Bearer provider-secret-value",
+            "logical": "/workspace/inputs/protein.pdb",
+        }),
+    )
+
+    serialized = json.dumps(service.get_current_handoff()["handoff"])
+    assert "/home/user" not in serialized and "/tmp/private.txt" not in serialized
+    assert "secret-value" not in serialized and "password=visible" not in serialized
+    assert "refresh-secret" not in serialized and "provider-secret-value" not in serialized
+    assert "/workspace/inputs/protein.pdb" in serialized
+
+
+def test_isolated_finish_requires_compact_strategy_fields():
+    params = {
+        "iteration": 1, "observation": "x", "conclusion": "y",
+        "ranking_method": {}, "state": {},
+    }
+    with pytest.raises(ConfigurationError, match="missing required fields"):
+        validate_tool_params("finish_iteration", params, isolated=True)
+    validate_tool_params(
+        "finish_iteration", {**params, "state": _state()}, isolated=True
+    )
+
+
+def test_get_current_handoff_is_read_only_tool(run_db):
+    assert dispatch_tool(AgentService(run_db), "get_current_handoff", {}) is None
+
+
+def test_get_current_handoff_rejects_corrupt_persistent_payload(run_db, repo):
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+    service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_session_rollovers SET handoff_json='{}'")
+
+    with pytest.raises(StateError, match="hash is invalid"):
+        service.get_current_handoff()
+
+
+def test_session_rollover_cli_defaults_and_overrides():
+    parser = build_parser()
+    common = [
+        "isolated-run", "--run", "test", "--workspace-root", "/tmp/work",
+        "--crem-db", "/tmp/v2.db", "--model", "test-model",
+    ]
+    assert parser.parse_args(common).session_rollover_every == 1
+    assert parser.parse_args([*common, "--session-rollover-every", "5"]).session_rollover_every == 5
+    assert parser.parse_args([*common, "--no-session-rollover"]).session_rollover_every == 0
+
+
+@pytest.mark.parametrize("provider,model", [("codex", "gpt-test"), ("claude", "sonnet")])
+def test_provider_session_lifecycle_is_provider_independent(run_db, repo, provider, model):
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE run_metadata SET agent_provider=?,agent_model=?", (provider, model)
+        )
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    service.register_provider_session(SESSION_1, provider, model)
+
+    result = service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    assert result["session_rollover_required"] is True
+    assert service.get_current_handoff()["provider"] == provider

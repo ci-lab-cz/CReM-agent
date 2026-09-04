@@ -14,6 +14,10 @@ class StateError(AgentToolError):
     pass
 
 
+class SessionRolloverRequiredError(StateError):
+    error_code = "SessionRolloverRequired"
+
+
 class DuplicateMoleculeError(AgentToolError):
     pass
 

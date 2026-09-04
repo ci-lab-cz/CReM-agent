@@ -97,6 +97,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "may optionally build a QSAR, pharmacophore, similarity, clustering" in contract
     assert "validation or uncertainty, parameters, provenance" in contract
     assert "early or sparse data may be inadequate" in contract
+    assert "session_rollover_required: true" in contract
+    assert "call `get_current_handoff`, verify its reported hash" in contract
     assert "Docking scores are model outputs, not measured binding affinities" in contract
     assert "submit the complete intended candidate batch" in contract
     assert "Never submit against a hypothesis from another iteration" in contract
@@ -142,6 +144,10 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     )
     assert "second_source_id" in manifest["tools"]["apply_multistep_path"]["notes"]
     assert "submit the complete intended batch" in manifest["tools"]["dock_pending"]["notes"]
+    assert "search_session_history" in manifest["tools"]
+    assert "get_session_history_page" in manifest["tools"]
+    assert "archive_provider_event" not in manifest["tools"]
+    assert "register_provider_session" not in manifest["tools"]
 
 
 def test_session_id_is_only_accepted_from_start_event():
@@ -228,6 +234,8 @@ def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, mo
         calls.append((run_id, tool, params))
         if tool == "inspect_run_state":
             return next(states)
+        if tool == "register_provider_session":
+            return {"status": "ACTIVE"}
         assert tool == "summary"
         return {"stop_reason": "BUDGET_EXHAUSTED"}
 
@@ -301,6 +309,13 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
         run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
         analysis_prefix=prefix, codex_executable=codex,
     ))
+    archived = []
+    monkeypatch.setattr(
+        runner, "_archive_provider_event",
+        lambda archived_session, event, recorded_at: archived.append(
+            (archived_session, event, recorded_at)
+        ),
+    )
     observed = []
     exit_code, discovered = runner._run_turn(
         {"session_id": None, "model": "gpt-test"}, "contract", observed.append,
@@ -311,6 +326,8 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
     assert "sk-" not in output and "REDACTED" in output
     log = (runner.workspace / "codex-events.jsonl").read_text()
     assert "sk-" not in log and session_id in log
+    assert [item[0] for item in archived] == [session_id, session_id]
+    assert "sk-" not in json.dumps([item[1] for item in archived])
 
 
 def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, monkeypatch):
@@ -337,6 +354,91 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
     with pytest.raises(StateError, match="without changing authoritative run state"):
         runner.run()
     assert json.loads((workspace / "orchestrator.json").read_text())["turn_count"] == 2
+
+
+def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    retired = "0199aabb-1234-5678-9abc-0123456789ab"
+    replacement = "0299aabb-1234-5678-9abc-0123456789ab"
+    (workspace / "orchestrator.json").write_text(json.dumps({
+        "run_id": "run-1", "agent": "codex", "model": "gpt-test",
+        "session_id": retired, "turn_count": 1, "created_at": "now",
+    }))
+    states = iter([
+        {**_active_state(), "active_provider_session": None,
+         "current_session_rollover": {
+             "completed_iteration": 1, "retired_session_id": retired,
+             "handoff_sha256": "a" * 64,
+         }},
+        {**_active_state(), "stopped": True},
+    ])
+    calls = []
+
+    def fake_call(_socket, _run_id, tool, params):
+        calls.append((tool, params))
+        if tool == "inspect_run_state":
+            return next(states)
+        if tool == "register_provider_session":
+            return {"status": "ACTIVE"}
+        assert tool == "summary"
+        return {"stop_reason": "AGENT_STOP"}
+
+    monkeypatch.setattr("crem_agent.autonomous.rpc_call", fake_call)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=workspace,
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
+    prompts = []
+
+    def run_turn(state, prompt, callback):
+        assert state["session_id"] is None
+        prompts.append(prompt)
+        callback(replacement)
+        return 0, replacement
+
+    monkeypatch.setattr(runner, "_run_turn", run_turn)
+
+    result = runner.run()
+
+    assert result["session_id"] == replacement
+    assert prompts == [
+        "Read AGENT_CONTRACT.md. Call inspect_run_state. Call get_current_handoff "
+        "and verify its hash. Continue the autonomous optimization from that "
+        "authoritative state.\n"
+    ]
+    assert ("register_provider_session", {
+        "session_id": replacement, "provider": "codex", "model": "gpt-test",
+    }) in calls
+
+
+def test_rollover_removes_direct_transcript_and_preserves_usage_totals(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    runner.event_log.write_text(json.dumps({"event": {
+        "type": "turn.completed", "usage": {
+            "input_tokens": 2, "cached_input_tokens": 3, "output_tokens": 5,
+        },
+    }}) + "\n")
+    state = {"session_id": "session-retired-0001"}
+    changed = runner._synchronize_provider_session(state, {
+        "active_provider_session": None,
+        "current_session_rollover": {"retired_session_id": "session-retired-0001"},
+    }, "gpt-test")
+
+    assert changed is True and not runner.event_log.exists()
+    assert state["retired_provider_usage"]["input_tokens"] == 2
+    assert state["retired_provider_usage"]["cache_read_tokens"] == 3
+    assert state["retired_provider_usage"]["output_tokens"] == 5
 
 
 def test_runner_requires_model_recorded_at_initialization(tmp_path, monkeypatch):

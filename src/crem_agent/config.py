@@ -41,6 +41,7 @@ class RunConfig:
     max_path_steps: int | None = None
     compatible_query_timeout_seconds: float = 360.0
     compatible_query_memory_mb: int = 8192
+    session_rollover_every: int = 1
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
 
@@ -70,6 +71,8 @@ class RunConfig:
             raise ConfigurationError("compatible_query_timeout_seconds must be positive")
         if self.compatible_query_memory_mb < 1024:
             raise ConfigurationError("compatible_query_memory_mb must be at least 1024")
+        if self.session_rollover_every < 0:
+            raise ConfigurationError("session_rollover_every must be non-negative")
         if self.docking_score_direction not in (None, "minimize", "maximize"):
             raise ConfigurationError("docking_score_direction must be minimize, maximize, or omitted")
         if self.agent_provider not in ("codex", "claude"):

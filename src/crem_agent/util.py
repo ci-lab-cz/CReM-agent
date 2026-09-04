@@ -205,6 +205,23 @@ _SENSITIVE_PROVENANCE_KEY = re.compile(
     re.IGNORECASE,
 )
 _SCP_STYLE_URL = re.compile(r"^[^/@\s]+@([^:/\s]+):(.+)\Z")
+_PROVIDER_SENSITIVE_TEXT = (
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(
+        r"(?i)\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+        r"password|passwd|secret)(?:\s*[:=]\s*|\s+)([^\s,;'\"\)\]}]+)"
+    ),
+)
+_PROVIDER_FILE_URL = re.compile(r"(?i)\bfile://[^\s\"'<>]+")
+_PROVIDER_HOST_PATH = re.compile(r"(?<![A-Za-z0-9:/])/(?!workspace(?:/|\b))[^\s\"'<>]+")
+_PROVIDER_SENSITIVE_FIELDS = frozenset({
+    "authorization", "credential", "api_key", "apikey", "access_token", "accesstoken",
+    "refresh_token", "refreshtoken", "password", "passwd", "private_key", "privatekey",
+    "secret", "client_secret", "clientsecret", "api_token", "apitoken", "auth_token",
+    "authtoken", "bearer_token", "bearertoken",
+})
 
 
 def _path_fingerprint(value: str) -> str:
@@ -266,6 +283,32 @@ def sanitize_provenance(value):
         return [sanitize_provenance(item) for item in value]
     if isinstance(value, str):
         return _sanitize_provenance_string(value)
+    return value
+
+
+def sanitize_provider_event(value):
+    """Remove credentials and host paths from a provider-emitted JSON-like event."""
+    if isinstance(value, dict):
+        output = {}
+        for key, item in value.items():
+            collapsed = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if str(key).lower() in _PROVIDER_SENSITIVE_FIELDS or collapsed in _PROVIDER_SENSITIVE_FIELDS:
+                output[key] = "REDACTED"
+            else:
+                output[key] = sanitize_provider_event(item)
+        return output
+    if isinstance(value, list):
+        return [sanitize_provider_event(item) for item in value]
+    if isinstance(value, tuple):
+        return [sanitize_provider_event(item) for item in value]
+    if isinstance(value, str):
+        for pattern in _PROVIDER_SENSITIVE_TEXT:
+            if pattern.groups == 2:
+                value = pattern.sub(r"\1=REDACTED", value)
+            else:
+                value = pattern.sub("REDACTED", value)
+        value = _PROVIDER_FILE_URL.sub("[REDACTED_PATH]", value)
+        return _PROVIDER_HOST_PATH.sub("[REDACTED_PATH]", value)
     return value
 
 
