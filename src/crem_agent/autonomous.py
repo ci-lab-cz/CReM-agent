@@ -356,8 +356,15 @@ bounded limits; do not routinely print complete fragment tables, SQLite tables, 
 files, provider histories, or large JSON results into the conversation. Analyze large
 data with scripts and artifacts in the writable workspace, then retain only the
 relevant ranked subset and concise conclusions. Do not repeat an identical
-parent/site/radius/parameter query except for an idempotent retry or to test a stated
-changed assumption.
+request, including its offset or cursor, except for an idempotent retry. Retrieving a
+different bounded page is allowed when it informs a stated decision.
+
+Run custom scripts only in the writable workspace or analysis environment and write
+derived files there. Never use scripts to bypass typed service mutations or modify
+frozen inputs, the CReM database, or the read-only run snapshot. Treat custom analyses
+as optional guidance; authoritative CReM validation, filtering, and docking results
+remain decisive. Save large outputs as workspace artifacts rather than placing them in
+provider context. Record only analyses that materially influence the search.
 
 During initial seeding, read `missing_seeds` from `inspect_run_state` and submit exactly
 that many selections. Never use an empty `select_crem_seeds` call to discover the
@@ -455,9 +462,10 @@ the partial batch; do not do so merely for speed, context pressure, or "time
 constraints". Close every hypothesis tested in the iteration with `SUPPORTED`,
 `REFUTED`, `INCONCLUSIVE`, or `ABANDONED` before finalizing that iteration.
 
-Interpret scores using the authoritative `score_direction`. `docking_score` and
-`best_raw_docking_score` are raw backend values: smaller is better for `minimize` and
-larger is better for `maximize`. `optimization_score` is always larger-is-better.
+Interpret scores using the authoritative `score_direction`. `docking_score`,
+`best_raw_docking_score`, `best_score_before`, and `best_score_after` are raw backend
+values: smaller is better for `minimize` and larger is better for `maximize`.
+`optimization_score` is always larger-is-better.
 `score_change` is the candidate's optimization-score change relative to its recorded
 parent: positive is improvement and negative is deterioration. Never negate or
 reinterpret raw scores yourself; rank using authoritative tool ordering or

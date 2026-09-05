@@ -135,7 +135,12 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "early, sparse, or highly correlated data may be inadequate" in contract
     assert "Keep evidence gathering bounded and decision-directed" in contract
     assert "do not routinely print complete fragment tables" in contract
-    assert "Do not repeat an identical\nparent/site/radius/parameter query" in contract
+    assert "Do not repeat an identical\nrequest, including its offset or cursor" in contract
+    assert "Retrieving a\ndifferent bounded page is allowed" in contract
+    assert "Run custom scripts only in the writable workspace or analysis environment" in contract
+    assert "Never use scripts to bypass typed service mutations" in contract
+    assert "Treat custom analyses\nas optional guidance" in contract
+    assert "Record only analyses that materially influence the search" in contract
     assert "cannot alter\n  the frozen docking protocol" in contract
     assert "Never\n  reuse a grow/mutate row ID for link without exact link validation" in contract
     assert "Each step operates on the exact selected product" in contract
@@ -144,6 +149,7 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "session_rollover_required: true" in contract
     assert "call `get_current_handoff`, verify its reported hash" in contract
     assert "Docking scores are model outputs, not measured binding affinities" in contract
+    assert "`best_score_before`, and `best_score_after` are raw backend" in contract
     assert "smaller is better for `minimize`" in contract
     assert "`optimization_score` is always larger-is-better" in contract
     assert "positive is improvement and negative is deterioration" in contract
