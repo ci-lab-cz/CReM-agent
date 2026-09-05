@@ -124,6 +124,10 @@ _TOOL_NOTES = {
         "not second_smiles; returns a server candidate token"
     ),
     "record_hypothesis": "references is a JSON value/list describing evidence; returns hypothesis_id",
+    "record_rejection": (
+        "reason must be DUPLICATE, PHYSICOCHEM_FILTER, INVALID_STRUCTURE, CREM_OPERATION_FAILED, "
+        "NO_COMPATIBLE_FRAGMENT, NOT_SELECTED, or OTHER"
+    ),
     "conclude_hypothesis": (
         "status must be SUPPORTED, REFUTED, INCONCLUSIVE, or ABANDONED; conclusion closes/updates one previously "
         "returned hypothesis_id"

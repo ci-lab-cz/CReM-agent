@@ -197,6 +197,10 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
         in manifest["tools"]["conclude_hypothesis"]["notes"]
     )
     assert "second_source_id" in manifest["tools"]["apply_multistep_path"]["notes"]
+    assert (
+        "reason must be DUPLICATE, PHYSICOCHEM_FILTER"
+        in manifest["tools"]["record_rejection"]["notes"]
+    )
     assert "submit the complete intended batch" in manifest["tools"]["dock_pending"]["notes"]
     assert "search_session_history" in manifest["tools"]
     assert "get_session_history_page" in manifest["tools"]

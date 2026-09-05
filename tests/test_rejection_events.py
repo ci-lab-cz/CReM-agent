@@ -2,7 +2,8 @@ import sqlite3
 
 import pytest
 
-from crem_agent.errors import ChemistryError, DuplicateMoleculeError
+from crem_agent.errors import ChemistryError, DuplicateMoleculeError, InvalidArgumentsError
+from crem_agent.repository import REJECTION_REASONS
 from crem_agent.schema import connect, migrate
 from crem_agent.service import AgentService
 from crem_agent.tool_api import dispatch_tool
@@ -42,6 +43,56 @@ def _counts(path):
         ).fetchone()
         events = conn.execute("SELECT COUNT(*) FROM agent_rejections").fetchone()[0]
     return tuple(row), events
+
+
+@pytest.mark.parametrize("reason", REJECTION_REASONS)
+def test_every_supported_rejection_reason_is_accepted(run_db, repo, reason):
+    add_seed(repo)
+    repo.start_iteration()
+
+    rejection_id = repo.record_rejection_event(1, reason, {})
+
+    assert isinstance(rejection_id, int)
+
+
+@pytest.mark.parametrize("reason", ["STEREOCHEMISTRY_FAILED", None, 7, True])
+def test_invalid_rejection_reason_is_rejected_before_write_transaction(
+    run_db, repo, reason, monkeypatch,
+):
+    def unexpected_connect(*_args, **_kwargs):
+        raise AssertionError("invalid reason reached the database")
+
+    monkeypatch.setattr("crem_agent.repository.connect", unexpected_connect)
+    with pytest.raises(InvalidArgumentsError, match="reason must be one of DUPLICATE"):
+        repo.record_rejection_event(1, reason, {})
+
+
+def test_invalid_rejection_reason_returns_typed_tool_error_without_writes(run_db, repo):
+    add_seed(repo)
+    repo.start_iteration()
+
+    with pytest.raises(InvalidArgumentsError, match="CREM_OPERATION_FAILED"):
+        dispatch_tool(AgentService(run_db), "record_rejection", {
+            "iteration": 1,
+            "reason": "STEREOCHEMISTRY_FAILED",
+            "details": {},
+        })
+
+    assert _counts(run_db) == ((0, 0), 0)
+
+
+def test_invalid_reason_makes_rejection_batch_atomic(run_db, repo):
+    add_seed(repo)
+    repo.start_iteration()
+    events = [
+        {"iteration": 1, "reason": "OTHER", "details": {}},
+        {"iteration": 1, "reason": "UNSUPPORTED", "details": {}},
+    ]
+
+    with pytest.raises(InvalidArgumentsError):
+        repo.record_rejection_events(events)
+
+    assert _counts(run_db) == ((0, 0), 0)
 
 
 def test_duplicate_discovered_directly_during_submission_is_counted_once(run_db, repo, monkeypatch):

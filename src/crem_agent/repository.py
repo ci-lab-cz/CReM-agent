@@ -8,7 +8,10 @@ from typing import Any, Iterable
 
 from .chemistry import MolecularProperties, canonical_smiles, select_stereoisomer, validate_final
 from .config import PropertyLimits
-from .errors import BudgetError, ChemistryError, ConfigurationError, DuplicateMoleculeError, StateError
+from .errors import (
+    BudgetError, ChemistryError, ConfigurationError, DuplicateMoleculeError,
+    InvalidArgumentsError, StateError,
+)
 from .schema import connect
 from .util import canonical_json, utcnow
 
@@ -19,6 +22,25 @@ def _dict(row: sqlite3.Row | None) -> dict | None:
 
 def _seed_batch_insert_stage(_rank: int) -> None:
     """Fault-injection seam for atomic seed-batch tests."""
+
+
+REJECTION_REASONS = (
+    "DUPLICATE",
+    "PHYSICOCHEM_FILTER",
+    "INVALID_STRUCTURE",
+    "CREM_OPERATION_FAILED",
+    "NO_COMPATIBLE_FRAGMENT",
+    "NOT_SELECTED",
+    "OTHER",
+)
+
+
+def validate_rejection_reason(reason: object) -> str:
+    if not isinstance(reason, str) or reason not in REJECTION_REASONS:
+        raise InvalidArgumentsError(
+            f"reason must be one of {', '.join(REJECTION_REASONS)}"
+        )
+    return reason
 
 
 class RunRepository:
@@ -407,6 +429,10 @@ class RunRepository:
     def record_rejection_events(self, events: list[dict]) -> list[int]:
         if not events:
             return []
+        # Validate the complete batch before opening a write transaction. The
+        # SQLite CHECK constraint remains a secondary integrity safeguard.
+        for event in events:
+            validate_rejection_reason(event.get("reason"))
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._require_active_run(conn)

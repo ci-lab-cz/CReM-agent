@@ -374,6 +374,8 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
         params = {name: None for name in required}
         if tool == "get_candidate_properties":
             params["smiles"] = "C"
+        if tool == "record_rejection":
+            params["reason"] = "OTHER"
         validate_tool_params(tool, params)
         with pytest.raises(ConfigurationError, match="unknown parameters"):
             validate_tool_params(tool, {**params, "unexpected_parameter": True})
