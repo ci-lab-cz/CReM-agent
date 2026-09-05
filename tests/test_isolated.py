@@ -19,6 +19,7 @@ from crem_agent.isolated import (
     _PathAliases,
     _create_service_socket_directory,
     _report_provider_usage,
+    _report_diversity_feasibility,
     _report_service_progress,
     _run_child,
     _terminate_process_group,
@@ -688,6 +689,43 @@ def test_provider_usage_is_appended_to_persistent_progress_log(tmp_path):
     assert "tokens_input=13 tokens_cache_write=16 tokens_cache_read=22 tokens_output=26" in line
     assert "listed_cost_usd=1.250000" in line
     assert "provider=claude session=session-1234" in line
+
+
+def test_diversity_feasibility_warnings_are_persistent_and_non_terminal(tmp_path, capsys):
+    (tmp_path / "run").mkdir()
+    progress_path = tmp_path / "run" / "logs" / "progress.log"
+    session_state = tmp_path / "orchestrator.json"
+    session_state.write_text(json.dumps({"session_id": "session-1234"}))
+    top_status = {
+        "feasibility_warnings": [
+            {
+                "code": "TOP_N_EXCEEDS_DOCKING_BUDGET",
+                "top_n": 100,
+                "max_successful_dockings": 70,
+            },
+            {
+                "code": "MIN_TOP_SCAFFOLDS_EXCEEDS_DOCKING_BUDGET",
+                "min_top_scaffolds": 80,
+                "max_successful_dockings": 70,
+            },
+        ],
+    }
+
+    _report_diversity_feasibility(
+        "lta4h-r0", top_status, progress_path=progress_path,
+        provider="claude", session_state=session_state,
+    )
+
+    lines = progress_path.read_text().splitlines()
+    assert len(lines) == 2
+    assert "code=TOP_N_EXCEEDS_DOCKING_BUDGET" in lines[0]
+    assert "max_successful_dockings=70 top_n=100" in lines[0]
+    assert "effect=top_set_cannot_become_evaluable terminal=false" in lines[0]
+    assert "code=MIN_TOP_SCAFFOLDS_EXCEEDS_DOCKING_BUDGET" in lines[1]
+    assert "min_top_scaffolds=80" in lines[1]
+    assert "effect=scaffold_target_cannot_be_reached terminal=false" in lines[1]
+    assert all("provider=claude session=session-1234" in line for line in lines)
+    assert capsys.readouterr().out.count("stage=configuration-warning") == 2
 
 
 def test_incomplete_provider_usage_is_visible_in_progress_log(capsys):

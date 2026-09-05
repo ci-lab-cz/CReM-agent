@@ -564,6 +564,38 @@ def _print_lifecycle(run_id: str, stage: str, *, progress_path: Path | None = No
     )
 
 
+def _report_diversity_feasibility(run_id: str, top_status: dict, *,
+                                  progress_path: Path | None = None,
+                                  provider: str | None = None,
+                                  session_state: Path | None = None) -> None:
+    for warning in top_status.get("feasibility_warnings", []):
+        code = warning.get("code")
+        fields = [
+            f"[{utcnow()}] CREM-AGENT",
+            f"run={run_id}",
+            "stage=configuration-warning",
+            f"code={_format_progress_value(code)}",
+            f"max_successful_dockings={_format_progress_value(warning.get('max_successful_dockings'))}",
+        ]
+        if code == "TOP_N_EXCEEDS_DOCKING_BUDGET":
+            fields.extend([
+                f"top_n={_format_progress_value(warning.get('top_n'))}",
+                "effect=top_set_cannot_become_evaluable",
+            ])
+        elif code == "MIN_TOP_SCAFFOLDS_EXCEEDS_DOCKING_BUDGET":
+            fields.extend([
+                f"min_top_scaffolds={_format_progress_value(warning.get('min_top_scaffolds'))}",
+                "effect=scaffold_target_cannot_be_reached",
+            ])
+        else:
+            fields.append("effect=unknown")
+        fields.append("terminal=false")
+        _emit_progress(
+            " ".join(fields), progress_path=progress_path, provider=provider,
+            session_state=session_state,
+        )
+
+
 def _report_provider_usage(run_id: str, usage: dict, *, progress_path: Path | None = None,
                            provider: str | None = None, session_state: Path | None = None) -> None:
     fields = [
@@ -1135,6 +1167,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             isolation_mode="same-user-bubblewrap",
             isolation_metadata=bwrap_provenance,
         )
+        service = AgentService(store.db_path(config.run_id))
     _verify_isolation_manifest(store.run_dir(config.run_id), bwrap_provenance)
     _verify_analysis_inputs(store.run_dir(config.run_id))
     run_dir = store.run_dir(config.run_id)
@@ -1146,6 +1179,9 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         "session_state": session_state,
     }
     _print_lifecycle(config.run_id, f"{state_action}-complete", **progress_context)
+    _report_diversity_feasibility(
+        config.run_id, service.top_status(), **progress_context,
+    )
     inputs = store.run_dir(config.run_id) / "inputs"
     snapshot = sandbox / "state" / "run.sqlite3"
     refresh_snapshot(store.db_path(config.run_id), snapshot)

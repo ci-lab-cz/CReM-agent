@@ -75,6 +75,24 @@ def test_local_seed_failure_cleans_partially_initialized_database(tmp_path, monk
     assert initialize_run(config, seeds)["seeds"] == 2
 
 
+def test_initialization_reports_non_fatal_diversity_feasibility_warning(tmp_path, monkeypatch):
+    crem, receptor, seeds = _inputs(tmp_path)
+    output = tmp_path / "run.db"
+    config = RunConfig(
+        output_db=output, crem_db=crem, receptor=receptor,
+        max_successful_dockings=70, top_n=100, min_top_scaffolds=50,
+    )
+    monkeypatch.setattr("crem_agent.service.CReMDatabase", _fake_crem_database)
+
+    result = initialize_run(config, seeds)
+
+    assert result["top_status"]["top_n_feasible"] is False
+    assert result["top_status"]["min_top_scaffolds_feasible"] is True
+    assert [warning["code"] for warning in result["top_status"]["feasibility_warnings"]] == [
+        "TOP_N_EXCEEDS_DOCKING_BUDGET",
+    ]
+
+
 @pytest.mark.parametrize("stage", [
     "after_layout", "after_receptor", "archive:docking:protein",
     "archive:docking:script_file", "after_docking_config",

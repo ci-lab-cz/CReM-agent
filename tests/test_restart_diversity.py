@@ -243,6 +243,25 @@ def test_fewer_than_top_n_not_evaluable(run_db, repo):
     assert status["current_n"] == 0
     assert status["current_distinct_scaffolds"] == 0
     assert status["current_ringless_fraction"] == 0
+    assert status["maximum_possible_n"] == 3
+    assert not status["top_n_feasible"]
+    assert not status["min_top_scaffolds_feasible"]
+    assert [warning["code"] for warning in status["feasibility_warnings"]] == [
+        "TOP_N_EXCEEDS_DOCKING_BUDGET",
+        "MIN_TOP_SCAFFOLDS_EXCEEDS_DOCKING_BUDGET",
+    ]
+
+
+def test_diversity_feasibility_has_no_warning_when_budget_is_sufficient(run_db):
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET max_successful_dockings=100 WHERE id=1")
+
+    status = _service(run_db).top_status()
+
+    assert status["maximum_possible_n"] == 100
+    assert status["top_n_feasible"]
+    assert status["min_top_scaffolds_feasible"]
+    assert status["feasibility_warnings"] == []
 
 
 @pytest.mark.parametrize("fraction,ringless,expected", [(0.10, 10, True), (0.10, 11, False), (0.20, 20, True), (0.20, 21, False)])

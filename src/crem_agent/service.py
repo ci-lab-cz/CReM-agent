@@ -62,6 +62,9 @@ _HANDOFF_SENSITIVE_KEY = re.compile(
     r"secret|token|jwt)(?:$|[_-])"
 )
 
+_TOP_N_BUDGET_WARNING = "TOP_N_EXCEEDS_DOCKING_BUDGET"
+_MIN_SCAFFOLDS_BUDGET_WARNING = "MIN_TOP_SCAFFOLDS_EXCEEDS_DOCKING_BUDGET"
+
 
 def _handoff_text(value: str) -> str:
     sanitized = _HANDOFF_CREDENTIAL.sub(r"\1=REDACTED", value)
@@ -2172,6 +2175,20 @@ class AgentService:
 
     def _top_status(self, conn) -> dict:
         top_n = self.metadata["top_n"]
+        maximum_possible_n = self.metadata["max_successful_dockings"]
+        feasibility_warnings = []
+        if top_n > maximum_possible_n:
+            feasibility_warnings.append({
+                "code": _TOP_N_BUDGET_WARNING,
+                "top_n": top_n,
+                "max_successful_dockings": maximum_possible_n,
+            })
+        if self.metadata["min_top_scaffolds"] > maximum_possible_n:
+            feasibility_warnings.append({
+                "code": _MIN_SCAFFOLDS_BUDGET_WARNING,
+                "min_top_scaffolds": self.metadata["min_top_scaffolds"],
+                "max_successful_dockings": maximum_possible_n,
+            })
         direction = "ASC" if self.metadata["docking_score_direction"] == "minimize" else "DESC"
         rows = list(conn.execute(
             f"""SELECT scaffold FROM mols
@@ -2190,6 +2207,10 @@ class AgentService:
         ringless_ok = evaluable and current_fraction <= self.metadata["max_ringless_fraction"]
         return {
             "requested_top_n": top_n, "available": len(rows), "current_n": current_n, "evaluable": evaluable,
+            "maximum_possible_n": maximum_possible_n,
+            "top_n_feasible": top_n <= maximum_possible_n,
+            "min_top_scaffolds_feasible": self.metadata["min_top_scaffolds"] <= maximum_possible_n,
+            "feasibility_warnings": feasibility_warnings,
             "current_distinct_scaffolds": distinct, "current_ringless_count": ringless,
             "current_ringless_fraction": current_fraction,
             # Backward-compatible names now expose progress instead of hiding it until top_n.
