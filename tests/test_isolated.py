@@ -599,11 +599,15 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
     status = {
         "iteration": 2,
         "iteration_status": "DOCKING",
-        "generated_candidates": 37,
-        "submitted_molecules": 10,
-        "pending_molecules": 2,
-        "successful_generated_dockings": 7,
-        "failed_generated_dockings": 1,
+        "generation_requests_recorded": 15,
+        "crem_products_returned": 37,
+        "exploratory_products_returned": 27,
+        "path_step_products_returned": 10,
+        "candidate_tokens_created": 10,
+        "unique_candidates_submitted": 10,
+        "pending_candidate_dockings": 2,
+        "successful_candidate_dockings": 7,
+        "failed_candidate_dockings": 1,
         "seed_molecules": 10,
         "required_seeds": 10,
         "missing_seeds": 0,
@@ -621,8 +625,10 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
 
     output = capsys.readouterr().out
     assert "task='dock candidate batch' iteration=2 status=started" in output
-    assert "iteration=2 phase=DOCKING generated=37 submitted=10" in output
-    assert "docked=7 failed=1 pending=2 best_score=-9.126 direction=minimize" in output
+    assert "iteration=2 phase=DOCKING generation_requests=15 products_returned=37" in output
+    assert "products_exploratory=27 products_path_steps=10 candidate_tokens=10" in output
+    assert "candidates_submitted=10 candidates_docked=7 candidates_failed=1 candidates_pending=2" in output
+    assert "best_score=-9.126 direction=minimize" in output
     assert "remaining=43/50 seeds=10/10 docked_seeds=9/10" in output
 
 
@@ -630,11 +636,15 @@ def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
     status = {
         "iteration": 3,
         "iteration_status": "DOCKING",
-        "generated_candidates": 42,
-        "submitted_molecules": 10,
-        "pending_molecules": 1,
-        "successful_generated_dockings": 19,
-        "failed_generated_dockings": 2,
+        "generation_requests_recorded": 18,
+        "crem_products_returned": 42,
+        "exploratory_products_returned": 32,
+        "path_step_products_returned": 10,
+        "candidate_tokens_created": 10,
+        "unique_candidates_submitted": 10,
+        "pending_candidate_dockings": 1,
+        "successful_candidate_dockings": 19,
+        "failed_candidate_dockings": 2,
         "seed_molecules": 10,
         "required_seeds": 10,
         "missing_seeds": 0,
@@ -660,7 +670,9 @@ def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
     lines = progress_path.read_text().splitlines()
     assert len(lines) == 2
     assert "task='dock candidate batch' iteration=3 status=started" in lines[0]
-    assert "generated=42 submitted=10 docked=19" in lines[1]
+    assert "generation_requests=18 products_returned=42 products_exploratory=32" in lines[1]
+    assert "products_path_steps=10" in lines[1]
+    assert "candidate_tokens=10 candidates_submitted=10 candidates_docked=19" in lines[1]
     assert "best_score=-10.250" in lines[1]
     assert "seeds=10/10 docked_seeds=10/10" in lines[1]
     assert all("provider=claude session=session-1234" in line for line in lines)

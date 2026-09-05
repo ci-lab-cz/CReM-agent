@@ -55,17 +55,29 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         operation="grow", smiles="CCO", radius=3, fragment_row_id=1,
         event_key="progress-attempt",
     )
+    monkeypatch.setattr(
+        service.crem, "apply_path",
+        lambda *_args, **_kwargs: [{"product_smiles": "CCN", "enumerated_products": 3}],
+    )
+    service.apply_path(
+        [{"operation": "grow"}], primary_parent_id="seed-01",
+        event_key="candidate-path",
+    )
 
     status = service.progress_status()
 
     assert status == {
         "iteration": 1,
         "iteration_status": "STARTED",
-        "generated_candidates": 2,
-        "submitted_molecules": 0,
-        "pending_molecules": 0,
-        "successful_generated_dockings": 0,
-        "failed_generated_dockings": 0,
+        "generation_requests_recorded": 2,
+        "crem_products_returned": 5,
+        "exploratory_products_returned": 2,
+        "path_step_products_returned": 3,
+        "candidate_tokens_created": 1,
+        "unique_candidates_submitted": 0,
+        "pending_candidate_dockings": 0,
+        "successful_candidate_dockings": 0,
+        "failed_candidate_dockings": 0,
         "seed_molecules": 1,
         "required_seeds": 10,
         "missing_seeds": 9,
@@ -76,6 +88,20 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         "maximum_budget": 3,
         "stopped": False,
     }
+
+    inspected = service.inspect_run_state()["generation_metrics"]
+    assert inspected == {
+        "generation_requests_recorded": 2,
+        "crem_products_returned": 5,
+        "exploratory_products_returned": 2,
+        "path_step_products_returned": 3,
+        "candidate_tokens_created": 1,
+        "unique_candidates_submitted": 0,
+        "pending_candidate_dockings": 0,
+        "successful_candidate_dockings": 0,
+        "failed_candidate_dockings": 0,
+    }
+    assert service.summary()["generation_metrics"] == inspected
 
 
 def test_inspect_run_state_exposes_authoritative_seed_requirements(run_db, repo):

@@ -1404,6 +1404,21 @@ class AgentService:
                           handoff_sha256,created_at
                    FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"""
             ).fetchone()
+            generation_metrics = self._generation_metrics(conn)
+            candidate_metrics = conn.execute(
+                """SELECT
+                       COUNT(*),
+                       SUM(CASE WHEN docking_status='PENDING' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN docking_status='SUCCESS' AND docking_score IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN docking_status='FAILED' THEN 1 ELSE 0 END)
+                   FROM mols WHERE parent_id IS NOT NULL"""
+            ).fetchone()
+            generation_metrics.update({
+                "unique_candidates_submitted": int(candidate_metrics[0] or 0),
+                "pending_candidate_dockings": int(candidate_metrics[1] or 0),
+                "successful_candidate_dockings": int(candidate_metrics[2] or 0),
+                "failed_candidate_dockings": int(candidate_metrics[3] or 0),
+            })
         return {
             "seeds": seeds,
             "required_seeds": int(run_state["n_seeds"]),
@@ -1412,6 +1427,7 @@ class AgentService:
             "agent_provider": self.metadata["agent_provider"],
             "agent_model": self.metadata["agent_model"],
             "latest_iteration": iteration_state,
+            "generation_metrics": generation_metrics,
             "latest_state_snapshot": dict(snapshot) if snapshot else None,
             "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
             "top_status": self.top_status(), "stopped": run_state["final_stop_reason"] is not None,
@@ -1433,10 +1449,7 @@ class AgentService:
                 """SELECT iteration_id,status FROM agent_iterations
                    ORDER BY iteration_id DESC LIMIT 1"""
             ).fetchone()
-            generated = int(conn.execute(
-                """SELECT COALESCE(SUM(returned_candidates),0)
-                   FROM agent_generation_events WHERE scope='IN_RUN'"""
-            ).fetchone()[0])
+            generation_metrics = self._generation_metrics(conn)
             molecules = conn.execute(
                 """SELECT
                        SUM(CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END),
@@ -1460,11 +1473,11 @@ class AgentService:
         return {
             "iteration": int(iteration["iteration_id"]) if iteration else None,
             "iteration_status": iteration["status"] if iteration else "SEEDING",
-            "generated_candidates": generated,
-            "submitted_molecules": int(molecules[2] or 0),
-            "pending_molecules": int(molecules[3] or 0),
-            "successful_generated_dockings": successful,
-            "failed_generated_dockings": int(molecules[5] or 0),
+            **generation_metrics,
+            "unique_candidates_submitted": int(molecules[2] or 0),
+            "pending_candidate_dockings": int(molecules[3] or 0),
+            "successful_candidate_dockings": successful,
+            "failed_candidate_dockings": int(molecules[5] or 0),
             "seed_molecules": int(molecules[0] or 0),
             "required_seeds": int(metadata["n_seeds"]),
             "missing_seeds": max(int(metadata["n_seeds"]) - int(molecules[0] or 0), 0),
@@ -1474,6 +1487,27 @@ class AgentService:
             "remaining_budget": max(maximum - successful, 0),
             "maximum_budget": maximum,
             "stopped": metadata["final_stop_reason"] is not None,
+        }
+
+    @staticmethod
+    def _generation_metrics(conn) -> dict[str, int]:
+        row = conn.execute(
+            """SELECT
+                   COUNT(*),
+                   COALESCE(SUM(returned_candidates),0),
+                   COALESCE(SUM(CASE WHEN tool='apply_crem_operation'
+                                     THEN returned_candidates ELSE 0 END),0),
+                   COALESCE(SUM(CASE WHEN tool='apply_multistep_path'
+                                     THEN returned_candidates ELSE 0 END),0),
+                   COUNT(DISTINCT candidate_token)
+               FROM agent_generation_events WHERE scope='IN_RUN'"""
+        ).fetchone()
+        return {
+            "generation_requests_recorded": int(row[0]),
+            "crem_products_returned": int(row[1]),
+            "exploratory_products_returned": int(row[2]),
+            "path_step_products_returned": int(row[3]),
+            "candidate_tokens_created": int(row[4]),
         }
 
     def add_user_seeds(self, path: Path) -> list[str]:
@@ -2294,14 +2328,25 @@ class AgentService:
             seed_count = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
             seed_success = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
             submitted = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL").fetchone()[0]
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='PENDING'"
+            ).fetchone()[0]
             failed = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='FAILED'").fetchone()[0]
             success = self.repo.generated_success_count(conn)
             iterations = conn.execute("SELECT COUNT(*) FROM agent_iterations WHERE status='COMPLETE'").fetchone()[0]
             aborted = conn.execute("SELECT COUNT(*) FROM agent_iterations WHERE status='ABORTED'").fetchone()[0]
+            generation_metrics = self._generation_metrics(conn)
+            generation_metrics.update({
+                "unique_candidates_submitted": int(submitted),
+                "pending_candidate_dockings": int(pending),
+                "successful_candidate_dockings": int(success),
+                "failed_candidate_dockings": int(failed),
+            })
         return {
             "seed_molecules": seed_count, "successfully_docked_seeds": seed_success,
             "generated_molecules_submitted": submitted, "generated_docking_failures": failed,
             "successfully_docked_generated_molecules": success,
+            "generation_metrics": generation_metrics,
             "best_raw_docking_score": best[0]["docking_score"] if best else None,
             "best_optimization_score": best[0]["optimization_score"] if best else None,
             "top_status": top, "total_iterations": iterations, "aborted_iterations": aborted,
