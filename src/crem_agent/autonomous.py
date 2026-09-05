@@ -289,7 +289,10 @@ Authoritative tool command prefix:
 {call_prefix}
 ```
 
-Append a tool name and `--json '<object>'`. The exact required/optional fields are in
+Append a tool name and a JSON object. Use `--json` only for small, simple payloads. For
+nontrivial, multiline, long, or quote-sensitive payloads, write JSON under the writable
+workspace and pass `--json-file FILE`, or pipe it with `--json-file -`; do not embed
+such payloads in nested shell quoting. The exact required/optional fields are in
 `tool-manifest.json`. Unknown fields are rejected. Use unique stable `event_key` values
 for production CReM generation attempts and reuse an event key only for an idempotent
 retry of the identical request.

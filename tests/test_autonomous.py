@@ -113,6 +113,9 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
         in contract
     )
     assert "Do not join them with `&&`" in contract
+    assert "Use `--json` only for small, simple payloads" in contract
+    assert "pass `--json-file FILE`, or pipe it with `--json-file -`" in contract
+    assert "do not embed\nsuch payloads in nested shell quoting" in contract
     assert "Seed\ndockings do not count" in contract
     assert "read `missing_seeds` from `inspect_run_state`" in contract
     assert "Never use an empty `select_crem_seeds` call" in contract

@@ -1,9 +1,10 @@
+import io
 import json
 import sqlite3
 
 import pytest
 
-from crem_agent.cli import main as cli_main
+from crem_agent.cli import MAX_CALL_PAYLOAD_BYTES, main as cli_main
 from crem_agent.server import main as server_main
 from crem_agent.service import AgentService
 from crem_agent.errors import QueryTooBroadError
@@ -28,6 +29,124 @@ def test_cli_argument_and_json_shape_errors_are_structured(tmp_path, capsys):
 
     assert cli_main(_local_args(tmp_path / "unused.db", "summary", "{")) == 2
     assert _envelope(capsys)["error"] == "InvalidArguments"
+
+
+def test_cli_reads_json_payload_from_regular_file(run_db, tmp_path, monkeypatch, capsys):
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"limit": 7}))
+    monkeypatch.setattr("crem_agent.cli.AgentService.resume", lambda _path: AgentService(run_db))
+    captured = {}
+
+    def call(_service, tool, payload):
+        captured.update({"tool": tool, "payload": payload})
+        return {"accepted": True}
+
+    monkeypatch.setattr("crem_agent.cli._call", call)
+    status = cli_main([
+        "call", "--db", str(run_db), "--local-dev", "summary",
+        "--json-file", str(request),
+    ])
+
+    assert status == 0
+    assert captured == {"tool": "summary", "payload": {"limit": 7}}
+    assert _envelope(capsys)["result"] == {"accepted": True}
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cli_reads_json_payload_from_stdin(
+    run_db, monkeypatch, capsys, explicit,
+):
+    monkeypatch.setattr("crem_agent.cli.sys.stdin", io.StringIO('{"limit": 9}'))
+    monkeypatch.setattr("crem_agent.cli.AgentService.resume", lambda _path: AgentService(run_db))
+    captured = {}
+
+    def call(_service, _tool, payload):
+        captured.update(payload)
+        return {}
+
+    monkeypatch.setattr("crem_agent.cli._call", call)
+    args = ["call", "--db", str(run_db), "--local-dev", "summary"]
+    if explicit:
+        args.extend(["--json-file", "-"])
+
+    assert cli_main(args) == 0
+    assert captured == {"limit": 9}
+    _envelope(capsys)
+
+
+def test_cli_rejects_multiple_json_sources(tmp_path, capsys):
+    status = cli_main([
+        "call", "--db", str(tmp_path / "unused.db"), "--local-dev", "summary",
+        "--json", "{}", "--json-file", "request.json",
+    ])
+
+    assert status == 2
+    assert _envelope(capsys)["error"] == "InvalidArguments"
+
+
+@pytest.mark.parametrize("source", ["file", "stdin", "inline"])
+def test_cli_rejects_oversized_json_payload(source, tmp_path, monkeypatch, capsys):
+    content = " " * (MAX_CALL_PAYLOAD_BYTES + 1)
+    args = ["call", "--db", str(tmp_path / "unused.db"), "--local-dev", "summary"]
+    if source == "file":
+        request = tmp_path / "request.json"
+        request.write_text(content)
+        args.extend(["--json-file", str(request)])
+    elif source == "stdin":
+        monkeypatch.setattr("crem_agent.cli.sys.stdin", io.StringIO(content))
+        args.extend(["--json-file", "-"])
+    else:
+        args.extend(["--json", content])
+
+    assert cli_main(args) == 2
+    error = _envelope(capsys)
+    assert error["error"] == "InvalidArguments"
+    assert error["message"] == f"JSON payload exceeds {MAX_CALL_PAYLOAD_BYTES} bytes"
+
+
+def test_cli_rejects_non_regular_json_file(tmp_path, capsys):
+    assert cli_main([
+        "call", "--db", str(tmp_path / "unused.db"), "--local-dev", "summary",
+        "--json-file", str(tmp_path),
+    ]) == 2
+
+    assert _envelope(capsys) == {
+        "ok": False,
+        "error": "InvalidArguments",
+        "message": "JSON payload path must be a regular file",
+    }
+
+
+def test_cli_json_file_parse_error_does_not_echo_payload(tmp_path, capsys):
+    request = tmp_path / "request.json"
+    request.write_text('{"private-marker":')
+
+    assert cli_main([
+        "call", "--db", str(tmp_path / "unused.db"), "--local-dev", "summary",
+        "--json-file", str(request),
+    ]) == 2
+
+    error = _envelope(capsys)
+    assert error["error"] == "InvalidArguments"
+    assert "private-marker" not in error["message"]
+
+
+@pytest.mark.parametrize("source", ["file", "stdin"])
+def test_cli_rejects_non_utf8_json_without_echoing_content(source, tmp_path, monkeypatch, capsys):
+    args = ["call", "--db", str(tmp_path / "unused.db"), "--local-dev", "summary"]
+    if source == "file":
+        request = tmp_path / "request.json"
+        request.write_bytes(b'{"private-marker":"\xff"}')
+        args.extend(["--json-file", str(request)])
+    else:
+        monkeypatch.setattr("crem_agent.cli.sys.stdin", io.StringIO("\udcff"))
+        args.extend(["--json-file", "-"])
+
+    assert cli_main(args) == 2
+    error = _envelope(capsys)
+    assert error["error"] == "InvalidArguments"
+    assert error["message"] in {"JSON payload must be UTF-8", "JSON payload file must be UTF-8"}
+    assert "private-marker" not in error["message"]
 
 
 @pytest.mark.parametrize(

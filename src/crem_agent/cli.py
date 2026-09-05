@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -19,11 +20,67 @@ from .service import AgentService, initialize_run
 from .tool_api import dispatch_tool
 
 
-def _payload(value: str | None) -> dict:
+MAX_CALL_PAYLOAD_BYTES = 1024 * 1024
+
+
+def _bounded_payload_text(text: str) -> str:
     try:
-        text = value if value is not None else sys.stdin.read()
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise CLIError("InvalidArguments", "JSON payload must be UTF-8") from exc
+    if size > MAX_CALL_PAYLOAD_BYTES:
+        raise CLIError(
+            "InvalidArguments",
+            f"JSON payload exceeds {MAX_CALL_PAYLOAD_BYTES} bytes",
+        )
+    return text
+
+
+def _stdin_payload() -> str:
+    try:
+        return _bounded_payload_text(sys.stdin.read(MAX_CALL_PAYLOAD_BYTES + 1))
     except OSError as exc:
         raise translate_filesystem_error(exc) from exc
+
+
+def _file_payload(path_text: str) -> str:
+    path = Path(path_text)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    descriptor = None
+    try:
+        descriptor = os.open(path, flags)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise CLIError("InvalidArguments", "JSON payload path must be a regular file")
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = None  # fdopen now owns the descriptor.
+            content = stream.read(MAX_CALL_PAYLOAD_BYTES + 1)
+    except OSError as exc:
+        raise translate_filesystem_error(exc) from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if len(content) > MAX_CALL_PAYLOAD_BYTES:
+        raise CLIError(
+            "InvalidArguments",
+            f"JSON payload exceeds {MAX_CALL_PAYLOAD_BYTES} bytes",
+        )
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CLIError("InvalidArguments", "JSON payload file must be UTF-8") from exc
+
+
+def _payload(value: str | None, json_file: str | None = None) -> dict:
+    if value is not None:
+        text = _bounded_payload_text(value)
+    elif json_file == "-" or json_file is None:
+        text = _stdin_payload()
+    else:
+        text = _file_payload(json_file)
     return parse_json_object(text)
 
 
@@ -159,7 +216,12 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--local-dev", action="store_true",
                       help="acknowledge that --db bypasses the OS trust boundary")
     call.add_argument("tool")
-    call.add_argument("--json", help="JSON object; if omitted, read stdin")
+    payload = call.add_mutually_exclusive_group()
+    payload.add_argument("--json", help="JSON object; if omitted, read stdin")
+    payload.add_argument(
+        "--json-file", metavar="PATH",
+        help="read the JSON object from PATH, or from stdin when PATH is -",
+    )
     return parser
 
 
@@ -296,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_stalled_turns=args.max_stalled_turns,
             ))
         else:
-            payload = _payload(args.json)
+            payload = _payload(args.json, args.json_file)
             if args.run:
                 if args.local_dev:
                     raise CLIError("InvalidArguments", "--local-dev may only be used with --db")

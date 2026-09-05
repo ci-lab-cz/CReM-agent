@@ -284,7 +284,14 @@ deterministic-code modification; authoritative mutations must use the typed CLI.
 > Same-user direct-library/`--local-dev` mode does not enforce the experimental
 > trust boundary and must not be used for production autonomous-agent runs.
 
-`call` accepts its JSON object from stdin when `--json` is omitted. Every response is a compact JSON object with either `ok: true` or a structured error. Expected argument/JSON validation, database, filesystem, and RPC transport failures use `{"ok": false, "error": "<stable category>", "message": "<safe detail>"}`. Unexpected programming defects are not converted by the CLI and remain visible during development.
+`call` accepts its JSON object through `--json`, from a regular UTF-8 file with
+`--json-file PATH`, or from stdin when `--json` is omitted or `--json-file -` is used.
+`--json` and `--json-file` are mutually exclusive, and payloads are limited to 1 MiB.
+Prefer file or stdin input for multiline, long, or quote-sensitive payloads. Every
+response is a compact JSON object with either `ok: true` or a structured error.
+Expected argument/JSON validation, database, filesystem, and RPC transport failures use
+`{"ok": false, "error": "<stable category>", "message": "<safe detail>"}`. Unexpected
+programming defects are not converted by the CLI and remain visible during development.
 
 The interface includes:
 
