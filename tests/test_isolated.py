@@ -674,16 +674,34 @@ def test_provider_usage_is_appended_to_persistent_progress_log(tmp_path):
 
     _report_provider_usage(
         "lta4h-r0", {
-            "provider": "claude", "records": 2, "input_tokens": 13,
+            "provider": "claude", "status": "COMPLETE", "complete": True,
+            "sessions_count": 2, "records": 2, "input_tokens": 13,
             "cache_write_tokens": 16, "cache_read_tokens": 22, "output_tokens": 26,
-            "reasoning_output_tokens": 0,
+            "reasoning_output_tokens": 0, "listed_cost_usd": 1.25,
+            "missing_terminal_sessions": 0, "conflicting_terminal_sessions": 0,
         }, progress_path=progress_path, provider="claude", session_state=session_state,
     )
 
     line = progress_path.read_text().strip()
-    assert "stage=provider-usage usage_scope=run-total usage_records=2" in line
+    assert "stage=provider-usage usage_scope=run-total usage_status=COMPLETE" in line
+    assert "usage_sessions=2 usage_records=2" in line
     assert "tokens_input=13 tokens_cache_write=16 tokens_cache_read=22 tokens_output=26" in line
+    assert "listed_cost_usd=1.250000" in line
     assert "provider=claude session=session-1234" in line
+
+
+def test_incomplete_provider_usage_is_visible_in_progress_log(capsys):
+    _report_provider_usage("lta4h-r0", {
+        "provider": "claude", "status": "INCOMPLETE", "complete": False,
+        "sessions_count": 2, "records": 1, "missing_terminal_sessions": 1,
+        "conflicting_terminal_sessions": 0, "input_tokens": 13,
+        "cache_write_tokens": 16, "cache_read_tokens": 22, "output_tokens": 26,
+        "reasoning_output_tokens": 0, "listed_cost_usd": 1.25,
+    })
+
+    line = capsys.readouterr().out.strip()
+    assert "usage_status=INCOMPLETE usage_sessions=2 usage_records=1" in line
+    assert "missing_terminal_sessions=1" in line
 
 
 def test_completed_progress_queries_seed_state_after_commit(run_db, repo, capsys):

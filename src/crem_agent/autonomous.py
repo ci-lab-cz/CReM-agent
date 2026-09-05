@@ -636,6 +636,29 @@ class AutonomousRunner:
             result["records"] += usage_value(value.get("records"))
             for field in _USAGE_FIELDS:
                 result[field] += usage_value(value.get(field))
+        if any("complete" in value for value in values):
+            result["sessions_count"] = sum(
+                usage_value(value.get("sessions_count")) for value in values
+            )
+            result["missing_terminal_sessions"] = sum(
+                usage_value(value.get("missing_terminal_sessions")) for value in values
+            )
+            result["conflicting_terminal_sessions"] = sum(
+                usage_value(value.get("conflicting_terminal_sessions")) for value in values
+            )
+            result["listed_cost_usd"] = sum(
+                float(value.get("listed_cost_usd", 0))
+                for value in values
+                if isinstance(value.get("listed_cost_usd", 0), (int, float))
+                and not isinstance(value.get("listed_cost_usd", 0), bool)
+            )
+            statuses = {value.get("status") for value in values}
+            result["status"] = (
+                "INCONSISTENT" if "INCONSISTENT" in statuses
+                else "INCOMPLETE" if "INCOMPLETE" in statuses
+                else "COMPLETE"
+            )
+            result["complete"] = result["status"] == "COMPLETE"
         return result
 
     def _with_provider_usage(self, result: dict, state: dict | None = None) -> dict:

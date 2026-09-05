@@ -228,18 +228,23 @@ def test_provider_usage_is_reconstructed_across_terminal_and_retired_sessions(ru
     service = AgentService(run_db)
     service.register_provider_session(SESSION_1, "claude", "test-model")
     service.archive_provider_event(SESSION_1, {
-        "type": "assistant", "request_id": "request-reused-across-sessions",
-        "message": {"role": "assistant", "usage": {
-            "input_tokens": 2, "cache_creation_input_tokens": 3,
-            "cache_read_input_tokens": 5, "output_tokens": 7,
-        }},
-    }, "2026-09-04T10:00:00+00:00")
-    service.archive_provider_event(SESSION_1, {
-        "type": "assistant", "request_id": "request-reused-across-sessions",
+        "type": "assistant", "session_id": SESSION_1,
         "message": {"role": "assistant", "usage": {
             "input_tokens": 200, "cache_creation_input_tokens": 300,
             "cache_read_input_tokens": 500, "output_tokens": 700,
         }},
+    }, "2026-09-04T10:00:00+00:00")
+    service.archive_provider_event(SESSION_1, {
+        "type": "result", "session_id": SESSION_1, "num_turns": 3, "usage": {
+            "input_tokens": 2, "cache_creation_input_tokens": 3,
+            "cache_read_input_tokens": 5, "output_tokens": 7,
+        }, "total_cost_usd": 0.25,
+    }, "2026-09-04T10:00:00+00:00")
+    service.archive_provider_event(SESSION_1, {
+        "type": "result", "session_id": SESSION_1, "num_turns": 3, "usage": {
+            "input_tokens": 2, "cache_creation_input_tokens": 3,
+            "cache_read_input_tokens": 5, "output_tokens": 7,
+        }, "total_cost_usd": 0.25,
     }, "2026-09-04T10:00:00+00:00")
     with connect(run_db) as conn:
         conn.execute(
@@ -249,11 +254,10 @@ def test_provider_usage_is_reconstructed_across_terminal_and_retired_sessions(ru
         )
     service.register_provider_session(SESSION_2, "claude", "test-model")
     service.archive_provider_event(SESSION_2, {
-        "type": "assistant", "request_id": "request-reused-across-sessions",
-        "message": {"role": "assistant", "usage": {
+        "type": "result", "session_id": SESSION_2, "num_turns": 4, "usage": {
             "input_tokens": 13, "cache_creation_input_tokens": 17,
             "cache_read_input_tokens": 19, "output_tokens": 23,
-        }},
+        }, "total_cost_usd": 0.75,
     }, "2026-09-04T10:00:02+00:00")
     with connect(run_db) as conn:
         conn.execute(
@@ -263,9 +267,12 @@ def test_provider_usage_is_reconstructed_across_terminal_and_retired_sessions(ru
         )
 
     assert service.provider_usage() == {
-        "provider": "claude", "records": 2, "input_tokens": 15,
+        "provider": "claude", "status": "COMPLETE", "complete": True,
+        "sessions_count": 2, "records": 2, "missing_terminal_sessions": 0,
+        "conflicting_terminal_sessions": 0, "input_tokens": 15,
         "cache_write_tokens": 20, "cache_read_tokens": 24,
         "output_tokens": 30, "reasoning_output_tokens": 0,
+        "listed_cost_usd": 1.0,
     }
 
 

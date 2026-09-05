@@ -577,9 +577,21 @@ def _report_provider_usage(run_id: str, usage: dict, *, progress_path: Path | No
         f"tokens_cache_read={_format_progress_value(usage.get('cache_read_tokens'))}",
         f"tokens_output={_format_progress_value(usage.get('output_tokens'))}",
     ]
+    if isinstance(usage.get("status"), str):
+        fields.insert(4, f"usage_status={usage['status']}")
+    if isinstance(usage.get("sessions_count"), int):
+        fields.insert(5, f"usage_sessions={usage['sessions_count']}")
     reasoning = usage.get("reasoning_output_tokens")
     if isinstance(reasoning, int) and reasoning:
         fields.append(f"tokens_reasoning_output={reasoning}")
+    if isinstance(usage.get("listed_cost_usd"), (int, float)):
+        fields.append(f"listed_cost_usd={usage['listed_cost_usd']:.6f}")
+    missing = usage.get("missing_terminal_sessions")
+    if isinstance(missing, int) and missing:
+        fields.append(f"missing_terminal_sessions={missing}")
+    conflicting = usage.get("conflicting_terminal_sessions")
+    if isinstance(conflicting, int) and conflicting:
+        fields.append(f"conflicting_terminal_sessions={conflicting}")
     _emit_progress(
         " ".join(fields), progress_path=progress_path, provider=provider,
         session_state=session_state,

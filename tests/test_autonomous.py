@@ -224,35 +224,79 @@ def test_codex_event_log_sanitizes_authentication_material():
     assert safe["candidate_token"] == "scientific-token-is-not-an-auth-field"
 
 
-def test_claude_usage_summary_deduplicates_repeated_request_events(tmp_path):
+def test_claude_usage_summary_uses_one_terminal_result_per_session(tmp_path):
     event_log = tmp_path / "claude-events.jsonl"
     records = [
-        {"event": {"type": "assistant", "request_id": "request-1", "message": {
-            "role": "assistant", "usage": {
-                "input_tokens": 2, "cache_creation_input_tokens": 3,
-                "cache_read_input_tokens": 5, "output_tokens": 7,
-            },
-        }}},
-        {"event": {"type": "assistant", "request_id": "request-1", "message": {
+        {"event": {"type": "assistant", "session_id": "session-1", "request_id": "request-1", "message": {
             "role": "assistant", "usage": {
                 "input_tokens": 200, "cache_creation_input_tokens": 300,
                 "cache_read_input_tokens": 500, "output_tokens": 700,
             },
         }}},
-        {"event": {"type": "assistant", "request_id": "request-2", "message": {
-            "role": "assistant", "usage": {
-                "input_tokens": 11, "cache_creation_input_tokens": 13,
-                "cache_read_input_tokens": 17, "output_tokens": 19,
-            },
-        }}},
+        {"event": {"type": "result", "session_id": "session-1", "num_turns": 3, "usage": {
+            "input_tokens": 2, "cache_creation_input_tokens": 3,
+            "cache_read_input_tokens": 5, "output_tokens": 7,
+        }, "total_cost_usd": 0.25}},
+        # Identical terminal duplicates are counted only once.
+        {"event": {"type": "result", "session_id": "session-1", "num_turns": 3, "usage": {
+            "input_tokens": 2, "cache_creation_input_tokens": 3,
+            "cache_read_input_tokens": 5, "output_tokens": 7,
+        }, "total_cost_usd": 0.25}},
+        {"event": {"type": "result", "session_id": "session-2", "num_turns": 4, "usage": {
+            "input_tokens": 11, "cache_creation": {
+                "ephemeral_1h": {"input_tokens": 13},
+            }, "cache_read_input_tokens": 17, "output_tokens": 19,
+        }, "total_cost_usd": 0.75}},
     ]
     event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
 
     assert summarize_provider_usage(event_log, "claude") == {
-        "provider": "claude", "records": 2, "input_tokens": 13,
+        "provider": "claude", "status": "COMPLETE", "complete": True,
+        "sessions_count": 2, "records": 2, "missing_terminal_sessions": 0,
+        "conflicting_terminal_sessions": 0, "input_tokens": 13,
         "cache_write_tokens": 16, "cache_read_tokens": 22, "output_tokens": 26,
-        "reasoning_output_tokens": 0,
+        "reasoning_output_tokens": 0, "listed_cost_usd": 1.0,
     }
+
+
+def test_claude_usage_summary_reports_missing_and_conflicting_terminal_results(tmp_path):
+    event_log = tmp_path / "claude-events.jsonl"
+    records = [
+        {"event": {"type": "assistant", "session_id": "session-missing", "message": {
+            "role": "assistant", "usage": {"output_tokens": 999},
+        }}},
+        {"event": {"type": "result", "session_id": "session-conflict", "num_turns": 2, "usage": {
+            "input_tokens": 2, "output_tokens": 3,
+        }}},
+        {"event": {"type": "result", "session_id": "session-conflict", "num_turns": 2, "usage": {
+            "input_tokens": 2, "output_tokens": 4,
+        }}},
+    ]
+    event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    usage = summarize_provider_usage(event_log, "claude")
+    assert usage is not None
+    assert usage["status"] == "INCONSISTENT" and usage["complete"] is False
+    assert usage["sessions_count"] == 2 and usage["records"] == 0
+    assert usage["missing_terminal_sessions"] == 1
+    assert usage["conflicting_terminal_sessions"] == 1
+    assert usage["output_tokens"] == 0
+
+
+def test_claude_usage_summary_uses_latest_cumulative_result_after_resume(tmp_path):
+    event_log = tmp_path / "claude-events.jsonl"
+    records = [
+        {"event": {"type": "result", "session_id": "session-resumed", "num_turns": 2,
+                   "usage": {"input_tokens": 3, "output_tokens": 5}}},
+        {"event": {"type": "result", "session_id": "session-resumed", "num_turns": 7,
+                   "usage": {"input_tokens": 11, "output_tokens": 17}}},
+    ]
+    event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    usage = summarize_provider_usage(event_log, "claude")
+    assert usage is not None and usage["complete"] is True
+    assert usage["records"] == 1
+    assert usage["input_tokens"] == 11 and usage["output_tokens"] == 17
 
 
 def test_codex_usage_summary_uses_completed_turns(tmp_path):

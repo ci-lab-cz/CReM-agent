@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -29,36 +30,106 @@ def _claude_cache_creation_tokens(usage: dict) -> int:
     )
 
 
+def _nonnegative_number(value: object) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if value < 0 or not math.isfinite(value):
+        return 0
+    return value
+
+
+def _claude_usage_tuple(event: dict) -> tuple[int, int, int, int, int, int | float]:
+    usage = event["usage"]
+    return (
+        usage_value(usage.get("input_tokens")),
+        _claude_cache_creation_tokens(usage),
+        usage_value(usage.get("cache_read_input_tokens")),
+        usage_value(usage.get("output_tokens")),
+        usage_value(usage.get("reasoning_output_tokens")),
+        _nonnegative_number(event.get("total_cost_usd")),
+    )
+
+
+def _summarize_claude_events(events: list[object]) -> dict | None:
+    observed_sessions: set[str] = set()
+    terminal_usage: dict[
+        str, dict[int, set[tuple[int, int, int, int, int, int | float]]]
+    ] = {}
+    for index, stored in enumerate(events):
+        event = stored.get("event", stored) if isinstance(stored, dict) else None
+        if not isinstance(event, dict):
+            continue
+        archived_session = stored.get("provider_session_id") if isinstance(stored, dict) else None
+        event_session = event.get("session_id")
+        session_id = archived_session if isinstance(archived_session, str) else event_session
+        if isinstance(session_id, str) and session_id:
+            observed_sessions.add(session_id)
+        if event.get("type") != "result" or not isinstance(event.get("usage"), dict):
+            continue
+        # A real Claude terminal result contains a session ID. Keep malformed
+        # terminal records visible as their own incomplete scope rather than
+        # merging unrelated invocations.
+        if not isinstance(session_id, str) or not session_id:
+            session_id = f"__unscoped_terminal_{index}"
+            observed_sessions.add(session_id)
+        num_turns = event.get("num_turns")
+        if isinstance(num_turns, bool) or not isinstance(num_turns, int) or num_turns < 0:
+            # Older/synthetic result records may lack num_turns. Their stream
+            # position is still a stable terminal boundary within this input.
+            num_turns = index
+        terminal_usage.setdefault(session_id, {}).setdefault(num_turns, set()).add(
+            _claude_usage_tuple(event)
+        )
+
+    if not observed_sessions:
+        return None
+
+    conflicting = {
+        session
+        for session, boundaries in terminal_usage.items()
+        if any(len(values) > 1 for values in boundaries.values())
+    }
+    missing = observed_sessions - terminal_usage.keys()
+    valid = {
+        session: next(iter(boundaries[max(boundaries)]))
+        for session, boundaries in terminal_usage.items()
+        if session not in conflicting
+    }
+    totals = {field: 0 for field in USAGE_FIELDS}
+    listed_cost = 0.0
+    for values in valid.values():
+        for field, value in zip(USAGE_FIELDS, values[:5], strict=True):
+            totals[field] += value
+        listed_cost += float(values[5])
+
+    status = "INCONSISTENT" if conflicting else "INCOMPLETE" if missing else "COMPLETE"
+    return {
+        "provider": "claude",
+        "status": status,
+        "complete": status == "COMPLETE",
+        "sessions_count": len(observed_sessions),
+        "records": len(valid),
+        "missing_terminal_sessions": len(missing),
+        "conflicting_terminal_sessions": len(conflicting),
+        **totals,
+        "listed_cost_usd": listed_cost,
+    }
+
+
 def summarize_provider_events(events: Iterable[object], provider: str) -> dict | None:
     """Deduplicate and total provider-reported usage from stored event objects."""
     if provider not in {"claude", "codex"}:
         raise ConfigurationError(f"unsupported autonomous agent provider: {provider}")
+    stored_events = list(events)
+    if provider == "claude":
+        return _summarize_claude_events(stored_events)
     totals = {field: 0 for field in USAGE_FIELDS}
     records = 0
-    seen_requests = set()
-    for stored in events:
+    for stored in stored_events:
         event = stored.get("event", stored) if isinstance(stored, dict) else None
         if not isinstance(event, dict):
             continue
-        if provider == "claude":
-            message = event.get("message")
-            if not isinstance(message, dict) or message.get("role") != "assistant":
-                continue
-            usage = message.get("usage")
-            request_id = event.get("request_id")
-            if not isinstance(usage, dict) or not isinstance(request_id, str) or not request_id:
-                continue
-            scope = stored.get("provider_session_id") if isinstance(stored, dict) else None
-            request_key = (scope, request_id)
-            if request_key in seen_requests:
-                continue
-            seen_requests.add(request_key)
-            totals["input_tokens"] += usage_value(usage.get("input_tokens"))
-            totals["cache_write_tokens"] += _claude_cache_creation_tokens(usage)
-            totals["cache_read_tokens"] += usage_value(usage.get("cache_read_input_tokens"))
-            totals["output_tokens"] += usage_value(usage.get("output_tokens"))
-            records += 1
-        elif event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
             usage = event["usage"]
             totals["input_tokens"] += usage_value(usage.get("input_tokens"))
             totals["cache_write_tokens"] += usage_value(usage.get("cache_write_input_tokens"))
