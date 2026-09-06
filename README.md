@@ -296,8 +296,8 @@ programming defects are not converted by the CLI and remain visible during devel
 The interface includes:
 
 - run/state: `inspect_run_state`, `resume_run`, `start_iteration`, `finish_iteration`, `stop_run`, `summary`;
-- seeds/CReM: `query_seed_fragments`, `select_crem_seeds`, `inspect_crem_db`, `inspect_atoms`, `query_compatible_fragments`, `inspect_fragment`, `apply_crem_operation`, `apply_multistep_path`, `enumerate_stereoisomers`;
-- candidates: `get_candidate_properties`, `filter_candidates`, `deduplicate_candidates`, `record_hypothesis`, `record_rejection`, `record_shortlist`, `submit_for_docking`;
+- seeds/CReM: `query_seed_fragments`, `select_crem_seeds`, `inspect_crem_db`, `inspect_atoms`, `query_compatible_fragments`, `inspect_fragment`, `apply_crem_operation`, `apply_multistep_path`;
+- candidates: `get_candidate_properties`, `filter_candidates`, `deduplicate_candidates`, `record_hypothesis`, `record_rejection`, `reject_candidate_token`, `record_shortlist`, `submit_for_docking`;
 - docking/results: `dock_seeds`, `dock_pending`, `get_docking_results`, `list_best_molecules`, `inspect_molecule`, `inspect_pose`, `get_budget_status`, `get_top100_status`;
 - optional analysis: `inspect_target`, `analyze_interactions`, `record_custom_analysis`, `import_artifact`, `export_readonly_snapshot`;
 - environment audit: `record_service_environment_snapshot` records the pinned deterministic service;
@@ -309,18 +309,15 @@ The interface includes:
 
 `select_crem_seeds` inserts the complete requested seed batch atomically. A selection
 must include the `fragment_id` and `membership_row_id` from a radius-3
-`query_seed_fragments` result. A selection with unassigned stereochemistry may provide
-either an explicit `stereoisomer_smiles` or
-`stereoisomer_policy: "DETERMINISTIC_RANDOM"`. The latter samples reproducibly from the
-complete enumeration using the frozen run seed; the selected isomer and policy are
-stored in the seed record.
+`query_seed_fragments` result. The service assigns exactly one reproducible random
+stereoisomer when a selected or user-supplied seed has unassigned stereochemistry.
 
 Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-user development/tests only. A production search agent receives neither repository access nor an authoritative DB path and must use the socket tools. Candidate insertion remains internal and goes through `AgentService.submit_for_docking`, which enforces server-token replay and provenance validation.
 
 ## Important semantics
 
-- `apply_multistep_path` returns a persisted server candidate token with `status: "ready"`. Repeating the same path returns the same usable token; if it has already been submitted, the result instead has `status: "already_consumed"` and its existing `final_mol_id`. It can extend an earlier unconsumed token through an over-limit transient. `submit_for_docking` accepts each token once, replays the complete CReM path from the persisted primary parent, and rejects any provenance mismatch or reuse.
-- The agent proposes explicit atom sites from `inspect_atoms`, chooses among multiple CReM products, and selects stereochemistry whenever it is unassigned, including at transient path steps. The tool validates these choices but does not silently choose them.
+- `apply_multistep_path` returns a persisted server token for one concrete `candidate_smiles`. Repeating the same path returns the same token and its `ready`, `submitted`, or `rejected` status. A ready token may be extended through an over-limit transient, submitted once, or atomically rejected without consuming docking budget. Submission replays the complete CReM path and every recorded stereo-assignment boundary from the persisted primary parent.
+- The agent proposes explicit atom sites from `inspect_atoms` and chooses among multiple CReM products. At each candidate-token endpoint, the service assigns at most one stereoisomer without materializing the full stereo space; assigned stereochemistry is preserved and transient steps within a single path are not sampled.
 - `query_compatible_fragments` runs in a disposable process under frozen run-level time and address-space limits. Completed calls report elapsed time, rows discovered/returned, truncation, and termination status. A limit breach returns `QUERY_TOO_BROAD` with actionable refinements instead of hanging the service. This guard does not choose fragments and does not make the exhaustive CReM lookup genuinely paginated.
 - The agent may skip compatibility enumeration, inspect the administrator-approved read-only CReM DB from its analysis environment, and propose any `fragment_row_id` from the configured set. `apply_crem_operation` independently validates set membership and exact operation/site/environment compatibility through pinned CReM before generating chemistry.
 - Only the final candidate of a CReM path enters `mols`; transient intermediates are retained in structured action JSON.

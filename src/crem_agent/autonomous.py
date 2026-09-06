@@ -104,8 +104,7 @@ _TOOL_NOTES = {
     "select_crem_seeds": (
         "selections must contain exactly the missing seed count; each item has fragment_id, "
         "membership_row_id from its radius-3 query_seed_fragments result, rationale, "
-        "optional metrics, and either optional stereoisomer_smiles or "
-        "stereoisomer_policy=DETERMINISTIC_RANDOM; the latter is reproducible, not uncontrolled randomness"
+        "and optional metrics; unassigned stereochemistry is sampled automatically"
     ),
     "query_compatible_fragments": (
         "requires an agent-selected replace_ids atom set (and replace_ids_2 for link); parameters are "
@@ -119,14 +118,18 @@ _TOOL_NOTES = {
     ),
     "apply_multistep_path": (
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
-        "agent product/stereo choices; requires event_key and primary_parent_id unless extending candidate_token; "
+        "agent product choices; requires event_key and primary_parent_id unless extending candidate_token; "
         "persisted link steps must use second_source_id for an authoritative molecule listed in source_mol_ids, "
-        "not second_smiles; returns a server candidate token"
+        "not second_smiles; returns a server token for one automatically stereo-assigned candidate"
     ),
     "record_hypothesis": "references is a JSON value/list describing evidence; returns hypothesis_id",
     "record_rejection": (
         "reason must be DUPLICATE, PHYSICOCHEM_FILTER, INVALID_STRUCTURE, CREM_OPERATION_FAILED, "
         "NO_COMPATIBLE_FRAGMENT, NOT_SELECTED, or OTHER"
+    ),
+    "reject_candidate_token": (
+        "atomically rejects a READY candidate token; rejected tokens cannot be submitted or extended and do not "
+        "consume docking budget"
     ),
     "conclude_hypothesis": (
         "status must be SUPPORTED, REFUTED, INCONCLUSIVE, or ABANDONED; conclusion closes/updates one previously "
@@ -146,8 +149,8 @@ _TOOL_NOTES = {
         "smiles is exactly one SMILES string; call once per molecule, never pass a list"
     ),
     "submit_for_docking": (
-        "consumes one server candidate_token after deterministic replay; stereoisomer_smiles is required when "
-        "the final CReM product has unassigned stereochemistry"
+        "submits the concrete automatically stereo-assigned molecule bound to one READY server candidate_token "
+        "after deterministic replay"
     ),
     "dock_seeds": "terminally docks only iteration-0 seed rows with the frozen protocol",
     "dock_pending": (
@@ -313,7 +316,7 @@ Identifier and request discipline:
   parent/site/operation; these do not consume docking budget and are not terminal.
 
 You independently decide parents, atom sites, CReM operations, compatible fragments,
-radii 3--5, operation parameters, multi-step paths, stereoisomers, candidate ranking,
+radii 3--5, operation parameters, multi-step paths, candidate ranking,
 batch composition, exploration/exploitation, target/pose/ProLIF analyses, hypotheses,
 and when evidence warrants stopping. The infrastructure must not make those choices.
 
@@ -330,6 +333,12 @@ You may:
 Every proposed fragment is finally validated by pinned CReM for the configured set and
 exact environment/site. Every docking candidate must use a server candidate token and
 is replayed and filtered by the deterministic service.
+
+Candidate-token creation automatically assigns exactly one reproducible stereoisomer
+when the endpoint contains unassigned stereochemistry. Treat the returned
+`candidate_smiles` as the concrete molecule: submit it, extend it with another CReM
+path, or call `reject_candidate_token` when it is not worth docking. Do not attempt to
+enumerate or override stereochemistry.
 
 Never directly write or replace the authoritative run database, service files,
 archived inputs, docking protocol, docking script, receptor, protonation setup, or

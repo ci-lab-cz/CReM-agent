@@ -50,6 +50,7 @@ _PROGRESS_TASKS = {
     "apply_multistep_path": "generate multistep candidate",
     "record_shortlist": "record shortlist",
     "submit_for_docking": "submit candidate",
+    "reject_candidate_token": "reject candidate",
     "dock_pending": "dock candidate batch",
     "analyze_interactions": "analyze interactions",
     "record_custom_analysis": "record analysis",
