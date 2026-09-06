@@ -160,8 +160,8 @@ def test_repository_rejects_candidate_data_not_authorized_by_token(repo, altered
             candidate_token=token, **values,
         )
     with connect(repo.path, readonly=True) as conn:
-        row = conn.execute("SELECT consumed_at FROM agent_candidate_tokens WHERE token=?", (token,)).fetchone()
-        assert row[0] is None
+        row = conn.execute("SELECT status FROM agent_candidate_tokens WHERE token=?", (token,)).fetchone()
+        assert row[0] == "READY"
         assert conn.execute("SELECT COUNT(*) FROM mols WHERE iteration=1").fetchone()[0] == 0
 
 
@@ -174,13 +174,13 @@ def test_repository_rejects_unknown_and_consumed_candidate_tokens(repo):
         final_smiles="CCCO", path=path, rationale="authorized",
         expected_effect="test", deterministic_seed=5,
     )
-    with pytest.raises(StateError, match="valid unconsumed server token"):
+    with pytest.raises(StateError, match="valid READY server token"):
         repo._insert_candidate_action(candidate_token="not-a-token", **arguments)
 
     token = issue_candidate_token(repo, parent="seed-01", source_mol_ids=["seed-01"],
                                   path=path, final_smiles="CCCO")
     repo._insert_candidate_action(candidate_token=token, **arguments)
-    with pytest.raises(StateError, match="valid unconsumed server token"):
+    with pytest.raises(StateError, match="valid READY server token"):
         repo._insert_candidate_action(candidate_token=token, **arguments)
 
 
@@ -190,11 +190,27 @@ def test_repository_rejects_token_with_internally_inconsistent_final_product(rep
     path = [{"operation": "grow", "radius": 3, "product_smiles": "CCCO"}]
     token = issue_candidate_token(repo, parent="seed-01", source_mol_ids=["seed-01"],
                                   path=path, final_smiles="CCCN")
-    with pytest.raises(StateError, match="path and final transient molecule disagree"):
+    with pytest.raises(StateError, match="path and assigned molecule disagree"):
         repo._insert_candidate_action(
             iteration=1, hypothesis_id=None, primary_parent_id="seed-01", source_mol_ids=["seed-01"],
             final_smiles="CCCN", path=path, rationale="malformed token",
             expected_effect="none", deterministic_seed=6, candidate_token=token,
+        )
+
+
+def test_repository_never_submits_unassigned_stereochemistry(repo):
+    add_seed(repo); repo.start_iteration()
+    path = [{"operation": "grow", "radius": 3, "product_smiles": "CC(F)Cl"}]
+    token = issue_candidate_token(
+        repo, parent="seed-01", source_mol_ids=["seed-01"], path=path,
+        final_smiles="CC(F)Cl",
+    )
+    with pytest.raises(StateError, match="unassigned stereochemistry"):
+        repo._insert_candidate_action(
+            iteration=1, hypothesis_id=None, primary_parent_id="seed-01",
+            source_mol_ids=["seed-01"], final_smiles="CC(F)Cl", path=path,
+            rationale="invalid", expected_effect="none", deterministic_seed=1,
+            candidate_token=token,
         )
 
 
@@ -213,8 +229,8 @@ def test_repository_cannot_use_token_to_bypass_final_filter(repo):
         )
     with connect(repo.path, readonly=True) as conn:
         assert conn.execute(
-            "SELECT consumed_at FROM agent_candidate_tokens WHERE token=?", (token,)
-        ).fetchone()[0] is None
+            "SELECT status FROM agent_candidate_tokens WHERE token=?", (token,)
+        ).fetchone()[0] == "READY"
 
 
 def test_batch_shrinks_near_budget(repo):

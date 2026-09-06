@@ -32,9 +32,9 @@ def test_submission_requires_server_token_and_replays_crem(run_db, repo, monkeyp
         {"operation": "grow", "radius": 3, "fragment_row_id": 1}
     ])
     with connect(run_db) as conn:
-        conn.execute("UPDATE agent_candidate_tokens SET final_transient_smiles='CCN' WHERE token=?",
+        conn.execute("UPDATE agent_candidate_tokens SET candidate_smiles='CCN' WHERE token=?",
                      (applied["candidate_token"],))
-    with pytest.raises(StateError, match="provenance replay"):
+    with pytest.raises(StateError, match="assigned molecule disagree"):
         service.submit_for_docking(iteration=1, hypothesis_id=None,
                                    candidate_token=applied["candidate_token"], rationale="x",
                                    expected_effect="y")
@@ -55,10 +55,10 @@ def test_service_submission_consumes_token_and_persists_replayed_path(run_db, re
     assert json.loads(item["action"]["transformation_path_json"]) == applied["path"]
     with connect(run_db, readonly=True) as conn:
         token = conn.execute(
-            "SELECT consumed_at,final_mol_id FROM agent_candidate_tokens WHERE token=?",
+            "SELECT status,final_mol_id FROM agent_candidate_tokens WHERE token=?",
             (applied["candidate_token"],),
         ).fetchone()
-    assert token[0] is not None and token[1] == mol_id
+    assert token[0] == "SUBMITTED" and token[1] == mol_id
 
 
 def test_repeated_path_before_consumption_returns_same_ready_token(run_db, repo, monkeypatch):
@@ -89,6 +89,26 @@ def test_repeated_path_before_consumption_returns_same_ready_token(run_db, repo,
     assert tuple(counts) == (3, 3, 1)
 
 
+def test_same_candidate_path_in_different_iterations_gets_distinct_tokens(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    request = {
+        "primary_parent_id": "seed-01",
+        "steps": [{"operation": "grow", "radius": 3, "fragment_row_id": 1}],
+    }
+    first = service.apply_path(**request)
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_iterations SET status='COMPLETE' WHERE iteration_id=1")
+    repo.start_iteration()
+    second = service.apply_path(**request)
+    assert first["candidate_token"] != second["candidate_token"]
+    with connect(run_db, readonly=True) as conn:
+        assert dict(conn.execute(
+            "SELECT iteration_id,COUNT(*) FROM agent_candidate_tokens GROUP BY iteration_id"
+        )) == {1: 1, 2: 1}
+
+
 def test_candidate_token_and_generation_event_are_atomic(run_db, repo, monkeypatch):
     add_seed(repo)
     repo.start_iteration()
@@ -110,6 +130,24 @@ def test_candidate_token_and_generation_event_are_atomic(run_db, repo, monkeypat
         assert conn.execute("SELECT COUNT(*) FROM agent_generation_events").fetchone()[0] == 0
 
 
+def test_stereoisomer_sampling_failure_creates_no_token_or_budget_use(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    monkeypatch.setattr(
+        service, "_sample_stereoisomer",
+        lambda _smiles: (_ for _ in ()).throw(ChemistryError("sampling failed")),
+    )
+    with pytest.raises(ChemistryError, match="sampling failed"):
+        service.apply_path(primary_parent_id="seed-01", steps=[
+            {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+        ])
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_candidate_tokens").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_generation_events").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL").fetchone()[0] == 0
+
+
 def test_repeated_path_after_consumption_returns_existing_molecule(run_db, repo, monkeypatch):
     add_seed(repo)
     repo.start_iteration()
@@ -127,10 +165,10 @@ def test_repeated_path_after_consumption_returns_existing_molecule(run_db, repo,
 
     repeated = service.apply_path(**arguments)
 
-    assert repeated["status"] == "already_consumed"
+    assert repeated["status"] == "submitted"
     assert repeated["candidate_token"] == applied["candidate_token"]
     assert repeated["final_mol_id"] == mol_id
-    with pytest.raises(StateError, match="already-consumed"):
+    with pytest.raises(StateError, match="non-ready"):
         service.submit_for_docking(
             iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
             rationale="duplicate", expected_effect="none",
@@ -160,7 +198,7 @@ def test_consumed_token_retry_survives_docking_failure_and_restart(run_db, repo,
     monkeypatch.setattr(resumed.crem, "apply_path", _fake_path)
     repeated = resumed.apply_path(**arguments)
 
-    assert repeated["status"] == "already_consumed"
+    assert repeated["status"] == "submitted"
     assert repeated["final_mol_id"] == mol_id
     assert repo.molecule(mol_id)["molecule"]["docking_status"] == "FAILED"
     with connect(run_db, readonly=True) as conn:
@@ -168,7 +206,7 @@ def test_consumed_token_retry_survives_docking_failure_and_restart(run_db, repo,
         assert conn.execute("SELECT COUNT(*) FROM agent_actions").fetchone()[0] == 1
 
 
-def test_service_requires_agent_selected_stereoisomer_when_ambiguous(run_db, repo, monkeypatch):
+def test_service_assigns_one_stereoisomer_when_candidate_is_created(run_db, repo, monkeypatch):
     add_seed(repo); repo.start_iteration()
     service = AgentService(run_db)
 
@@ -182,16 +220,82 @@ def test_service_requires_agent_selected_stereoisomer_when_ambiguous(run_db, rep
     applied = service.apply_path(primary_parent_id="seed-01", steps=[
         {"operation": "grow", "radius": 3, "fragment_row_id": 1}
     ])
-    with pytest.raises(ChemistryError, match="agent-selected"):
-        service.submit_for_docking(iteration=1, hypothesis_id=None,
-                                   candidate_token=applied["candidate_token"], rationale="stereo",
-                                   expected_effect="test")
-    selected = applied["stereoisomers"]["stereoisomers"][0]
+    selected = applied["candidate_smiles"]
+    assert "@" in selected
+    assert "stereoisomers" not in applied
     mol_id = service.submit_for_docking(
         iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
-        rationale="stereo", expected_effect="test", stereoisomer_smiles=selected,
+        rationale="stereo", expected_effect="test",
     )
     assert repo.molecule(mol_id)["molecule"]["smi"] == selected
+
+
+def test_reject_candidate_token_is_atomic_idempotent_and_terminal(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    applied = service.apply_path(primary_parent_id="seed-01", steps=[
+        {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+    ])
+    arguments = {
+        "candidate_token": applied["candidate_token"], "reason": "NOT_SELECTED",
+        "details": {"decision": "lower priority"}, "event_key": "reject-1",
+    }
+    first = service.reject_candidate_token(**arguments)
+    repeated = service.reject_candidate_token(**arguments)
+    assert first == repeated
+    with pytest.raises(StateError, match="non-ready"):
+        service.submit_for_docking(
+            iteration=1, hypothesis_id=None, candidate_token=applied["candidate_token"],
+            rationale="late", expected_effect="none",
+        )
+    with pytest.raises(StateError, match="non-ready"):
+        service.apply_path(candidate_token=applied["candidate_token"], steps=[
+            {"operation": "mutate", "radius": 3, "fragment_row_id": 2}
+        ])
+    with connect(run_db, readonly=True) as conn:
+        token = conn.execute(
+            "SELECT status,rejection_id,final_mol_id FROM agent_candidate_tokens WHERE token=?",
+            (applied["candidate_token"],),
+        ).fetchone()
+        assert tuple(token) == ("REJECTED", first["rejection_id"], None)
+        assert conn.execute("SELECT COUNT(*) FROM agent_rejections").fetchone()[0] == 1
+
+
+def test_rejected_candidate_token_rejects_conflicting_retry(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    token = service.apply_path(primary_parent_id="seed-01", steps=[
+        {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+    ])["candidate_token"]
+    service.reject_candidate_token(
+        candidate_token=token, reason="NOT_SELECTED", details={"why": "first"}, event_key="r1"
+    )
+    with pytest.raises(StateError, match="different details"):
+        service.reject_candidate_token(
+            candidate_token=token, reason="NOT_SELECTED", details={"why": "changed"}, event_key="r1"
+        )
+
+
+def test_token_rejection_does_not_collide_with_generic_rejection(run_db, repo, monkeypatch):
+    add_seed(repo); repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    token = service.apply_path(primary_parent_id="seed-01", steps=[
+        {"operation": "grow", "radius": 3, "fragment_row_id": 1}
+    ])["candidate_token"]
+    repo.record_rejection_event(
+        1, "NOT_SELECTED", {"kind": "advisory"}, candidate_token=token
+    )
+    rejected = service.reject_candidate_token(
+        candidate_token=token, reason="NOT_SELECTED", details={"kind": "terminal"}
+    )
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_rejections").fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT rejection_id FROM agent_candidate_tokens WHERE token=?", (token,)
+        ).fetchone()[0] == rejected["rejection_id"]
 
 
 def test_service_allows_filtered_transient_and_later_token_extension(run_db, repo, monkeypatch):
@@ -214,7 +318,7 @@ def test_service_allows_filtered_transient_and_later_token_extension(run_db, rep
     second = service.apply_path(candidate_token=first["candidate_token"], steps=[
         {"operation": "mutate", "radius": 3, "fragment_row_id": 2}
     ], event_key="final-step")
-    assert second["eligible_for_docking"] and second["final_smiles"] == "CCN"
+    assert second["eligible_for_docking"] and second["candidate_smiles"] == "CCN"
     assert second["executed_transformation_steps"] == 1
     with connect(run_db, readonly=True) as conn:
         counts = conn.execute(
@@ -422,7 +526,7 @@ def test_seed_selection_rolls_back_when_late_insert_fails(run_db, monkeypatch):
         assert conn.execute("SELECT COUNT(*) FROM agent_seed_selection").fetchone()[0] == 0
 
 
-def test_seed_selection_can_choose_and_record_deterministic_random_stereo(run_db, monkeypatch):
+def test_seed_selection_automatically_assigns_stereo(run_db, monkeypatch):
     service = AgentService(run_db)
     smiles = ["CC(F)Cl", "C", "CC", "CCC", "CO", "CN", "CCl", "CBr", "CS", "N"]
 
@@ -430,8 +534,7 @@ def test_seed_selection_can_choose_and_record_deterministic_random_stereo(run_db
         return {"capped_smiles": smiles[fragment_id - 1], "core_smi": "[*:1]C"}
 
     monkeypatch.setattr(service.crem, "seed_fragment", seed_fragment)
-    selections = [{"fragment_id": 1, "membership_row_id": 1, "rationale": "sample stereo",
-                   "stereoisomer_policy": "DETERMINISTIC_RANDOM"}]
+    selections = [{"fragment_id": 1, "membership_row_id": 1, "rationale": "sample stereo"}]
     selections.extend({"fragment_id": i, "membership_row_id": i, "rationale": "achiral"}
                       for i in range(2, 11))
     assert len(service.select_crem_seeds(selections)) == 10
@@ -441,12 +544,10 @@ def test_seed_selection_can_choose_and_record_deterministic_random_stereo(run_db
             "WHERE m.id='seed-01'"
         ).fetchone()
     assert "@" in row["smi"]
-    record = json.loads(row["metrics_json"])["stereoisomer_selection"]
-    assert record["policy"] == "DETERMINISTIC_RANDOM"
-    assert record["enumerated_count"] == 2
+    assert "stereoisomer_selection" not in json.loads(row["metrics_json"])
 
 
-def test_seed_selection_rejects_explicit_and_random_stereo_together(run_db, monkeypatch):
+def test_seed_selection_rejects_removed_stereo_controls(run_db, monkeypatch):
     service = AgentService(run_db)
     monkeypatch.setattr(service.crem, "seed_fragment", lambda fragment_id, membership_row_id: {
         "capped_smiles": "CC(F)Cl", "core_smi": "[*:1]C",
@@ -457,10 +558,19 @@ def test_seed_selection_rejects_explicit_and_random_stereo_together(run_db, monk
         "stereoisomer_policy": "DETERMINISTIC_RANDOM",
         "stereoisomer_smiles": "C[C@H](F)Cl",
     })
-    with pytest.raises(ConfigurationError, match="not both"):
+    with pytest.raises(ConfigurationError, match="assigned automatically"):
         service.select_crem_seeds(selections)
     with connect(run_db, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM mols").fetchone()[0] == 0
+
+
+def test_user_seed_with_unassigned_stereo_is_automatically_sampled(run_db, tmp_path):
+    seed_file = tmp_path / "seed.smi"
+    seed_file.write_text("CC(F)Cl\n")
+    mol_ids = AgentService(run_db).add_user_seeds(seed_file)
+    assert len(mol_ids) == 1
+    with connect(run_db, readonly=True) as conn:
+        assert "@" in conn.execute("SELECT smi FROM mols WHERE id=?", (mol_ids[0],)).fetchone()[0]
 
 
 def test_completed_iteration_rejects_new_logs(run_db, repo):

@@ -18,8 +18,7 @@ from typing import Any
 from rdkit import Chem
 
 from .chemistry import (canonical_smiles, filter_reasons, mol_from_smiles, properties,
-                        select_deterministic_random_stereoisomer, select_stereoisomer,
-                        stereoisomers, validate_final)
+                        sample_stereoisomer, validate_final)
 from .analysis import analyze_interactions as calculate_interactions
 from .config import RunConfig
 from .crem_adapter import CReMDatabase
@@ -42,6 +41,8 @@ from .util import (acquire_initialization_lock, canonical_json,
 _DOCKING_DEPENDENCIES = ("rdkit", "easydock", "meeko", "vina", "gemmi")
 _RUN_DEPENDENCIES = ("crem", *_DOCKING_DEPENDENCIES, "prolif", "MDAnalysis")
 _HANDOFF_SCHEMA_VERSION = 1
+_STEREOISOMER_POLICY = "SINGLE_DETERMINISTIC_RANDOM"
+_STEREOISOMER_SEED_VERSION = 1
 _HANDOFF_MAX_BYTES = 64 * 1024
 _HANDOFF_TEXT_LIMIT = 512
 _HANDOFF_STATE_SECTION_MAX_BYTES = 8 * 1024
@@ -360,7 +361,13 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
              config.radius_max, config.n_seeds, config.max_successful_dockings, config.max_dock_batch, config.top_n,
              config.min_top_scaffolds, config.max_ringless_fraction, config.store_shortlist, config.ncpu,
              config.session_rollover_every,
-             canonical_json(_serializable_config(config, run_root, published_output))),
+             canonical_json({
+                 **_serializable_config(config, run_root, published_output),
+                 "stereoisomer_assignment": {
+                     "policy": _STEREOISOMER_POLICY,
+                     "seed_derivation_version": _STEREOISOMER_SEED_VERSION,
+                 },
+             })),
         )
         _initialization_stage("after_metadata")
         conn.execute("INSERT OR REPLACE INTO setup(key,content) VALUES ('args',?)", (canonical_json({"protonation": protonation["program"]}),))
@@ -1527,7 +1534,7 @@ class AgentService:
         unique = []
         seen = set()
         for smi, source in candidates:
-            can, props = validate_final(select_stereoisomer(smi), self._limits())
+            can, props = validate_final(self._sample_stereoisomer(smi), self._limits())
             if can not in seen:
                 seen.add(can)
                 unique.append((can, props, source))
@@ -1562,32 +1569,15 @@ class AgentService:
                     "each seed selection requires integer fragment_id and membership_row_id"
                 ) from exc
             fragment = self.crem.seed_fragment(fragment_id, membership_row_id)
-            policy = selection.get("stereoisomer_policy")
-            explicit = selection.get("stereoisomer_smiles")
-            if policy not in (None, "DETERMINISTIC_RANDOM"):
+            unknown = {"stereoisomer_policy", "stereoisomer_smiles"} & set(selection)
+            if unknown:
                 raise ConfigurationError(
-                    "stereoisomer_policy must be DETERMINISTIC_RANDOM when supplied"
+                    "seed stereochemistry is assigned automatically; remove "
+                    f"{sorted(unknown)}"
                 )
-            if policy is not None and explicit is not None:
-                raise ConfigurationError(
-                    "provide stereoisomer_smiles or stereoisomer_policy, not both"
-                )
-            stereo_record = None
-            if policy == "DETERMINISTIC_RANDOM":
-                stereo_seed = stable_child_seed(
-                    self.metadata["random_seed"], "seed-stereoisomer", fragment_id
-                )
-                selected, stereo_record = select_deterministic_random_stereoisomer(
-                    fragment["capped_smiles"], stereo_seed
-                )
-            else:
-                selected = select_stereoisomer(fragment["capped_smiles"], explicit)
-                if explicit is not None:
-                    stereo_record = {"policy": "EXPLICIT", "selected_smiles": selected}
+            selected = self._sample_stereoisomer(fragment["capped_smiles"])
             smi, props = validate_final(selected, self._limits())
             metrics = dict(selection.get("metrics", {}))
-            if stereo_record is not None:
-                metrics["stereoisomer_selection"] = stereo_record
             prepared.append({
                 "smiles": smi, "props": props, "provenance": "AGENT_CREM_SELECTION",
                 "rationale": selection["rationale"], "metrics": metrics,
@@ -1596,6 +1586,49 @@ class AgentService:
                 "fragment_set": self.metadata["crem_set"],
             })
         return self.repo.insert_seed_batch(prepared, expected_existing_count=current)
+
+    def _sample_stereoisomer(self, smiles: str) -> str:
+        partial = canonical_smiles(smiles)
+        seed = stable_child_seed(
+            self.metadata["random_seed"], "stereoisomer",
+            _STEREOISOMER_SEED_VERSION, partial,
+        )
+        return sample_stereoisomer(partial, seed)
+
+    def _replay_candidate_path(
+        self, initial_smiles: str, steps: list[dict], expected_path: list[dict],
+        source_smis: dict[str, str],
+    ) -> list[dict]:
+        if len(steps) != len(expected_path):
+            raise StateError("candidate token step/path length mismatch")
+        current = canonical_smiles(initial_smiles)
+        seen = {current}
+        replayed = []
+        for index, (step, expected) in enumerate(zip(steps, expected_path), 1):
+            actual = self.crem.apply_path(current, [step], source_smis)[0]
+            actual_raw = canonical_smiles(actual.get("crem_product_smiles", actual["product_smiles"]))
+            expected_raw = canonical_smiles(
+                expected.get("crem_product_smiles", expected["product_smiles"])
+            )
+            if actual_raw != expected_raw:
+                raise StateError(
+                    f"candidate token failed deterministic CReM provenance replay at step {index}"
+                )
+            expected_product = canonical_smiles(expected["product_smiles"])
+            is_endpoint = index == len(expected_path)
+            if ((is_endpoint or expected_product != expected_raw)
+                    and self._sample_stereoisomer(actual_raw) != expected_product):
+                raise StateError(
+                    f"candidate token failed deterministic stereoisomer replay at step {index}"
+                )
+            actual["crem_product_smiles"] = actual_raw
+            actual["product_smiles"] = expected_product
+            if expected_product in seen:
+                raise ChemistryError(f"transient path cycle detected at step {index}")
+            seen.add(expected_product)
+            replayed.append(actual)
+            current = expected_product
+        return replayed
 
     def start_iteration(self, observation: str | None = None) -> dict:
         self.require_active_run()
@@ -1772,21 +1805,25 @@ class AgentService:
         if candidate_token:
             with connect(self.db_path, readonly=True) as conn:
                 token_row = conn.execute(
-                    "SELECT * FROM agent_candidate_tokens WHERE token=? AND consumed_at IS NULL", (candidate_token,)
+                    "SELECT * FROM agent_candidate_tokens WHERE token=? AND status='READY'", (candidate_token,)
                 ).fetchone()
             if token_row is None:
-                raise StateError("unknown or already-consumed candidate token")
+                raise StateError("unknown or non-ready candidate token")
             token_row = dict(token_row)
+            if int(token_row["iteration_id"]) != iteration:
+                raise StateError("candidate token does not belong to the open iteration")
             if primary_parent_id is not None and primary_parent_id != token_row["primary_parent_mol_id"]:
                 raise StateError("candidate token primary parent mismatch")
             primary_parent_id = token_row["primary_parent_mol_id"]
             prior_steps = json.loads(token_row["requested_steps_json"])
-            initial_smiles = token_row["final_transient_smiles"]
+            prior_path = json.loads(token_row["replayed_path_json"])
+            initial_smiles = token_row["candidate_smiles"]
             inherited_sources = json.loads(token_row["source_mol_ids_json"])
         else:
             if primary_parent_id is None:
                 raise ConfigurationError("primary_parent_id is required when no candidate_token is supplied")
             initial_smiles = None
+            prior_path = []
             inherited_sources = []
         complete_steps = prior_steps + steps
         if maximum is not None and len(complete_steps) > maximum:
@@ -1805,17 +1842,21 @@ class AgentService:
                     raise ConfigurationError(f"link step {index} must name a persisted source in source_mol_ids")
         source_smis = {x: self.repo.molecule(x)["molecule"]["smi"] for x in source_ids}
         extension = self.crem.apply_path(initial_smiles or parent["smi"], steps, source_smis)
-        final_smi = canonical_smiles(extension[-1]["product_smiles"])
+        raw_final = canonical_smiles(extension[-1]["product_smiles"])
+        final_smi = self._sample_stereoisomer(raw_final)
+        extension[-1]["crem_product_smiles"] = raw_final
+        extension[-1]["product_smiles"] = final_smi
         props = properties(final_smi)
         reasons = filter_reasons(props, self._limits())
-        # Store agent requests, not enriched products, then replay from the original parent on submission.
-        complete_path = self.crem.apply_path(parent["smi"], complete_steps, source_smis)
-        if canonical_smiles(complete_path[-1]["product_smiles"]) != final_smi:
-            raise StateError("candidate extension does not replay to the same molecule from its primary parent")
-        token_payload = canonical_json({"parent": primary_parent_id, "sources": source_ids,
+        complete_path = prior_path + extension
+        complete_path = self._replay_candidate_path(
+            parent["smi"], complete_steps, complete_path, source_smis
+        )
+        token_payload = canonical_json({"iteration": iteration, "parent": primary_parent_id, "sources": source_ids,
                                         "steps": complete_steps, "path": complete_path})
         token = hashlib.sha256(token_payload.encode()).hexdigest()
         token_values = (
+            iteration,
             primary_parent_id,
             canonical_json(source_ids),
             canonical_json(complete_steps),
@@ -1824,32 +1865,32 @@ class AgentService:
         )
         returned = sum(x.get("enumerated_products", 0) for x in extension)
         result_payload = {
-            "candidate_token": token, "final_smiles": final_smi, "properties": props.to_dict(),
+            "candidate_token": token, "candidate_smiles": final_smi, "properties": props.to_dict(),
             "filter_reasons": reasons, "eligible_for_docking": not reasons, "path": complete_path,
-            "stereoisomers": stereoisomers(final_smi), "source_mol_ids": source_ids,
+            "source_mol_ids": source_ids,
             "executed_transformation_steps": len(steps), "enumerated_products": returned,
         }
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
             conn.execute(
-                """INSERT INTO agent_candidate_tokens(token,primary_parent_mol_id,source_mol_ids_json,
-                   requested_steps_json,replayed_path_json,final_transient_smiles,created_at)
-                   VALUES (?,?,?,?,?,?,?) ON CONFLICT(token) DO NOTHING""",
+                """INSERT INTO agent_candidate_tokens(token,iteration_id,primary_parent_mol_id,source_mol_ids_json,
+                   requested_steps_json,replayed_path_json,candidate_smiles,created_at)
+                   VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(token) DO NOTHING""",
                 (token, *token_values, utcnow()),
             )
             token_row = conn.execute(
-                """SELECT primary_parent_mol_id,source_mol_ids_json,requested_steps_json,
-                          replayed_path_json,final_transient_smiles,consumed_at,final_mol_id
+                """SELECT iteration_id,primary_parent_mol_id,source_mol_ids_json,requested_steps_json,
+                          replayed_path_json,candidate_smiles,status,final_mol_id
                    FROM agent_candidate_tokens WHERE token=?""",
                 (token,),
             ).fetchone()
-            if token_row is None or tuple(token_row[:5]) != token_values:
+            if token_row is None or tuple(token_row[:6]) != token_values:
                 raise StateError("candidate token conflicts with different persisted provenance")
-            consumed_at = token_row["consumed_at"]
+            token_status = token_row["status"]
             final_mol_id = token_row["final_mol_id"]
-            if consumed_at is not None and final_mol_id is None:
-                raise StateError("consumed candidate token has no final molecule")
+            if token_status == "SUBMITTED" and final_mol_id is None:
+                raise StateError("submitted candidate token has no final molecule")
             inserted = self._record_generation_event(
                 conn, identity=identity, iteration=iteration, scope=scope,
                 tool="apply_multistep_path", candidate_token=token,
@@ -1858,32 +1899,33 @@ class AgentService:
                 truncated=None, next_offset=None, result_payload=result_payload,
             )
         return {
-            "status": "already_consumed" if consumed_at is not None else "ready",
+            "status": token_status.lower(),
             "final_mol_id": final_mol_id, **result_payload,
             "generation_event": self._generation_metadata(identity, iteration, scope, inserted),
         }
 
     def submit_for_docking(self, *, iteration: int, hypothesis_id: int | None, candidate_token: str,
                            rationale: str, expected_effect: str,
-                           stereoisomer_smiles: str | None = None,
                            event_key: str | None = None) -> str:
         self.require_active_run()
         with connect(self.db_path, readonly=True) as conn:
-            row = conn.execute("SELECT * FROM agent_candidate_tokens WHERE token=? AND consumed_at IS NULL",
+            row = conn.execute("SELECT * FROM agent_candidate_tokens WHERE token=? AND status='READY'",
                                (candidate_token,)).fetchone()
         if row is None:
-            raise StateError("unknown or already-consumed candidate token")
+            raise StateError("unknown or non-ready candidate token")
         row = dict(row)
+        if int(row["iteration_id"]) != iteration:
+            raise StateError("candidate token iteration mismatch")
         primary_parent_id = row["primary_parent_mol_id"]
         source_mol_ids = json.loads(row["source_mol_ids_json"])
         steps = json.loads(row["requested_steps_json"])
         parent = self.repo.molecule(primary_parent_id)["molecule"]
         source_smis = {x: self.repo.molecule(x)["molecule"]["smi"] for x in source_mol_ids}
-        path = self.crem.apply_path(parent["smi"], steps, source_smis)
-        replayed = canonical_smiles(path[-1]["product_smiles"])
-        if replayed != row["final_transient_smiles"]:
-            raise StateError("candidate token failed deterministic CReM provenance replay")
-        selected = select_stereoisomer(replayed, stereoisomer_smiles)
+        stored_path = json.loads(row["replayed_path_json"])
+        path = self._replay_candidate_path(parent["smi"], steps, stored_path, source_smis)
+        selected = canonical_smiles(row["candidate_smiles"])
+        if path[-1]["product_smiles"] != selected:
+            raise StateError("candidate token path and assigned molecule disagree")
         try:
             smi, _ = validate_final(selected, self._limits())
         except ChemistryError:
@@ -1897,6 +1939,7 @@ class AgentService:
                 can, hypothesis_id, candidate_token, event_key, path,
             )
             raise
+
         seed = stable_child_seed(self.metadata["random_seed"], iteration, smi, len(path))
         try:
             return self.repo._insert_candidate_action(
@@ -1911,6 +1954,15 @@ class AgentService:
                 smi, hypothesis_id, candidate_token, event_key, path,
             )
             raise
+
+    def reject_candidate_token(
+        self, *, candidate_token: str, reason: str, details: dict,
+        hypothesis_id: int | None = None, event_key: str | None = None,
+    ) -> dict:
+        return self.repo.reject_candidate_token(
+            candidate_token=candidate_token, reason=reason, details=details,
+            hypothesis_id=hypothesis_id, event_key=event_key,
+        )
 
     def dock_seeds(self, fake: bool = False, failures: set[str] | None = None) -> dict:
         self.require_active_run()

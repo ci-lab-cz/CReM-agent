@@ -43,17 +43,17 @@ def add_seed(repo, mol_id="seed-01", smiles="CCO", score=-5.0):
     return mol_id
 
 
-def issue_candidate_token(repo, *, parent, source_mol_ids, path, final_smiles):
+def issue_candidate_token(repo, *, parent, source_mol_ids, path, final_smiles, iteration=1):
     with connect(repo.path) as conn:
         ordinal = conn.execute("SELECT COUNT(*) FROM agent_candidate_tokens").fetchone()[0]
         payload = canonical_json({"parent": parent, "sources": source_mol_ids, "path": path,
                                   "final_smiles": final_smiles, "fixture_ordinal": ordinal})
         token = hashlib.sha256(payload.encode()).hexdigest()
         conn.execute(
-            """INSERT INTO agent_candidate_tokens(token,primary_parent_mol_id,source_mol_ids_json,
-               requested_steps_json,replayed_path_json,final_transient_smiles,created_at)
-               VALUES (?,?,?,?,?,?,?)""",
-            (token, parent, canonical_json(source_mol_ids), canonical_json(path), canonical_json(path),
+            """INSERT INTO agent_candidate_tokens(token,iteration_id,primary_parent_mol_id,source_mol_ids_json,
+               requested_steps_json,replayed_path_json,candidate_smiles,created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (token, iteration, parent, canonical_json(source_mol_ids), canonical_json(path), canonical_json(path),
              final_smiles, utcnow()),
         )
     return token

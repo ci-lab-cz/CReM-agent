@@ -3,8 +3,7 @@ from rdkit import Chem
 
 from crem_agent.chemistry import (MolecularProperties, canonical_smiles, filter_reasons,
                                   murcko_scaffold, properties,
-                                  select_deterministic_random_stereoisomer,
-                                  select_stereoisomer, stereoisomers, validate_final)
+                                  sample_stereoisomer, validate_final)
 from crem_agent.config import PropertyLimits
 from crem_agent.errors import ChemistryError
 
@@ -53,25 +52,29 @@ def test_valid_final_is_returned_canonicalized():
     assert smi == "CCO"
 
 
-def test_unassigned_stereo_requires_agent_selection():
-    result = stereoisomers("CC(F)Cl")
-    assert result["returned"] == 2 and not result["truncated"]
-    with pytest.raises(ChemistryError, match="agent-selected"):
-        select_stereoisomer("CC(F)Cl")
-    assert select_stereoisomer("CC(F)Cl", result["stereoisomers"][1]) == result["stereoisomers"][1]
-
-
-def test_deterministic_random_stereoisomer_selection_is_reproducible():
-    first, first_record = select_deterministic_random_stereoisomer("CC(F)Cl", 17)
-    repeated, repeated_record = select_deterministic_random_stereoisomer("CC(F)Cl", 17)
+def test_single_stereoisomer_sampling_is_reproducible_and_complete():
+    first = sample_stereoisomer("CC(F)Cl", 17)
+    repeated = sample_stereoisomer("CC(F)Cl", 17)
     assert first == repeated
-    assert first_record == repeated_record
-    assert first_record["policy"] == "DETERMINISTIC_RANDOM"
-    assert first_record["enumerated_count"] == 2
+    assert "@" in first
 
 
-def test_stereo_selection_cannot_change_connectivity_or_assigned_stereo():
-    with pytest.raises(ChemistryError, match="different molecular connectivity"):
-        select_stereoisomer("CC(F)Cl", "CCC(F)Cl")
-    with pytest.raises(ChemistryError, match="conflicts"):
-        select_stereoisomer("C[C@H](F)Cl", "C[C@@H](F)Cl")
+def test_single_stereoisomer_sampling_preserves_assigned_stereo():
+    assert sample_stereoisomer("C[C@H](F)Cl", 9) == "C[C@H](F)Cl"
+
+
+def test_single_stereoisomer_sampling_can_vary_by_seed():
+    assert sample_stereoisomer("CC(F)Cl", 1) != sample_stereoisomer("CC(F)Cl", 2)
+
+
+def test_single_stereoisomer_sampling_requests_only_one_outcome(monkeypatch):
+    from crem_agent import chemistry
+
+    original = chemistry.EnumerateStereoisomers
+
+    def checked(mol, options):
+        assert options.maxIsomers == 1
+        return original(mol, options=options)
+
+    monkeypatch.setattr(chemistry, "EnumerateStereoisomers", checked)
+    assert "@" in sample_stereoisomer("CC(F)Cl", 3)

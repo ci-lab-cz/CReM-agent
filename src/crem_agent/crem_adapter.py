@@ -12,7 +12,7 @@ from crem import crem
 from crem.db import get_db_info
 from rdkit import Chem
 
-from .chemistry import canonical_smiles, mol_from_smiles, properties, select_stereoisomer
+from .chemistry import canonical_smiles, mol_from_smiles, properties
 from .errors import AgentToolError, ChemistryError, ConfigurationError, QueryTooBroadError
 
 OPERATIONS = ("mutate", "grow", "link", "make_cycle")
@@ -529,7 +529,7 @@ class CReMDatabase:
                 raise ConfigurationError(f"product_index {choice} is invalid at path step {index}")
             selected = dict(products[choice])
             crem_product = selected["product_smiles"]
-            current = select_stereoisomer(crem_product, step.get("stereoisomer_smiles"))
+            current = canonical_smiles(crem_product)
             selected["crem_product_smiles"] = crem_product
             selected["product_smiles"] = current
             mol_from_smiles(current)  # intermediates must be chemically valid, but need not pass hard limits.

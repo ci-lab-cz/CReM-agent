@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -247,14 +247,19 @@ def _create_base(conn: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS agent_candidate_tokens (
             token TEXT PRIMARY KEY,
+            iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
             primary_parent_mol_id TEXT NOT NULL REFERENCES mols(id),
             source_mol_ids_json TEXT NOT NULL,
             requested_steps_json TEXT NOT NULL,
             replayed_path_json TEXT NOT NULL,
-            final_transient_smiles TEXT NOT NULL,
+            candidate_smiles TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            consumed_at TEXT,
-            final_mol_id TEXT REFERENCES mols(id)
+            status TEXT NOT NULL DEFAULT 'READY'
+              CHECK (status IN ('READY','SUBMITTED','REJECTED')),
+            submitted_at TEXT,
+            rejected_at TEXT,
+            final_mol_id TEXT REFERENCES mols(id),
+            rejection_id INTEGER REFERENCES agent_rejections(rejection_id)
         );
 
         CREATE TABLE IF NOT EXISTS agent_generation_events (
@@ -469,6 +474,17 @@ def _allow_aborted_iterations(conn: sqlite3.Connection) -> None:
 
 def migrate(path: Path | str, now: str) -> None:
     with connect(path) as conn:
+        has_versions = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        existing_version = (
+            conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+            if has_versions else None
+        )
+        if existing_version is not None and existing_version != SCHEMA_VERSION:
+            raise sqlite3.OperationalError(
+                f"agent schema migration is unsupported: found {existing_version}, expected {SCHEMA_VERSION}"
+            )
         # Rebuilding a referenced table requires foreign-key enforcement to be
         # temporarily disabled. Its dependent tables are checked before commit.
         conn.execute("PRAGMA foreign_keys=OFF")

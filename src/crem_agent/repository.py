@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
 
-from .chemistry import MolecularProperties, canonical_smiles, select_stereoisomer, validate_final
+from .chemistry import MolecularProperties, canonical_smiles, has_unassigned_stereo, validate_final
 from .config import PropertyLimits
 from .errors import (
     BudgetError, ChemistryError, ConfigurationError, DuplicateMoleculeError,
@@ -257,13 +257,15 @@ class RunRepository:
             ).fetchone() is None:
                 raise StateError("hypothesis does not belong to the candidate iteration")
             token_row = conn.execute(
-                """SELECT primary_parent_mol_id,source_mol_ids_json,replayed_path_json,
-                          final_transient_smiles FROM agent_candidate_tokens
-                   WHERE token=? AND consumed_at IS NULL""",
+                """SELECT iteration_id,primary_parent_mol_id,source_mol_ids_json,replayed_path_json,
+                          candidate_smiles FROM agent_candidate_tokens
+                   WHERE token=? AND status='READY'""",
                 (candidate_token,),
             ).fetchone()
             if token_row is None:
-                raise StateError("candidate insertion requires a valid unconsumed server token")
+                raise StateError("candidate insertion requires a valid READY server token")
+            if int(token_row["iteration_id"]) != iteration:
+                raise StateError("candidate token iteration mismatch")
             if token_row["primary_parent_mol_id"] != primary_parent_id:
                 raise StateError("candidate token primary parent mismatch")
             if token_row["source_mol_ids_json"] != canonical_json(source_mol_ids):
@@ -274,15 +276,14 @@ class RunRepository:
             if not stored_path or "product_smiles" not in stored_path[-1]:
                 raise StateError("candidate token has no terminal CReM product")
             if canonical_smiles(stored_path[-1]["product_smiles"]) != canonical_smiles(
-                token_row["final_transient_smiles"]
+                token_row["candidate_smiles"]
             ):
-                raise StateError("candidate token path and final transient molecule disagree")
-            try:
-                token_final = select_stereoisomer(token_row["final_transient_smiles"], smi)
-            except ChemistryError as exc:
-                raise StateError("candidate token final molecule mismatch") from exc
+                raise StateError("candidate token path and assigned molecule disagree")
+            token_final = canonical_smiles(token_row["candidate_smiles"])
             if token_final != smi:
                 raise StateError("candidate token final molecule mismatch")
+            if has_unassigned_stereo(token_final):
+                raise StateError("candidate token has unassigned stereochemistry")
             md = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
             smi, props = validate_final(
                 token_final,
@@ -325,13 +326,64 @@ class RunRepository:
             )
             conn.execute("UPDATE agent_iterations SET status='GENERATING',number_selected=number_selected+1 WHERE iteration_id=?", (iteration,))
             changed = conn.execute(
-                "UPDATE agent_candidate_tokens SET consumed_at=?,final_mol_id=? WHERE token=? AND consumed_at IS NULL",
+                """UPDATE agent_candidate_tokens
+                   SET status='SUBMITTED',submitted_at=?,final_mol_id=?
+                   WHERE token=? AND status='READY'""",
                 (now, mol_id, candidate_token),
             ).rowcount
             if not changed:
                 raise StateError("candidate token was already consumed")
             conn.commit()
             return mol_id
+
+    def reject_candidate_token(
+        self, *, candidate_token: str, reason: str, details: dict,
+        hypothesis_id: int | None = None, event_key: str | None = None,
+    ) -> dict:
+        validate_rejection_reason(reason)
+        with connect(self.path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_active_run(conn)
+            token = conn.execute(
+                """SELECT iteration_id,candidate_smiles,replayed_path_json,status,rejection_id
+                   FROM agent_candidate_tokens WHERE token=?""",
+                (candidate_token,),
+            ).fetchone()
+            if token is None:
+                raise StateError("unknown candidate token")
+            if token["status"] == "SUBMITTED":
+                raise StateError("submitted candidate token cannot be rejected")
+            iteration = int(token["iteration_id"])
+            path = json.loads(token["replayed_path_json"])
+            if token["status"] == "REJECTED":
+                existing = conn.execute(
+                    """SELECT reason,details_json,event_context_json FROM agent_rejections
+                       WHERE rejection_id=?""",
+                    (token["rejection_id"],),
+                ).fetchone()
+                context = json.loads(existing["event_context_json"]) if existing else {}
+                if (existing is None or existing["reason"] != reason
+                        or existing["details_json"] != canonical_json(details)
+                        or context.get("event_key") != event_key
+                        or context.get("hypothesis_id") != hypothesis_id):
+                    raise StateError("candidate token was already rejected with different details")
+                return {"status": "rejected", "rejection_id": int(token["rejection_id"])}
+            rejection_id = self._record_rejection_event(
+                conn, iteration, reason, details, token["candidate_smiles"],
+                hypothesis_id, candidate_token, event_key, path,
+                event_kind="TOKEN_REJECTION",
+            )
+            now = utcnow()
+            changed = conn.execute(
+                """UPDATE agent_candidate_tokens
+                   SET status='REJECTED',rejected_at=?,rejection_id=?
+                   WHERE token=? AND status='READY'""",
+                (now, rejection_id, candidate_token),
+            ).rowcount
+            if not changed:
+                raise StateError("candidate token is no longer ready")
+            self._reconcile_iteration_rejection_counts(conn, iteration)
+            return {"status": "rejected", "rejection_id": rejection_id}
 
     @staticmethod
     def _rejection_counts(conn: sqlite3.Connection, iteration: int) -> dict[str, int]:
@@ -364,6 +416,7 @@ class RunRepository:
         candidate_token: str | None = None,
         event_key: str | None = None,
         path: list[dict] | None = None,
+        event_kind: str = "RECORD",
     ) -> int:
         if event_key is not None and (
             not isinstance(event_key, str) or not event_key.strip() or len(event_key) > 256
@@ -390,7 +443,7 @@ class RunRepository:
             identity = {"kind": "fallback"}
         event_payload = {
             "iteration": iteration, "reason": reason, "candidate_smiles": candidate,
-            "identity": identity,
+            "identity": identity, "event_kind": event_kind,
         }
         event_id = hashlib.sha256(canonical_json(event_payload).encode()).hexdigest()
         event_context = {
@@ -399,6 +452,7 @@ class RunRepository:
             "candidate_token": candidate_token,
             "hypothesis_id": hypothesis_id,
             "path_sha256": hashlib.sha256(path_json.encode()).hexdigest() if path_json is not None else None,
+            "event_kind": event_kind,
         }
         self._require_open_iteration(conn, iteration)
         if hypothesis_id is not None and conn.execute(

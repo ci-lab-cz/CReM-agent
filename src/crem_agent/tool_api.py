@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from .analysis import inspect_pose, inspect_target
-from .chemistry import canonical_smiles, filter_reasons, properties, stereoisomers
+from .chemistry import canonical_smiles, filter_reasons, properties
 from .errors import ConfigurationError, InvalidArgumentsError
 from .repository import validate_rejection_reason
 from .service import AgentService
@@ -15,8 +15,8 @@ ALLOWED_TOOLS = frozenset({
     "inspect_run_state", "resume_run", "inspect_crem_db", "query_seed_fragments",
     "select_crem_seeds", "inspect_fragment", "inspect_atoms", "query_compatible_fragments",
     "apply_crem_operation", "apply_multistep_path", "get_candidate_properties",
-    "enumerate_stereoisomers", "filter_candidates", "deduplicate_candidates", "start_iteration",
-    "record_hypothesis", "conclude_hypothesis", "record_rejection", "record_shortlist",
+    "filter_candidates", "deduplicate_candidates", "start_iteration",
+    "record_hypothesis", "conclude_hypothesis", "record_rejection", "reject_candidate_token", "record_shortlist",
     "record_environment_snapshot", "record_service_environment_snapshot", "record_analysis_environment",
     "record_custom_analysis", "submit_for_docking", "dock_pending",
     "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
@@ -55,7 +55,6 @@ TOOL_PARAM_SCHEMAS = {
         "steps", "primary_parent_id source_mol_ids candidate_token iteration event_key"
     ),
     "get_candidate_properties": _schema("smiles"),
-    "enumerate_stereoisomers": _schema("smiles", "limit"),
     "filter_candidates": _schema("smiles", "iteration rejection_contexts"),
     "deduplicate_candidates": _schema("smiles", "iteration rejection_contexts"),
     "start_iteration": _schema(optional="observation"),
@@ -63,6 +62,9 @@ TOOL_PARAM_SCHEMAS = {
     "conclude_hypothesis": _schema("hypothesis_id status conclusion"),
     "record_rejection": _schema(
         "iteration reason details", "smiles hypothesis_id candidate_token event_key path"
+    ),
+    "reject_candidate_token": _schema(
+        "candidate_token reason details", "hypothesis_id event_key"
     ),
     "record_shortlist": _schema("iteration candidates"),
     "record_environment_snapshot": _schema("rationale", "iteration"),
@@ -72,7 +74,7 @@ TOOL_PARAM_SCHEMAS = {
         "analysis_type parameters result provenance", "mol_id iteration artifact_ids"
     ),
     "submit_for_docking": _schema(
-        "iteration hypothesis_id candidate_token rationale expected_effect", "stereoisomer_smiles event_key"
+        "iteration hypothesis_id candidate_token rationale expected_effect", "event_key"
     ),
     "dock_pending": _schema("iteration", "fake failures"),
     "dock_seeds": _schema(optional="fake failures"),
@@ -97,7 +99,7 @@ TOOL_PARAM_SCHEMAS = {
 
 _ACTIVE_RUN_REQUIRED_TOOLS = frozenset({
     "select_crem_seeds", "apply_multistep_path", "start_iteration",
-    "record_hypothesis", "conclude_hypothesis", "record_rejection",
+    "record_hypothesis", "conclude_hypothesis", "record_rejection", "reject_candidate_token",
     "record_shortlist", "record_environment_snapshot",
     "record_service_environment_snapshot", "record_analysis_environment",
     "submit_for_docking", "dock_pending", "dock_seeds", "finish_iteration",
@@ -128,6 +130,13 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         raise InvalidArgumentsError("get_candidate_properties.smiles must be a single SMILES string")
     if tool == "record_rejection":
         validate_rejection_reason(params["reason"])
+    if tool == "reject_candidate_token":
+        validate_rejection_reason(params["reason"])
+    if tool == "apply_multistep_path":
+        if not isinstance(params["steps"], list):
+            raise ConfigurationError("apply_multistep_path.steps must be a list")
+        if any(isinstance(step, dict) and "stereoisomer_smiles" in step for step in params["steps"]):
+            raise ConfigurationError("path stereochemistry is assigned automatically")
     if isolated:
         if tool in {"apply_crem_operation", "apply_multistep_path"} and not params.get("event_key"):
             raise ConfigurationError(f"{tool} requires event_key in isolated production mode")
@@ -261,8 +270,6 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.apply_path(**p)
     if tool == "get_candidate_properties":
         return properties(p["smiles"]).to_dict()
-    if tool == "enumerate_stereoisomers":
-        return stereoisomers(p["smiles"], p.get("limit", 32))
     if tool == "filter_candidates":
         out = []
         iteration = p.pop("iteration", None)
@@ -324,6 +331,8 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return {"updated": True}
     if tool == "record_rejection":
         return {"rejection_id": service.repo.record_rejection_event(**p)}
+    if tool == "reject_candidate_token":
+        return service.reject_candidate_token(**p)
     if tool == "record_shortlist":
         return {"stored": service.record_shortlist(**p)}
     if tool == "record_environment_snapshot":

@@ -25,7 +25,7 @@ from crem_agent.repository import RunRepository
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
 from crem_agent.service import AgentService
-from crem_agent.tool_api import TOOL_PARAM_SCHEMAS, dispatch_tool, validate_tool_params
+from crem_agent.tool_api import ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS, dispatch_tool, validate_tool_params
 from conftest import add_seed
 
 
@@ -376,12 +376,32 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
             params["smiles"] = "C"
         if tool == "record_rejection":
             params["reason"] = "OTHER"
+        if tool == "reject_candidate_token":
+            params["reason"] = "NOT_SELECTED"
+        if tool == "apply_multistep_path":
+            params["steps"] = []
         validate_tool_params(tool, params)
         with pytest.raises(ConfigurationError, match="unknown parameters"):
             validate_tool_params(tool, {**params, "unexpected_parameter": True})
         if required:
             with pytest.raises(ConfigurationError, match="missing required"):
                 validate_tool_params(tool, {name: None for name in sorted(required)[1:]})
+
+
+def test_removed_stereoisomer_api_is_not_exposed():
+    assert "enumerate_stereoisomers" not in ALLOWED_TOOLS
+    with pytest.raises(ConfigurationError, match="unknown or disallowed"):
+        validate_tool_params("enumerate_stereoisomers", {"smiles": "CC(F)Cl"})
+    with pytest.raises(ConfigurationError, match="unknown parameters"):
+        validate_tool_params("submit_for_docking", {
+            "iteration": 1, "hypothesis_id": None, "candidate_token": "token",
+            "rationale": "x", "expected_effect": "y",
+            "stereoisomer_smiles": "C[C@H](F)Cl",
+        })
+    with pytest.raises(ConfigurationError, match="assigned automatically"):
+        validate_tool_params("apply_multistep_path", {
+            "steps": [{"operation": "grow", "stereoisomer_smiles": "C[C@H](F)Cl"}],
+        })
 
 
 def test_candidate_properties_rejects_non_string_before_rdkit(run_db):

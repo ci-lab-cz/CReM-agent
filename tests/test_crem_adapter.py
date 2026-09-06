@@ -255,14 +255,11 @@ def test_truncated_single_product_page_still_requires_explicit_agent_choice(monk
     assert cremdb.apply_path("CC", [{**step, "product_index": 0}])[-1]["product_smiles"] == "CCC"
 
 
-def test_each_path_step_requires_agent_choice_for_unassigned_stereo(monkeypatch, cremdb):
+def test_path_leaves_unassigned_stereo_for_service_endpoint_sampling(monkeypatch, cremdb):
     monkeypatch.setattr(cremdb, "apply", lambda **kwargs: {
         "products": [{"product_smiles": "CC(F)Cl"}], "truncated": False, "offset": 0,
     })
     step = {"operation": "grow", "radius": 3, "fragment_row_id": 1}
-    with pytest.raises(ChemistryError, match="agent-selected"):
-        cremdb.apply_path("CC", [step])
-    selected = "C[C@H](F)Cl"
-    path = cremdb.apply_path("CC", [{**step, "stereoisomer_smiles": selected}])
-    assert path[-1]["product_smiles"] == selected
+    path = cremdb.apply_path("CC", [step])
+    assert path[-1]["product_smiles"] == "CC(F)Cl"
     assert path[-1]["crem_product_smiles"] == "CC(F)Cl"
