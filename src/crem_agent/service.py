@@ -53,6 +53,7 @@ _HISTORY_PAGE_CONTENT_MAX_BYTES = 28 * 1024
 _HISTORY_SEARCH_SCAN_EVENTS = 2000
 _HISTORY_SEARCH_SCAN_BYTES = 32 * 1024 * 1024
 _PROVIDER_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}\Z")
+_PROVIDER_EVENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}\Z")
 _HANDOFF_HOST_PATH = re.compile(r"(?<![A-Za-z0-9])/(?!workspace(?:/|\b))[^\s\"'<>]+")
 _HANDOFF_CREDENTIAL = re.compile(
     r"(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|password|passwd|secret)"
@@ -951,10 +952,23 @@ class AgentService:
     def _history_archive_name(session_id: str) -> str:
         return hashlib.sha256(session_id.encode()).hexdigest() + ".jsonl.gz"
 
-    def archive_provider_event(self, session_id: str, event: Any, recorded_at: str) -> dict:
+    def archive_provider_event(
+        self, session_id: str, event: Any, recorded_at: str, event_key: str,
+        provider_invocation_id: str, provider_turn_index: int | None = None,
+    ) -> dict:
         """Append one sanitized provider event as an independently readable gzip member."""
         if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
             raise ConfigurationError("provider session ID is invalid")
+        if not isinstance(event_key, str) or _PROVIDER_EVENT_KEY.fullmatch(event_key) is None:
+            raise ConfigurationError("provider event key is invalid")
+        if (not isinstance(provider_invocation_id, str)
+                or _PROVIDER_EVENT_KEY.fullmatch(provider_invocation_id) is None):
+            raise ConfigurationError("provider invocation ID is invalid")
+        if (provider_turn_index is not None
+                and (isinstance(provider_turn_index, bool)
+                     or not isinstance(provider_turn_index, int)
+                     or provider_turn_index <= 0)):
+            raise ConfigurationError("provider turn index must be a positive integer")
         if not isinstance(recorded_at, str) or not recorded_at or len(recorded_at) > 64:
             raise ConfigurationError("provider history timestamp is invalid")
         safe_event = sanitize_provider_event(event)
@@ -976,6 +990,23 @@ class AgentService:
             ).fetchone()
             if session is None:
                 raise StateError("provider history requires a registered provider session")
+            existing = conn.execute(
+                """SELECT sequence,payload_sha256,provider_invocation_id,provider_turn_index
+                   FROM agent_provider_history_events WHERE session_id=? AND event_key=?""",
+                (session_id, event_key),
+            ).fetchone()
+            payload_sha256 = hashlib.sha256(payload).hexdigest()
+            if existing is not None:
+                if (existing["payload_sha256"] != payload_sha256
+                        or existing["provider_invocation_id"] != provider_invocation_id
+                        or existing["provider_turn_index"] != provider_turn_index):
+                    raise StateError(
+                        "provider event key conflicts with different archived content"
+                    )
+                return {
+                    "session_id": session_id, "sequence": int(existing["sequence"]),
+                    "archived": True, "reused": True,
+                }
             sequence = int(conn.execute(
                 """SELECT COALESCE(MAX(sequence),0)+1
                    FROM agent_provider_history_events WHERE session_id=?""",
@@ -1004,17 +1035,22 @@ class AgentService:
                 fsync_directory(archive.parent)
             conn.execute(
                 """INSERT INTO agent_provider_history_events(
-                   session_id,sequence,archive_name,archive_offset,compressed_size,
+                   session_id,sequence,event_key,provider_invocation_id,provider_turn_index,
+                   archive_name,archive_offset,compressed_size,
                    uncompressed_size,payload_sha256,event_type,iteration_id,recorded_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (session_id, sequence, archive_name, offset, len(compressed), len(payload),
-                 hashlib.sha256(payload).hexdigest(),
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (session_id, sequence, event_key, provider_invocation_id,
+                 provider_turn_index, archive_name, offset, len(compressed), len(payload),
+                 payload_sha256,
                  (str(safe_event.get("type"))[:128]
                   if isinstance(safe_event, dict) and safe_event.get("type") is not None else None),
                  iteration[0] if iteration else None, recorded_at),
             )
             conn.commit()
-        return {"session_id": session_id, "sequence": sequence, "archived": True}
+        return {
+            "session_id": session_id, "sequence": sequence,
+            "archived": True, "reused": False,
+        }
 
     def _read_history_payload(self, row) -> dict:
         archive_name = row["archive_name"]
