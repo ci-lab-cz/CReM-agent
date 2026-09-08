@@ -88,7 +88,10 @@ TOOL_PARAM_SCHEMAS = {
     "finish_iteration": _schema("iteration observation conclusion ranking_method state"),
     "record_agent_state": _schema("iteration observation conclusion ranking_method state"),
     "register_provider_session": _schema("session_id provider model", "session_token"),
-    "archive_provider_event": _schema("session_id event recorded_at"),
+    "archive_provider_event": _schema(
+        "session_id event recorded_at event_key provider_invocation_id",
+        "provider_turn_index",
+    ),
     "list_provider_sessions": _schema(optional="limit cursor"),
     "search_session_history": _schema(
         "query", "session_id iteration tool mol_id hypothesis_id limit cursor"

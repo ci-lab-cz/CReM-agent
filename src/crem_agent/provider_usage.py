@@ -50,6 +50,17 @@ def _claude_usage_tuple(event: dict) -> tuple[int, int, int, int, int, int | flo
     )
 
 
+def _codex_usage_tuple(event: dict) -> tuple[int, int, int, int, int]:
+    usage = event["usage"]
+    return (
+        usage_value(usage.get("input_tokens")),
+        usage_value(usage.get("cache_write_input_tokens")),
+        usage_value(usage.get("cached_input_tokens")),
+        usage_value(usage.get("output_tokens")),
+        usage_value(usage.get("reasoning_output_tokens")),
+    )
+
+
 def _summarize_claude_events(events: list[object]) -> dict | None:
     observed_sessions: set[str] = set()
     terminal_usage: dict[
@@ -116,6 +127,71 @@ def _summarize_claude_events(events: list[object]) -> dict | None:
     }
 
 
+def _summarize_codex_events(events: list[object]) -> dict | None:
+    observed_sessions: set[str] = set()
+    observed_turns: set[tuple[str, str, int]] = set()
+    terminal_usage: dict[tuple[str, str, int], set[tuple[int, int, int, int, int]]] = {}
+    for index, stored in enumerate(events):
+        event = stored.get("event", stored) if isinstance(stored, dict) else None
+        if not isinstance(event, dict):
+            continue
+        archived_session = stored.get("provider_session_id") if isinstance(stored, dict) else None
+        if isinstance(archived_session, str) and archived_session:
+            observed_sessions.add(archived_session)
+            session_scope = archived_session
+        else:
+            session_scope = "__unscoped"
+        invocation_id = (
+            stored.get("provider_invocation_id") if isinstance(stored, dict) else None
+        )
+        turn_index = stored.get("provider_turn_index") if isinstance(stored, dict) else None
+        has_stable_identity = (
+            isinstance(invocation_id, str) and bool(invocation_id)
+            and isinstance(turn_index, int) and not isinstance(turn_index, bool)
+            and turn_index > 0
+        )
+        # Legacy local event logs lack runner-generated turn identities. Keep
+        # each completion distinct rather than risking false deduplication.
+        identity = (
+            (session_scope, invocation_id, turn_index)
+            if has_stable_identity
+            else (session_scope, f"__legacy_event_{index}", 1)
+        )
+        event_type = event.get("type")
+        if event_type in {"turn.started", "turn.completed"}:
+            observed_turns.add(identity)
+        if event_type == "turn.completed" and isinstance(event.get("usage"), dict):
+            terminal_usage.setdefault(identity, set()).add(_codex_usage_tuple(event))
+
+    if not observed_turns and not terminal_usage:
+        return None
+    conflicting = {
+        identity for identity, values in terminal_usage.items() if len(values) > 1
+    }
+    missing = observed_turns - terminal_usage.keys()
+    valid = {
+        identity: next(iter(values))
+        for identity, values in terminal_usage.items()
+        if identity not in conflicting
+    }
+    totals = {field: 0 for field in USAGE_FIELDS}
+    for values in valid.values():
+        for field, value in zip(USAGE_FIELDS, values, strict=True):
+            totals[field] += value
+    status = "INCONSISTENT" if conflicting else "INCOMPLETE" if missing else "COMPLETE"
+    return {
+        "provider": "codex",
+        "status": status,
+        "complete": status == "COMPLETE",
+        "sessions_count": len(observed_sessions),
+        "turns_count": len(observed_turns),
+        "records": len(valid),
+        "missing_terminal_turns": len(missing),
+        "conflicting_terminal_turns": len(conflicting),
+        **totals,
+    }
+
+
 def summarize_provider_events(events: Iterable[object], provider: str) -> dict | None:
     """Deduplicate and total provider-reported usage from stored event objects."""
     if provider not in {"claude", "codex"}:
@@ -123,23 +199,7 @@ def summarize_provider_events(events: Iterable[object], provider: str) -> dict |
     stored_events = list(events)
     if provider == "claude":
         return _summarize_claude_events(stored_events)
-    totals = {field: 0 for field in USAGE_FIELDS}
-    records = 0
-    for stored in stored_events:
-        event = stored.get("event", stored) if isinstance(stored, dict) else None
-        if not isinstance(event, dict):
-            continue
-        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
-            usage = event["usage"]
-            totals["input_tokens"] += usage_value(usage.get("input_tokens"))
-            totals["cache_write_tokens"] += usage_value(usage.get("cache_write_input_tokens"))
-            totals["cache_read_tokens"] += usage_value(usage.get("cached_input_tokens"))
-            totals["output_tokens"] += usage_value(usage.get("output_tokens"))
-            totals["reasoning_output_tokens"] += usage_value(usage.get("reasoning_output_tokens"))
-            records += 1
-    if records == 0:
-        return None
-    return {"provider": provider, "records": records, **totals}
+    return _summarize_codex_events(stored_events)
 
 
 def summarize_provider_usage(event_log: Path, provider: str) -> dict | None:

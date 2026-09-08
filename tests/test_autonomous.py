@@ -321,10 +321,81 @@ def test_codex_usage_summary_uses_completed_turns(tmp_path):
     event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
 
     assert summarize_provider_usage(event_log, "codex") == {
-        "provider": "codex", "records": 2, "input_tokens": 15,
+        "provider": "codex", "status": "COMPLETE", "complete": True,
+        "sessions_count": 0, "turns_count": 2, "records": 2,
+        "missing_terminal_turns": 0, "conflicting_terminal_turns": 0,
+        "input_tokens": 15,
         "cache_write_tokens": 20, "cache_read_tokens": 24, "output_tokens": 30,
         "reasoning_output_tokens": 40,
     }
+
+
+def test_codex_usage_summary_deduplicates_stable_turns_and_reports_conflicts(tmp_path):
+    event_log = tmp_path / "codex-events.jsonl"
+    base = {
+        "provider_session_id": "codex-session-0001",
+        "provider_invocation_id": "codex-invocation-0001",
+        "provider_turn_index": 1,
+    }
+    completed = {"type": "turn.completed", "usage": {
+        "input_tokens": 2, "cached_input_tokens": 5, "output_tokens": 7,
+    }}
+    records = [
+        {**base, "provider_event_key": "event-0001", "event": {"type": "turn.started"}},
+        {**base, "provider_event_key": "event-0002", "event": completed},
+        {**base, "provider_event_key": "event-0003", "event": completed},
+    ]
+    event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    usage = summarize_provider_usage(event_log, "codex")
+    assert usage is not None and usage["status"] == "COMPLETE"
+    assert usage["records"] == 1 and usage["output_tokens"] == 7
+
+    records[-1]["event"] = {
+        "type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 8},
+    }
+    event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
+    usage = summarize_provider_usage(event_log, "codex")
+    assert usage is not None and usage["status"] == "INCONSISTENT"
+    assert usage["records"] == 0 and usage["conflicting_terminal_turns"] == 1
+
+
+def test_codex_usage_identity_is_scoped_by_provider_session(tmp_path):
+    event_log = tmp_path / "codex-events.jsonl"
+    completed = {"type": "turn.completed", "usage": {"output_tokens": 7}}
+    records = [
+        {
+            "provider_session_id": session_id,
+            "provider_invocation_id": "codex-invocation-0001",
+            "provider_turn_index": 1,
+            "provider_event_key": f"event-{index:04d}",
+            "event": completed,
+        }
+        for index, session_id in enumerate(
+            ("codex-session-0001", "codex-session-0002"), start=1
+        )
+    ]
+    event_log.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    usage = summarize_provider_usage(event_log, "codex")
+    assert usage is not None and usage["status"] == "COMPLETE"
+    assert usage["sessions_count"] == 2 and usage["records"] == 2
+    assert usage["output_tokens"] == 14
+
+
+def test_codex_usage_summary_reports_started_turn_without_completion(tmp_path):
+    event_log = tmp_path / "codex-events.jsonl"
+    event_log.write_text(json.dumps({
+        "provider_session_id": "codex-session-0001",
+        "provider_invocation_id": "codex-invocation-0001",
+        "provider_turn_index": 1,
+        "provider_event_key": "event-0001",
+        "event": {"type": "turn.started"},
+    }) + "\n")
+
+    usage = summarize_provider_usage(event_log, "codex")
+    assert usage is not None and usage["status"] == "INCOMPLETE"
+    assert usage["records"] == 0 and usage["missing_terminal_turns"] == 1
 
 
 def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, monkeypatch):
@@ -369,7 +440,11 @@ def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, mo
 
     assert result["status"] == "terminal" and result["turn_count"] == 1
     assert result["provider_usage"] == {
-        "provider": "codex", "records": 1, "input_tokens": 2,
+        "provider": "codex", "status": "COMPLETE", "complete": True,
+        "sessions_count": 0, "turns_count": 1, "records": 1,
+        "missing_terminal_sessions": 0, "conflicting_terminal_sessions": 0,
+        "missing_terminal_turns": 0, "conflicting_terminal_turns": 0,
+        "listed_cost_usd": 0.0, "input_tokens": 2,
         "cache_write_tokens": 3, "cache_read_tokens": 5,
         "output_tokens": 7, "reasoning_output_tokens": 11,
     }
@@ -462,8 +537,8 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
     archived = []
     monkeypatch.setattr(
         runner, "_archive_provider_event",
-        lambda archived_session, event, recorded_at: archived.append(
-            (archived_session, event, recorded_at)
+        lambda archived_session, event, recorded_at, **metadata: archived.append(
+            (archived_session, event, recorded_at, metadata)
         ),
     )
     observed = []
@@ -482,6 +557,8 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
     assert [item[0] for item in archived] == [session_id, session_id]
     archive_json = json.dumps([item[1] for item in archived])
     assert "sk-" not in archive_json and session_token not in archive_json
+    assert len({item[3]["event_key"] for item in archived}) == 2
+    assert len({item[3]["provider_invocation_id"] for item in archived}) == 1
 
 
 def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, monkeypatch):

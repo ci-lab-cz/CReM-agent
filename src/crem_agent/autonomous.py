@@ -662,6 +662,11 @@ class AutonomousRunner:
             result["conflicting_terminal_sessions"] = sum(
                 usage_value(value.get("conflicting_terminal_sessions")) for value in values
             )
+            for field in (
+                "turns_count", "missing_terminal_turns", "conflicting_terminal_turns",
+            ):
+                if any(field in value for value in values):
+                    result[field] = sum(usage_value(value.get(field)) for value in values)
             result["listed_cost_usd"] = sum(
                 float(value.get("listed_cost_usd", 0))
                 for value in values
@@ -710,9 +715,15 @@ class AutonomousRunner:
             params["session_token"] = session_token
         self._tool_call("register_provider_session", params)
 
-    def _archive_provider_event(self, session_id: str, event: object, recorded_at: str) -> None:
+    def _archive_provider_event(
+        self, session_id: str, event: object, recorded_at: str, *, event_key: str,
+        provider_invocation_id: str, provider_turn_index: int | None,
+    ) -> None:
         self._tool_call("archive_provider_event", {
             "session_id": session_id, "event": event, "recorded_at": recorded_at,
+            "event_key": event_key,
+            "provider_invocation_id": provider_invocation_id,
+            "provider_turn_index": provider_turn_index,
         })
 
     def _synchronize_provider_session(self, state: dict, run_state: dict, model: str) -> bool:
@@ -900,13 +911,17 @@ docking.
         except OSError as exc:
             raise ConfigurationError(f"failed to start {self.config.agent.title()} CLI") from exc
         discovered_session = None
-        pending_history: list[tuple[str, object]] = []
+        invocation_id = secrets.token_hex(16)
+        event_sequence = 0
+        provider_turn_index = 0
+        pending_history: list[tuple[str, object, str, int | None]] = []
         try:
             assert process.stdin is not None and process.stdout is not None
             process.stdin.write(prompt)
             process.stdin.close()
             with self.event_log.open("a", encoding="utf-8") as log:
                 for line in process.stdout:
+                    event_sequence += 1
                     try:
                         event = json.loads(line)
                     except json.JSONDecodeError:
@@ -916,20 +931,49 @@ docking.
                         discovered_session = session_id
                         if session_callback is not None:
                             session_callback(session_id, session_token)
+                    event_type = event.get("type") if isinstance(event, dict) else None
+                    if self.config.agent == "codex":
+                        if event_type == "turn.started":
+                            provider_turn_index += 1
+                        elif event_type == "turn.completed" and provider_turn_index == 0:
+                            provider_turn_index = 1
+                    event_turn_index = (
+                        provider_turn_index
+                        if self.config.agent == "codex" and provider_turn_index > 0
+                        else None
+                    )
+                    event_key = f"{invocation_id}:{event_sequence}"
                     safe_event = _redact_exact_secret(_sanitize_event(event), session_token)
                     recorded_at = utcnow()
                     archive_session = discovered_session or state.get("session_id")
                     if archive_session is None:
-                        pending_history.append((recorded_at, safe_event))
+                        pending_history.append(
+                            (recorded_at, safe_event, event_key, event_turn_index)
+                        )
                     else:
-                        for pending_at, pending_event in pending_history:
+                        for pending_at, pending_event, pending_key, pending_turn in pending_history:
                             self._archive_provider_event(
-                                archive_session, pending_event, pending_at
+                                archive_session, pending_event, pending_at,
+                                event_key=pending_key,
+                                provider_invocation_id=invocation_id,
+                                provider_turn_index=pending_turn,
                             )
                         pending_history.clear()
-                        self._archive_provider_event(archive_session, safe_event, recorded_at)
+                        self._archive_provider_event(
+                            archive_session, safe_event, recorded_at,
+                            event_key=event_key,
+                            provider_invocation_id=invocation_id,
+                            provider_turn_index=event_turn_index,
+                        )
                     print(canonical_json(safe_event), flush=True)
-                    log.write(canonical_json({"recorded_at": recorded_at, "event": safe_event}) + "\n")
+                    log.write(canonical_json({
+                        "recorded_at": recorded_at,
+                        "provider_session_id": archive_session,
+                        "provider_event_key": event_key,
+                        "provider_invocation_id": invocation_id,
+                        "provider_turn_index": event_turn_index,
+                        "event": safe_event,
+                    }) + "\n")
                     log.flush()
             return process.wait(), discovered_session
         except BaseException:

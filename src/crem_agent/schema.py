@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -369,6 +369,9 @@ def _create_base(conn: sqlite3.Connection) -> None:
             history_event_id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL REFERENCES agent_provider_sessions(session_id),
             sequence INTEGER NOT NULL CHECK (sequence > 0),
+            event_key TEXT NOT NULL,
+            provider_invocation_id TEXT NOT NULL,
+            provider_turn_index INTEGER CHECK (provider_turn_index > 0),
             archive_name TEXT NOT NULL,
             archive_offset INTEGER NOT NULL CHECK (archive_offset >= 0),
             compressed_size INTEGER NOT NULL CHECK (compressed_size > 0),
@@ -377,7 +380,8 @@ def _create_base(conn: sqlite3.Connection) -> None:
             event_type TEXT,
             iteration_id INTEGER REFERENCES agent_iterations(iteration_id),
             recorded_at TEXT NOT NULL,
-            UNIQUE(session_id, sequence)
+            UNIQUE(session_id, sequence),
+            UNIQUE(session_id, event_key)
         );
         CREATE INDEX IF NOT EXISTS idx_agent_provider_history_session
             ON agent_provider_history_events(session_id, sequence);

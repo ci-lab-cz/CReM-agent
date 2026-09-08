@@ -22,9 +22,23 @@ def _service_with_session(run_db, session_id=SESSION_1):
     return service
 
 
+def _archive(
+    service, session_id, event, recorded_at, *, event_key=None,
+    invocation_id=None, turn_index=None,
+):
+    ordinal = getattr(service, "_test_archive_ordinal", 0) + 1
+    service._test_archive_ordinal = ordinal
+    return service.archive_provider_event(
+        session_id, event, recorded_at,
+        event_key=event_key or f"test-event-{ordinal:04d}",
+        provider_invocation_id=invocation_id or f"test-invocation-{ordinal:04d}",
+        provider_turn_index=turn_index,
+    )
+
+
 def test_provider_events_are_sanitized_and_stored_as_gzip_members(run_db):
     service = _service_with_session(run_db)
-    first = service.archive_provider_event(SESSION_1, {
+    first = _archive(service, SESSION_1, {
         "type": "agent_message",
         "message": (
             "zinc hypothesis from /home/user/other-run/result.sdf and "
@@ -33,7 +47,7 @@ def test_provider_events_are_sanitized_and_stored_as_gzip_members(run_db):
         "authorization": "Bearer provider-secret-value",
         "candidate_token": "scientific-candidate-token",
     }, "2026-09-04T10:00:00+00:00")
-    second = service.archive_provider_event(SESSION_1, {
+    second = _archive(service, SESSION_1, {
         "type": "tool_result", "message": "second event",
     }, "2026-09-04T10:00:01+00:00")
 
@@ -53,11 +67,41 @@ def test_provider_events_are_sanitized_and_stored_as_gzip_members(run_db):
     assert "archive_path" not in sessions["sessions"][0]
 
 
+def test_provider_event_archival_is_idempotent_and_rejects_key_conflicts(run_db):
+    service = _service_with_session(run_db)
+    event = {"type": "turn.completed", "usage": {"output_tokens": 7}}
+    first = _archive(
+        service, SESSION_1, event, "2026-09-04T10:00:00+00:00",
+        event_key="stable-event-0001", invocation_id="stable-invocation-0001",
+        turn_index=1,
+    )
+    second = _archive(
+        service, SESSION_1, event, "2026-09-04T10:00:00+00:00",
+        event_key="stable-event-0001", invocation_id="stable-invocation-0001",
+        turn_index=1,
+    )
+
+    assert first["sequence"] == second["sequence"] == 1
+    assert first["reused"] is False and second["reused"] is True
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM agent_provider_history_events"
+        ).fetchone()[0] == 1
+    with pytest.raises(StateError, match="conflicts"):
+        _archive(
+            service, SESSION_1,
+            {"type": "turn.completed", "usage": {"output_tokens": 8}},
+            "2026-09-04T10:00:00+00:00",
+            event_key="stable-event-0001", invocation_id="stable-invocation-0001",
+            turn_index=1,
+        )
+
+
 def test_history_search_is_bounded_filterable_paginated_and_audited(run_db, repo):
     service = _service_with_session(run_db)
     iteration = repo.start_iteration()["iteration_id"]
     for mol_id in ("candidate-a", "candidate-b"):
-        service.archive_provider_event(SESSION_1, {
+        _archive(service, SESSION_1, {
             "type": "command_execution", "tool": "analyze_interactions",
             "mol_id": mol_id, "hypothesis_id": 7,
             "message": f"zinc contact for {mol_id}",
@@ -89,7 +133,7 @@ def test_history_search_is_bounded_filterable_paginated_and_audited(run_db, repo
 def test_history_search_stops_at_uncompressed_scan_budget(run_db, monkeypatch):
     service = _service_with_session(run_db)
     for message in ("first filler", "second target", "third target"):
-        service.archive_provider_event(
+        _archive(service,
             SESSION_1, {"type": "agent_message", "message": message},
             "2026-09-04T10:00:00+00:00",
         )
@@ -110,7 +154,7 @@ def test_history_search_stops_at_uncompressed_scan_budget(run_db, monkeypatch):
 def test_history_page_can_reconstruct_large_unicode_event_with_bounded_responses(run_db):
     service = _service_with_session(run_db)
     message = "αβγδ" * 9000
-    service.archive_provider_event(
+    _archive(service,
         SESSION_1, {"type": "agent_message", "message": message},
         "2026-09-04T10:00:00+00:00",
     )
@@ -139,11 +183,11 @@ def test_history_page_can_reconstruct_large_unicode_event_with_bounded_responses
 
 def test_history_page_advances_from_exact_event_boundary_cursor(run_db):
     service = _service_with_session(run_db)
-    service.archive_provider_event(
+    _archive(service,
         SESSION_1, {"type": "agent_message", "message": "first"},
         "2026-09-04T10:00:00+00:00",
     )
-    service.archive_provider_event(
+    _archive(service,
         SESSION_1, {"type": "agent_message", "message": "second"},
         "2026-09-04T10:00:01+00:00",
     )
@@ -164,7 +208,7 @@ def test_history_page_advances_from_exact_event_boundary_cursor(run_db):
 
 def test_session_listing_uses_stable_cursor_without_exposing_archives(run_db):
     service = _service_with_session(run_db)
-    service.archive_provider_event(
+    _archive(service,
         SESSION_1, {"type": "agent_message", "message": "one"},
         "2026-09-04T10:00:00+00:00",
     )
@@ -188,7 +232,7 @@ def test_session_listing_uses_stable_cursor_without_exposing_archives(run_db):
 
 def test_history_integrity_failure_is_not_silently_returned(run_db):
     service = _service_with_session(run_db)
-    service.archive_provider_event(
+    _archive(service,
         SESSION_1, {"type": "agent_message", "message": "evidence"},
         "2026-09-04T10:00:00+00:00",
     )
@@ -210,7 +254,7 @@ def test_trailing_events_can_be_archived_after_session_retirement(run_db):
             ("2026-09-04T10:00:00+00:00", SESSION_1),
         )
 
-    result = service.archive_provider_event(
+    result = _archive(service,
         SESSION_1, {"type": "turn.completed", "message": "final provider event"},
         "2026-09-04T10:00:01+00:00",
     )
@@ -227,20 +271,20 @@ def test_provider_usage_is_reconstructed_across_terminal_and_retired_sessions(ru
         )
     service = AgentService(run_db)
     service.register_provider_session(SESSION_1, "claude", "test-model")
-    service.archive_provider_event(SESSION_1, {
+    _archive(service, SESSION_1, {
         "type": "assistant", "session_id": SESSION_1,
         "message": {"role": "assistant", "usage": {
             "input_tokens": 200, "cache_creation_input_tokens": 300,
             "cache_read_input_tokens": 500, "output_tokens": 700,
         }},
     }, "2026-09-04T10:00:00+00:00")
-    service.archive_provider_event(SESSION_1, {
+    _archive(service, SESSION_1, {
         "type": "result", "session_id": SESSION_1, "num_turns": 3, "usage": {
             "input_tokens": 2, "cache_creation_input_tokens": 3,
             "cache_read_input_tokens": 5, "output_tokens": 7,
         }, "total_cost_usd": 0.25,
     }, "2026-09-04T10:00:00+00:00")
-    service.archive_provider_event(SESSION_1, {
+    _archive(service, SESSION_1, {
         "type": "result", "session_id": SESSION_1, "num_turns": 3, "usage": {
             "input_tokens": 2, "cache_creation_input_tokens": 3,
             "cache_read_input_tokens": 5, "output_tokens": 7,
@@ -253,7 +297,7 @@ def test_provider_usage_is_reconstructed_across_terminal_and_retired_sessions(ru
             ("2026-09-04T10:00:01+00:00", SESSION_1),
         )
     service.register_provider_session(SESSION_2, "claude", "test-model")
-    service.archive_provider_event(SESSION_2, {
+    _archive(service, SESSION_2, {
         "type": "result", "session_id": SESSION_2, "num_turns": 4, "usage": {
             "input_tokens": 13, "cache_creation_input_tokens": 17,
             "cache_read_input_tokens": 19, "output_tokens": 23,
@@ -285,7 +329,7 @@ def test_history_tools_are_available_through_isolated_rpc_boundary(tmp_path, run
         conn.execute("UPDATE run_metadata SET agent_model='test-model'")
     service = AgentService(run_dir / "run.sqlite")
     service.register_provider_session(SESSION_1, "codex", "test-model")
-    service.archive_provider_event(
+    _archive(service,
         SESSION_1, {"type": "agent_message", "message": "zinc coordination evidence"},
         "2026-09-04T10:00:00+00:00",
     )
