@@ -341,6 +341,43 @@ def test_isolated_interactions_fall_back_to_archived_receptor(tmp_path, run_db):
     assert captured["receptor"] == receptor
 
 
+def test_isolated_pose_tools_use_archived_protein_h(tmp_path, run_db, monkeypatch):
+    store = _store_with_run(tmp_path, run_db)
+    run_dir = store.run_dir("test-run")
+    protein_h = run_dir / "inputs" / "analysis" / "protein_h.pdb"
+    protein_h.parent.mkdir(parents=True)
+    protein_h.write_text("ATOM hydrogenated\n")
+    digest = hashlib.sha256(protein_h.read_bytes()).hexdigest()
+    (run_dir / "metadata" / "boundary.json").write_text(json.dumps({
+        "analysis_inputs": [{"logical_name": "protein_h.pdb", "sha256": digest}],
+    }))
+    captured = []
+    monkeypatch.setattr(
+        "crem_agent.tool_api.inspect_pose",
+        lambda *args, **kwargs: captured.append((args, kwargs)) or {"kind": "summary"},
+    )
+    monkeypatch.setattr(
+        "crem_agent.tool_api.get_pose_atoms",
+        lambda *args, **kwargs: captured.append((args, kwargs)) or {"kind": "atoms"},
+    )
+    service = SimpleNamespace(
+        db_path=store.db_path("test-run"), repo=object(),
+        metadata={"config_json": "{}", "docking_score_direction": "minimize"},
+    )
+
+    assert dispatch_tool(
+        service, "inspect_pose", {"mol_id": "mol-1"}, isolated=True
+    ) == {"kind": "summary"}
+    assert captured[-1][1]["protein"] == protein_h
+    assert captured[-1][1]["protein_logical_name"] == "protein_h.pdb"
+    assert captured[-1][1]["score_direction"] == "minimize"
+    assert dispatch_tool(
+        service, "get_pose_atoms", {"mol_id": "mol-1", "limit": 5}, isolated=True
+    ) == {"kind": "atoms"}
+    assert captured[-1][1]["protein"] == protein_h
+    assert captured[-1][1]["limit"] == 5
+
+
 def test_server_rejects_service_source_drift(tmp_path, run_db):
     store = _store_with_run(tmp_path, run_db)
     with connect(store.db_path("test-run")) as conn:

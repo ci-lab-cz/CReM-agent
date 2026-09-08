@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from rdkit import Chem
@@ -9,6 +10,12 @@ from rdkit import Chem
 from .errors import ConfigurationError, StateError
 from .repository import RunRepository
 from .chemistry import mol_from_smiles
+from .schema import connect
+
+
+_POSE_ATOM_DEFAULT_LIMIT = 25
+_POSE_ATOM_MAX_LIMIT = 100
+_POSE_RESPONSE_MAX_BYTES = 32 * 1024
 
 
 def ligand_atom_mapping(smiles: str, pose: Chem.Mol, mol_block: str) -> dict:
@@ -203,25 +210,292 @@ def _jsonable(value):
     return str(value)
 
 
-def inspect_pose(repo: RunRepository, mol_id: str) -> dict:
+def _load_pose(repo: RunRepository, mol_id: str):
     row = repo.molecule(mol_id)["molecule"]
     if row["docking_status"] != "SUCCESS" or not row["mol_block"]:
         raise StateError("a successful stored mol_block is required")
     mol = Chem.MolFromMolBlock(row["mol_block"], removeHs=False)
     if mol is None:
         raise StateError("stored mol_block cannot be parsed")
+    mapping = ligand_atom_mapping_with_preparation(
+        row["smi"], mol, row["mol_block"], row["raw_block"])
+    return row, mol, mapping
+
+
+def _protein_element(atom_name: str, element_field: str) -> str:
+    element = element_field.strip().title()
+    if element:
+        return element
+    letters = "".join(character for character in atom_name if character.isalpha())
+    return letters[:1].upper() or "?"
+
+
+def _read_protein_atoms(protein: Path) -> list[dict]:
+    records = []
+    try:
+        lines = protein.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise StateError("archived analysis protein cannot be read") from exc
+    for line_number, line in enumerate(lines, 1):
+        if not line.startswith(("ATOM  ", "HETATM")):
+            continue
+        try:
+            coordinates = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+        except (ValueError, IndexError):
+            continue
+        if not all(math.isfinite(value) for value in coordinates):
+            continue
+        atom_name = line[12:16].strip()
+        try:
+            atom_serial = int(line[6:11])
+        except ValueError:
+            atom_serial = None
+        try:
+            residue_number = int(line[22:26])
+        except ValueError:
+            residue_number = None
+        records.append({
+            "protein_atom_id": atom_serial,
+            "protein_atom_name": atom_name or None,
+            "protein_element": _protein_element(
+                atom_name, line[76:78] if len(line) >= 78 else ""
+            ),
+            "protein_residue": {
+                "name": line[17:20].strip() or None,
+                "number": residue_number,
+                "chain": line[21:22].strip() or None,
+                "insertion_code": line[26:27].strip() or None,
+            },
+            "record_type": line[:6].strip(),
+            "coordinates_angstrom": coordinates,
+            "_stable_order": (atom_serial is None, atom_serial or line_number, line_number),
+        })
+    return records
+
+
+def _closest_protein_atom(coordinates, protein_atoms: list[dict]) -> dict | None:
+    if coordinates is None or not protein_atoms:
+        return None
+    closest = min(
+        protein_atoms,
+        key=lambda atom: (
+            sum((coordinates[index] - atom["coordinates_angstrom"][index]) ** 2
+                for index in range(3)),
+            atom["_stable_order"],
+        ),
+    )
+    distance = math.sqrt(sum(
+        (coordinates[index] - closest["coordinates_angstrom"][index]) ** 2
+        for index in range(3)
+    ))
+    return {
+        key: value for key, value in closest.items()
+        if key not in {"coordinates_angstrom", "_stable_order"}
+    } | {"distance_angstrom": distance}
+
+
+def _protein_context(
+    protein: Path | None, logical_name: str | None,
+) -> tuple[list[dict], dict]:
+    if protein is None:
+        return [], {"available": False, "reason": "no analysis protein is configured"}
+    atoms = _read_protein_atoms(protein)
+    if not atoms:
+        return [], {
+            "available": False,
+            "reason": "analysis protein has no readable atom coordinates",
+        }
+    return atoms, {
+        "available": True,
+        "source": logical_name,
+        "protein_atom_count": len(atoms),
+    }
+
+
+def _coordinates(conformer, atom_id: int) -> list[float] | None:
+    if conformer is None:
+        return None
+    point = conformer.GetAtomPosition(atom_id)
+    coordinates = [float(point.x), float(point.y), float(point.z)]
+    return coordinates if all(math.isfinite(value) for value in coordinates) else None
+
+
+def _mapping_summary(mapping: dict) -> dict:
+    summary = {
+        key: mapping.get(key) for key in (
+            "status", "reason", "method", "atom_id_basis", "input_smiles_sha256",
+            "pose_sha256", "equivalent_mapping_count",
+        ) if mapping.get(key) is not None
+    }
+    summary["mapped_heavy_atom_count"] = len(mapping["atoms"])
+    return summary
+
+
+def _prolif_analysis_ids(repo: RunRepository, mol_id: str) -> tuple[list[int], int]:
+    with connect(repo.path, readonly=True) as conn:
+        count = int(conn.execute(
+            """SELECT COUNT(*) FROM agent_analyses
+               WHERE mol_id=? AND analysis_type='PROLIF'""",
+            (mol_id,),
+        ).fetchone()[0])
+        ids = [int(row[0]) for row in conn.execute(
+            """SELECT analysis_id FROM agent_analyses
+               WHERE mol_id=? AND analysis_type='PROLIF'
+               ORDER BY analysis_id DESC LIMIT 100""",
+            (mol_id,),
+        )]
+    return list(reversed(ids)), count
+
+
+def inspect_pose(
+    repo: RunRepository,
+    mol_id: str,
+    *,
+    protein: Path | None = None,
+    protein_logical_name: str | None = None,
+    score_direction: str = "minimize",
+) -> dict:
+    """Return bounded pose metadata without placing atom coordinates in provider context."""
+    row, mol, mapping = _load_pose(repo, mol_id)
     conformer = mol.GetConformer() if mol.GetNumConformers() else None
-    atoms = []
-    for atom in mol.GetAtoms():
-        item = {"atom_id": atom.GetIdx(), "element": atom.GetSymbol()}
-        if conformer:
-            point = conformer.GetAtomPosition(atom.GetIdx())
-            item["coordinates"] = [point.x, point.y, point.z]
-        atoms.append(item)
-    return {"mol_id": mol_id, "docking_score": row["docking_score"], "smiles": row["smi"], "atoms": atoms,
-            "crem_atom_mapping": ligand_atom_mapping_with_preparation(
-                row["smi"], mol, row["mol_block"], row["raw_block"]),
-            "raw_block_available": bool(row["raw_block"])}
+    heavy_atom_ids = [atom.GetIdx() for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1]
+    geometry_atom_ids = heavy_atom_ids or list(range(mol.GetNumAtoms()))
+    points = [_coordinates(conformer, atom_id) for atom_id in geometry_atom_ids]
+    points = [point for point in points if point is not None]
+    centroid = (
+        [sum(point[axis] for point in points) / len(points) for axis in range(3)]
+        if points else None
+    )
+    minima = [min(point[axis] for point in points) for axis in range(3)] if points else None
+    maxima = [max(point[axis] for point in points) for axis in range(3)] if points else None
+    protein_atoms, protein_status = _protein_context(protein, protein_logical_name)
+    mapped_by_pose = {
+        atom["pose_atom_id"]: atom["crem_atom_id"] for atom in mapping["atoms"]
+    }
+    closest_candidates = []
+    for atom_id in geometry_atom_ids:
+        contact = _closest_protein_atom(_coordinates(conformer, atom_id), protein_atoms)
+        if contact is not None:
+            closest_candidates.append((contact["distance_angstrom"], atom_id, contact))
+    if closest_candidates:
+        _, atom_id, contact = min(closest_candidates, key=lambda item: (item[0], item[1]))
+        closest_overall = {
+            "available": True,
+            "source": protein_status["source"],
+            "ligand_basis": "heavy_atoms" if heavy_atom_ids else "all_atoms",
+            "ligand_pose_atom_id": atom_id,
+            "ligand_crem_atom_id": mapped_by_pose.get(atom_id),
+            **contact,
+        }
+    else:
+        closest_overall = {**protein_status, "available": False}
+    prolif_analysis_ids, prolif_analysis_count = _prolif_analysis_ids(repo, mol_id)
+    return {
+        "mol_id": mol_id,
+        "smiles": row["smi"],
+        "docking_score": row["docking_score"],
+        "score_direction": score_direction,
+        "atom_counts": {"total": mol.GetNumAtoms(), "heavy": len(heavy_atom_ids)},
+        "conformer_count": mol.GetNumConformers(),
+        "conformer_available": conformer is not None,
+        "has_3d": bool(conformer is not None and conformer.Is3D()),
+        "geometry": {
+            "basis": "heavy_atoms" if heavy_atom_ids else "all_atoms",
+            "centroid_angstrom": centroid,
+            "bounding_box_angstrom": None if minima is None else {
+                "minimum": minima,
+                "maximum": maxima,
+                "dimensions": [maxima[axis] - minima[axis] for axis in range(3)],
+            },
+        },
+        "crem_atom_mapping": _mapping_summary(mapping),
+        "closest_protein_contact": closest_overall,
+        "detail_available": {
+            "pose_atoms": mol.GetNumAtoms() > 0,
+            "mol_block": bool(row["mol_block"]),
+            "raw_pose_block": bool(row["raw_block"]),
+        },
+        "prolif_analysis_ids": prolif_analysis_ids,
+        "prolif_analysis_count": prolif_analysis_count,
+        "prolif_analysis_ids_truncated": prolif_analysis_count > len(prolif_analysis_ids),
+    }
+
+
+def get_pose_atoms(
+    repo: RunRepository,
+    mol_id: str,
+    *,
+    protein: Path | None = None,
+    protein_logical_name: str | None = None,
+    offset: int = 0,
+    limit: int = _POSE_ATOM_DEFAULT_LIMIT,
+) -> dict:
+    """Return one deterministic, size-bounded page of pose atoms and contacts."""
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ConfigurationError("offset must be a non-negative integer")
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 1 <= limit <= _POSE_ATOM_MAX_LIMIT
+    ):
+        raise ConfigurationError(
+            f"limit must be an integer from 1 to {_POSE_ATOM_MAX_LIMIT}"
+        )
+    row, mol, mapping = _load_pose(repo, mol_id)
+    conformer = mol.GetConformer() if mol.GetNumConformers() else None
+    protein_atoms, protein_status = _protein_context(protein, protein_logical_name)
+    mapped_by_pose = {atom["pose_atom_id"]: atom for atom in mapping["atoms"]}
+    records = []
+    for atom in list(mol.GetAtoms())[offset:offset + limit]:
+        pose_atom_id = atom.GetIdx()
+        parent = mapped_by_pose.get(pose_atom_id)
+        coordinates = _coordinates(conformer, pose_atom_id)
+        records.append({
+            "pose_atom_id": pose_atom_id,
+            "crem_atom_id": parent["crem_atom_id"] if parent else None,
+            "element": atom.GetSymbol(),
+            "parent": None if parent is None else {
+                key: parent[key] for key in (
+                    "element", "formal_charge", "aromatic", "total_hydrogens", "neighbors"
+                )
+            },
+            "coordinates_angstrom": coordinates,
+            "closest_protein_contact": _closest_protein_atom(coordinates, protein_atoms),
+        })
+    response = {
+        "mol_id": mol_id,
+        "smiles": row["smi"],
+        "atom_mapping_status": mapping["status"],
+        "protein_contact_status": protein_status,
+        "total_atoms": mol.GetNumAtoms(),
+        "offset": offset,
+        "limit": limit,
+        "returned": 0,
+        "has_more": False,
+        "next_offset": None,
+        "atoms": [],
+    }
+    for record in records:
+        candidate = {
+            **response,
+            "atoms": [*response["atoms"], record],
+            "returned": len(response["atoms"]) + 1,
+        }
+        encoded = json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+        if len(encoded) > _POSE_RESPONSE_MAX_BYTES - 128:
+            break
+        response = candidate
+    if records and not response["atoms"]:
+        raise StateError("one pose atom exceeds the bounded response size")
+    next_offset = offset + len(response["atoms"])
+    response["has_more"] = next_offset < mol.GetNumAtoms()
+    response["next_offset"] = next_offset if response["has_more"] else None
+    final_size = len(json.dumps(
+        response, sort_keys=True, separators=(",", ":")
+    ).encode())
+    if final_size > _POSE_RESPONSE_MAX_BYTES:
+        raise StateError("bounded pose atom response exceeded 32 KiB")
+    return response
 
 
 def inspect_target(receptor: Path, docking_config: Path | None = None) -> dict:

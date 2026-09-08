@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .analysis import inspect_pose, inspect_target
+from .analysis import get_pose_atoms, inspect_pose, inspect_target
 from .chemistry import canonical_smiles, filter_reasons, properties
 from .errors import ConfigurationError, InvalidArgumentsError
 from .repository import validate_rejection_reason
@@ -20,7 +20,7 @@ ALLOWED_TOOLS = frozenset({
     "record_environment_snapshot", "record_service_environment_snapshot", "record_analysis_environment",
     "record_custom_analysis", "submit_for_docking", "dock_pending",
     "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
-    "inspect_molecule", "inspect_pose", "inspect_target", "analyze_interactions",
+    "inspect_molecule", "inspect_pose", "get_pose_atoms", "inspect_target", "analyze_interactions",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
     "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
@@ -83,6 +83,7 @@ TOOL_PARAM_SCHEMAS = {
     "list_best_molecules": _schema(optional="limit generated_only offset"),
     "inspect_molecule": _schema("mol_id"),
     "inspect_pose": _schema("mol_id"),
+    "get_pose_atoms": _schema("mol_id", "limit offset"),
     "inspect_target": _schema(optional="receptor"),
     "analyze_interactions": _schema("mol_id", "interactions iteration receptor"),
     "finish_iteration": _schema("iteration observation conclusion ranking_method state"),
@@ -232,6 +233,24 @@ def _owned_analysis_input(service: AgentService, logical_name: str) -> Path | No
     return path
 
 
+def _pose_analysis_protein(
+    service: AgentService, *, isolated: bool,
+) -> tuple[Path | None, str | None]:
+    config = json.loads(service.metadata["config_json"])
+    if isolated:
+        protein_h = _owned_analysis_input(service, "protein_h.pdb")
+        if protein_h is not None:
+            return protein_h, "protein_h.pdb"
+        return _owned_input(service, "receptor"), "receptor"
+    receptor_value = config.get("receptor")
+    if not receptor_value:
+        return None, None
+    receptor = Path(receptor_value)
+    if not receptor.is_absolute():
+        receptor = resolve_run_path(service.db_path.parent, receptor)
+    return receptor, "receptor"
+
+
 def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: bool = False):
     validate_tool_params(tool, params, isolated=isolated)
     if tool in _ACTIVE_RUN_REQUIRED_TOOLS or (
@@ -359,7 +378,16 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
     if tool == "inspect_molecule":
         return service.repo.molecule(**p)
     if tool == "inspect_pose":
-        return inspect_pose(service.repo, **p)
+        protein, logical_name = _pose_analysis_protein(service, isolated=isolated)
+        return inspect_pose(
+            service.repo, **p, protein=protein, protein_logical_name=logical_name,
+            score_direction=service.metadata["docking_score_direction"],
+        )
+    if tool == "get_pose_atoms":
+        protein, logical_name = _pose_analysis_protein(service, isolated=isolated)
+        return get_pose_atoms(
+            service.repo, **p, protein=protein, protein_logical_name=logical_name,
+        )
     if tool == "inspect_target":
         if isolated:
             if p:

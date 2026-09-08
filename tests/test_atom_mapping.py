@@ -4,8 +4,17 @@ from types import SimpleNamespace
 import pytest
 from rdkit import Chem
 
-from crem_agent.analysis import ligand_atom_mapping, ligand_atom_mapping_with_preparation, analyze_interactions
+from crem_agent.analysis import (
+    analyze_interactions,
+    get_pose_atoms,
+    inspect_pose,
+    ligand_atom_mapping,
+    ligand_atom_mapping_with_preparation,
+)
 from crem_agent.crem_adapter import CReMDatabase
+from crem_agent.errors import ConfigurationError
+from crem_agent.schema import connect
+from crem_agent.util import canonical_json, utcnow
 
 
 def _meeko_smiles_index_pairs(pdbqt: str) -> list[tuple[int, int]]:
@@ -15,6 +24,32 @@ def _meeko_smiles_index_pairs(pdbqt: str) -> list[tuple[int, int]]:
             values.extend(map(int, line.split()[3:]))
     assert len(values) % 2 == 0
     return list(zip(values[::2], values[1::2]))
+
+
+def _stored_pose(repo, smiles="CCO"):
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    conformer = Chem.Conformer(mol.GetNumAtoms())
+    for atom_id in range(mol.GetNumAtoms()):
+        conformer.SetAtomPosition(atom_id, (float(atom_id), 0.0, 0.0))
+    conformer.Set3D(True)
+    mol.AddConformer(conformer)
+    mol_block = Chem.MolToMolBlock(mol)
+    repo.insert_seed(
+        mol_id="pose-01", smiles=smiles, props=SimpleNamespace(
+            mw=1.0, rtb=0, logp=0.0, tpsa=0.0, qed=0.0, scaffold="", fcsp3_bm=0.0,
+        ), rank=1, provenance="USER_INPUT", rationale="pose fixture", metrics={},
+    )
+    repo.set_docking_result(
+        "pose-01", {"docking_score": -7.25, "mol_block": mol_block, "raw_block": "POSE"}
+    )
+    return mol
+
+
+def _pdb_atom(serial, name, residue, chain, residue_number, x, y, z, element):
+    return (
+        f"ATOM  {serial:5d} {name:>4s} {residue:>3s} {chain:1s}{residue_number:4d}    "
+        f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00          {element:>2s}\n"
+    )
 
 
 def test_reordered_pose_maps_to_parent_indices():
@@ -184,6 +219,105 @@ def test_isotope_labelled_hydrogen_is_not_silently_removed():
     assert result["status"] == "unavailable"
     assert result["reason"] == "isotope-labelled hydrogens cannot be mapped safely"
     assert result["atoms"] == []
+
+
+def test_inspect_pose_is_summary_first_with_closest_contact(repo, tmp_path):
+    mol = _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text(
+        _pdb_atom(17, "NZ", "LYS", "A", 42, 0.0, 0.0, 2.0, "N")
+        + _pdb_atom(18, "CA", "GLY", "B", 9, 20.0, 0.0, 0.0, "C")
+    )
+    with connect(repo.path) as conn:
+        conn.execute(
+            """INSERT INTO agent_analyses(
+                   mol_id,analysis_type,parameters_json,result_json,created_at
+               ) VALUES (?,'PROLIF',?,?,?)""",
+            ("pose-01", canonical_json({}), canonical_json({}), utcnow()),
+        )
+        analysis_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    result = inspect_pose(
+        repo, "pose-01", protein=protein, protein_logical_name="protein_h.pdb",
+        score_direction="minimize",
+    )
+
+    assert result["smiles"] == "CCO"
+    assert result["docking_score"] == -7.25
+    assert result["score_direction"] == "minimize"
+    assert result["atom_counts"] == {"total": mol.GetNumAtoms(), "heavy": 3}
+    assert result["conformer_available"] is True
+    assert result["has_3d"] is True
+    assert result["geometry"]["centroid_angstrom"] == pytest.approx([1.0, 0.0, 0.0])
+    assert result["geometry"]["bounding_box_angstrom"]["dimensions"] == [2.0, 0.0, 0.0]
+    assert result["crem_atom_mapping"]["status"] == "exact"
+    assert "atoms" not in result["crem_atom_mapping"]
+    assert "atoms" not in result
+    assert result["closest_protein_contact"]["protein_residue"] == {
+        "name": "LYS", "number": 42, "chain": "A", "insertion_code": None,
+    }
+    assert result["closest_protein_contact"]["distance_angstrom"] == 2.0
+    assert result["detail_available"] == {
+        "pose_atoms": True, "mol_block": True, "raw_pose_block": True,
+    }
+    assert result["prolif_analysis_ids"] == [analysis_id]
+    assert result["prolif_analysis_count"] == 1
+    assert result["prolif_analysis_ids_truncated"] is False
+
+
+def test_get_pose_atoms_is_mapped_and_paginated(repo, tmp_path):
+    mol = _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text(_pdb_atom(5, "OD1", "ASP", "C", 7, 1.0, 3.0, 0.0, "O"))
+
+    first = get_pose_atoms(
+        repo, "pose-01", protein=protein, protein_logical_name="protein_h.pdb",
+        limit=2,
+    )
+    second = get_pose_atoms(
+        repo, "pose-01", protein=protein, protein_logical_name="protein_h.pdb",
+        offset=first["next_offset"], limit=100,
+    )
+
+    assert first["returned"] == 2
+    assert first["has_more"] is True
+    assert first["next_offset"] == 2
+    assert [atom["pose_atom_id"] for atom in first["atoms"] + second["atoms"]] == list(
+        range(mol.GetNumAtoms())
+    )
+    assert first["atoms"][0]["crem_atom_id"] == 0
+    assert first["atoms"][0]["parent"]["element"] == "C"
+    assert second["atoms"][-1]["element"] == "H"
+    assert second["atoms"][-1]["crem_atom_id"] is None
+    assert second["atoms"][-1]["parent"] is None
+    assert first["atoms"][1]["closest_protein_contact"]["protein_residue"]["name"] == "ASP"
+
+
+def test_inspect_pose_bounds_associated_prolif_ids(repo):
+    _stored_pose(repo)
+    with connect(repo.path) as conn:
+        conn.executemany(
+            """INSERT INTO agent_analyses(
+                   mol_id,analysis_type,parameters_json,result_json,created_at
+               ) VALUES (?,'PROLIF',?,?,?)""",
+            [("pose-01", "{}", "{}", utcnow()) for _ in range(101)],
+        )
+
+    result = inspect_pose(repo, "pose-01")
+
+    assert result["prolif_analysis_count"] == 101
+    assert len(result["prolif_analysis_ids"]) == 100
+    assert result["prolif_analysis_ids"] == list(range(2, 102))
+    assert result["prolif_analysis_ids_truncated"] is True
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"limit": 0}, {"limit": 101}, {"limit": True}, {"offset": -1}, {"offset": True},
+])
+def test_get_pose_atoms_rejects_invalid_page(repo, kwargs):
+    _stored_pose(repo)
+    with pytest.raises(ConfigurationError):
+        get_pose_atoms(repo, "pose-01", **kwargs)
 
 
 def test_chemistry_and_stereo_mismatches_are_unavailable():

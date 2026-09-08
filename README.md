@@ -298,7 +298,7 @@ The interface includes:
 - run/state: `inspect_run_state`, `resume_run`, `start_iteration`, `finish_iteration`, `stop_run`, `summary`;
 - seeds/CReM: `query_seed_fragments`, `select_crem_seeds`, `inspect_crem_db`, `inspect_atoms`, `query_compatible_fragments`, `inspect_fragment`, `apply_crem_operation`, `apply_multistep_path`;
 - candidates: `get_candidate_properties`, `filter_candidates`, `deduplicate_candidates`, `record_hypothesis`, `record_rejection`, `reject_candidate_token`, `record_shortlist`, `submit_for_docking`;
-- docking/results: `dock_seeds`, `dock_pending`, `get_docking_results`, `list_best_molecules`, `inspect_molecule`, `inspect_pose`, `get_budget_status`, `get_top100_status`;
+- docking/results: `dock_seeds`, `dock_pending`, `get_docking_results`, `list_best_molecules`, `inspect_molecule`, `inspect_pose`, `get_pose_atoms`, `get_budget_status`, `get_top100_status`;
 - optional analysis: `inspect_target`, `analyze_interactions`, `record_custom_analysis`, `import_artifact`, `export_readonly_snapshot`;
 - environment audit: `record_service_environment_snapshot` records the pinned deterministic service;
   the compatibility alias `record_environment_snapshot` has the same service-only meaning.

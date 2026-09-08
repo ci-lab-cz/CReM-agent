@@ -191,6 +191,8 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "exactly one SMILES string" in manifest["tools"]["get_candidate_properties"]["notes"]
     assert "scope is IN_RUN or POSTHOC" in manifest["tools"]["apply_crem_operation"]["notes"]
     assert "automatically uses" in manifest["tools"]["analyze_interactions"]["notes"]
+    assert "without atom coordinates" in manifest["tools"]["inspect_pose"]["notes"]
+    assert "capped at 100" in manifest["tools"]["get_pose_atoms"]["notes"]
     assert (
         "exact queried parent"
         in manifest["tools"]["query_compatible_fragments"]["notes"]
