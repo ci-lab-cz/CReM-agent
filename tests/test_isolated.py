@@ -604,6 +604,7 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
         "exploratory_products_returned": 27,
         "path_step_products_returned": 10,
         "candidate_tokens_created": 10,
+        "candidate_tokens_expired": 3,
         "unique_candidates_submitted": 10,
         "pending_candidate_dockings": 2,
         "successful_candidate_dockings": 7,
@@ -626,7 +627,10 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
     output = capsys.readouterr().out
     assert "task='dock candidate batch' iteration=2 status=started" in output
     assert "iteration=2 phase=DOCKING generation_requests=15 products_returned=37" in output
-    assert "products_exploratory=27 products_path_steps=10 candidate_tokens=10" in output
+    assert (
+        "products_exploratory=27 products_path_steps=10 candidate_tokens=10 "
+        "candidate_tokens_expired=3" in output
+    )
     assert "candidates_submitted=10 candidates_docked=7 candidates_failed=1 candidates_pending=2" in output
     assert "best_score=-9.126 direction=minimize" in output
     assert "remaining=43/50 seeds=10/10 docked_seeds=9/10" in output
@@ -641,6 +645,7 @@ def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
         "exploratory_products_returned": 32,
         "path_step_products_returned": 10,
         "candidate_tokens_created": 10,
+        "candidate_tokens_expired": 4,
         "unique_candidates_submitted": 10,
         "pending_candidate_dockings": 1,
         "successful_candidate_dockings": 19,
@@ -672,7 +677,10 @@ def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):
     assert "task='dock candidate batch' iteration=3 status=started" in lines[0]
     assert "generation_requests=18 products_returned=42 products_exploratory=32" in lines[1]
     assert "products_path_steps=10" in lines[1]
-    assert "candidate_tokens=10 candidates_submitted=10 candidates_docked=19" in lines[1]
+    assert (
+        "candidate_tokens=10 candidate_tokens_expired=4 "
+        "candidates_submitted=10 candidates_docked=19" in lines[1]
+    )
     assert "best_score=-10.250" in lines[1]
     assert "seeds=10/10 docked_seeds=10/10" in lines[1]
     assert all("provider=claude session=session-1234" in line for line in lines)

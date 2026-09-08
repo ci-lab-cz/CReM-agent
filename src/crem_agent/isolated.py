@@ -614,6 +614,8 @@ def _report_provider_usage(run_id: str, usage: dict, *, progress_path: Path | No
         fields.insert(4, f"usage_status={usage['status']}")
     if isinstance(usage.get("sessions_count"), int):
         fields.insert(5, f"usage_sessions={usage['sessions_count']}")
+    if isinstance(usage.get("turns_count"), int):
+        fields.append(f"usage_turns={usage['turns_count']}")
     reasoning = usage.get("reasoning_output_tokens")
     if isinstance(reasoning, int) and reasoning:
         fields.append(f"tokens_reasoning_output={reasoning}")
@@ -625,6 +627,12 @@ def _report_provider_usage(run_id: str, usage: dict, *, progress_path: Path | No
     conflicting = usage.get("conflicting_terminal_sessions")
     if isinstance(conflicting, int) and conflicting:
         fields.append(f"conflicting_terminal_sessions={conflicting}")
+    missing_turns = usage.get("missing_terminal_turns")
+    if isinstance(missing_turns, int) and missing_turns:
+        fields.append(f"missing_terminal_turns={missing_turns}")
+    conflicting_turns = usage.get("conflicting_terminal_turns")
+    if isinstance(conflicting_turns, int) and conflicting_turns:
+        fields.append(f"conflicting_terminal_turns={conflicting_turns}")
     _emit_progress(
         " ".join(fields), progress_path=progress_path, provider=provider,
         session_state=session_state,
@@ -668,6 +676,7 @@ def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
         f"products_exploratory={status['exploratory_products_returned']}",
         f"products_path_steps={status['path_step_products_returned']}",
         f"candidate_tokens={status['candidate_tokens_created']}",
+        f"candidate_tokens_expired={status['candidate_tokens_expired']}",
         f"candidates_submitted={status['unique_candidates_submitted']}",
         f"candidates_docked={status['successful_candidate_dockings']}",
         f"candidates_failed={status['failed_candidate_dockings']}",

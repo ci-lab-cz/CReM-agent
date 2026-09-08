@@ -1117,6 +1117,9 @@ class AgentService:
                 payload = self._read_history_payload(row)
                 yield {
                     "provider_session_id": row["session_id"],
+                    "provider_event_key": row["event_key"],
+                    "provider_invocation_id": row["provider_invocation_id"],
+                    "provider_turn_index": row["provider_turn_index"],
                     "event": payload["event"],
                 }
 
@@ -1542,7 +1545,8 @@ class AgentService:
                                      THEN returned_candidates ELSE 0 END),0),
                    COALESCE(SUM(CASE WHEN tool='apply_multistep_path'
                                      THEN returned_candidates ELSE 0 END),0),
-                   COUNT(DISTINCT candidate_token)
+                   COUNT(DISTINCT candidate_token),
+                   (SELECT COUNT(*) FROM agent_candidate_tokens WHERE status='EXPIRED')
                FROM agent_generation_events WHERE scope='IN_RUN'"""
         ).fetchone()
         return {
@@ -1551,6 +1555,7 @@ class AgentService:
             "exploratory_products_returned": int(row[2]),
             "path_step_products_returned": int(row[3]),
             "candidate_tokens_created": int(row[4]),
+            "candidate_tokens_expired": int(row[5]),
         }
 
     def add_user_seeds(self, path: Path) -> list[str]:
@@ -2272,11 +2277,17 @@ class AgentService:
                 raise StateError(f"unknown iteration: {iteration}")
             after = self.repo.generated_success_count(conn)
             best = self.repo._best_raw_docking_score(conn, self.metadata["docking_score_direction"])
+            finished_at = utcnow()
+            conn.execute(
+                """UPDATE agent_candidate_tokens SET status='EXPIRED',expired_at=?
+                   WHERE iteration_id=? AND status='READY'""",
+                (finished_at, iteration),
+            )
             conn.execute(
                 """UPDATE agent_iterations SET status='COMPLETE',end_time=?,success_count_after=?,remaining_budget=?,
                    best_score_after=?,top_scaffold_count=?,top_ringless_fraction=?,observation_summary=?,
                    iteration_conclusion=?,ranking_method_json=? WHERE iteration_id=?""",
-                (utcnow(), after, max(self.metadata["max_successful_dockings"] - after, 0), best,
+                (finished_at, after, max(self.metadata["max_successful_dockings"] - after, 0), best,
                  top["distinct_scaffolds"], top["ringless_fraction"], observation, conclusion,
                  ranking_json, iteration),
             )

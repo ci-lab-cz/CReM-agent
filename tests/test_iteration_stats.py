@@ -74,6 +74,7 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         "exploratory_products_returned": 2,
         "path_step_products_returned": 3,
         "candidate_tokens_created": 1,
+        "candidate_tokens_expired": 0,
         "unique_candidates_submitted": 0,
         "pending_candidate_dockings": 0,
         "successful_candidate_dockings": 0,
@@ -96,6 +97,7 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         "exploratory_products_returned": 2,
         "path_step_products_returned": 3,
         "candidate_tokens_created": 1,
+        "candidate_tokens_expired": 0,
         "unique_candidates_submitted": 0,
         "pending_candidate_dockings": 0,
         "successful_candidate_dockings": 0,
@@ -195,6 +197,43 @@ def test_inspection_and_finish_reconcile_generation_cache(run_db, repo, monkeypa
                       number_transformation_steps FROM agent_iterations WHERE iteration_id=1"""
         ).fetchone()
     assert tuple(row) == (1, 1, 0)
+
+
+def test_finish_expires_ready_tokens_without_rejecting_or_blacklisting_molecule(
+    run_db, repo, monkeypatch,
+):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+    monkeypatch.setattr(
+        service.crem, "apply_path",
+        lambda *_args, **_kwargs: [{"product_smiles": "CCN", "enumerated_products": 1}],
+    )
+    first = service.apply_path(
+        [{"operation": "grow"}], primary_parent_id="seed-01", event_key="first-path",
+    )
+
+    finished = service.finish_iteration(
+        1, observation="not selected", conclusion="continue", ranking_method={}, state={},
+    )
+
+    with connect(run_db, readonly=True) as conn:
+        token = conn.execute(
+            "SELECT status,expired_at,rejected_at,rejection_id FROM agent_candidate_tokens WHERE token=?",
+            (first["candidate_token"],),
+        ).fetchone()
+        rejection_count = conn.execute("SELECT COUNT(*) FROM agent_rejections").fetchone()[0]
+    assert token[0] == "EXPIRED" and token[1] is not None
+    assert token[2] is None and token[3] is None and rejection_count == 0
+    assert finished["generation_metrics"]["candidate_tokens_expired"] == 1
+
+    repo.start_iteration()
+    second = service.apply_path(
+        [{"operation": "grow"}], primary_parent_id="seed-01", event_key="second-path",
+    )
+    assert second["candidate_smiles"] == first["candidate_smiles"]
+    assert second["candidate_token"] != first["candidate_token"]
+    assert second["status"] == "ready"
 
 
 def test_record_rejection_is_idempotent_and_authoritative(run_db, repo):

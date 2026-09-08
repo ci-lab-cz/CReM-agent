@@ -9,7 +9,7 @@ from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationErr
 from crem_agent.schema import connect
 from crem_agent.service import AgentService
 from crem_agent.tool_api import dispatch_tool, validate_tool_params
-from conftest import add_candidate, add_seed
+from conftest import add_candidate, add_seed, issue_candidate_token
 
 
 SESSION_1 = "session-00000001"
@@ -111,7 +111,13 @@ def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, 
 
 
 def test_rollover_failure_rolls_back_iteration_snapshot_and_session(run_db, repo, monkeypatch):
+    add_seed(repo)
     iteration = repo.start_iteration()["iteration_id"]
+    candidate_token = issue_candidate_token(
+        repo, parent="seed-01", source_mol_ids=["seed-01"],
+        path=[{"operation": "grow", "product_smiles": "CCN"}], final_smiles="CCN",
+        iteration=iteration,
+    )
     service = AgentService(run_db)
     _register(service)
     monkeypatch.setattr(
@@ -133,7 +139,12 @@ def test_rollover_failure_rolls_back_iteration_snapshot_and_session(run_db, repo
         session = conn.execute(
             "SELECT status FROM agent_provider_sessions WHERE session_id=?", (SESSION_1,)
         ).fetchone()[0]
+        candidate = conn.execute(
+            "SELECT status,expired_at FROM agent_candidate_tokens WHERE token=?",
+            (candidate_token,),
+        ).fetchone()
     assert (status, snapshots, session) == ("STARTED", 0, "ACTIVE")
+    assert tuple(candidate) == ("READY", None)
 
 
 def test_rollover_is_idempotent_and_completed_state_cannot_be_rewritten(run_db, repo):

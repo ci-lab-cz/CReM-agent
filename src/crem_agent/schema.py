@@ -255,9 +255,10 @@ def _create_base(conn: sqlite3.Connection) -> None:
             candidate_smiles TEXT NOT NULL,
             created_at TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'READY'
-              CHECK (status IN ('READY','SUBMITTED','REJECTED')),
+              CHECK (status IN ('READY','SUBMITTED','REJECTED','EXPIRED')),
             submitted_at TEXT,
             rejected_at TEXT,
+            expired_at TEXT,
             final_mol_id TEXT REFERENCES mols(id),
             rejection_id INTEGER REFERENCES agent_rejections(rejection_id)
         );
