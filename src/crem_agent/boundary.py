@@ -16,6 +16,7 @@ import uuid
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
+from .active_site import create_active_site_input
 from .config import RunConfig
 from .errors import ConfigurationError, StateError
 from .service import AgentService, _validate_initialized_run, initialize_run
@@ -283,7 +284,8 @@ class RunStore:
     def initialize(self, run_id: str, config: RunConfig, input_seeds: Path | None = None,
                    additional_inputs: dict[str, Path] | None = None, *,
                    isolation_mode: str = "unix-service",
-                   isolation_metadata: dict | None = None) -> dict:
+                   isolation_metadata: dict | None = None,
+                   active_site_margin_angstrom: float | None = None) -> dict:
         """Trusted administrator entry point; it is deliberately not an RPC method."""
         run_id = validate_run_id(run_id)
         if isolation_mode not in {"unix-service", "same-user-bubblewrap"}:
@@ -365,6 +367,27 @@ class RunStore:
                     "sha256": file_sha256(target),
                 })
                 _boundary_initialization_stage(f"after_additional_input:{relative.as_posix()}")
+            active_site = None
+            if active_site_margin_angstrom is not None:
+                protein_h = inputs / "analysis" / "protein_h.pdb"
+                active_site_path = inputs / "analysis" / "active_site.pdb"
+                active_site = create_active_site_input(
+                    protein_h if protein_h.is_file() else None,
+                    docking_config,
+                    inputs,
+                    active_site_path,
+                    active_site_margin_angstrom,
+                )
+                if active_site["status"] == "CREATED":
+                    digest = file_sha256(active_site_path)
+                    active_site["sha256"] = digest
+                    extra_manifest.append({
+                        "logical_name": "active_site.pdb",
+                        "sandbox_path": "/workspace/inputs/analysis/active_site.pdb",
+                        "sha256": digest,
+                        "generated": True,
+                    })
+                _boundary_initialization_stage("after_active_site_derivation")
             owned = replace(config, output_db=staging / "run.sqlite", crem_db=crem_db,
                             receptor=receptor, docking_config=docking_config, protonation=protonation)
             result = initialize_run(
@@ -379,6 +402,8 @@ class RunStore:
                 "isolation_metadata": isolation_metadata or {},
                 "analysis_inputs": extra_manifest,
             }
+            if active_site is not None:
+                manifest["active_site"] = active_site
             (staging / "metadata" / "boundary.json").write_text(
                 json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8"
             )

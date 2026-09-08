@@ -142,6 +142,12 @@ process arguments, progress logs, handoffs, and archived events.
 automatically uses and hash-validates this archived PDB; the agent does not select a
 receptor path. The file is also available for custom analysis. It is analysis-only and
 never replaces the receptor or any other component of the frozen docking protocol.
+When the archived docking configuration contains a valid Vina-style box, the launcher
+also derives `/workspace/inputs/analysis/active_site.pdb` from `protein_h.pdb`. It keeps
+whole residues with any atom inside the box expanded by `--active-site-margin` (5 Å by
+default; use `0` for a strict box), including matching waters, metals, and cofactors.
+The derived PDB is read-only, is never used for docking, and is not placed in model
+context unless the agent explicitly reads or analyzes it.
 
 Inside the namespace only `/workspace/work` and the private analysis/home/tmp areas are
 writable. The run snapshot, exact CReM DB, and archived scientific inputs are mounted

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import multiprocessing
 import os
 import re
@@ -70,6 +71,7 @@ class IsolatedRunConfig:
     model: str
     effort: str | None = None
     scientific_inputs: dict[str, Path] | None = None
+    active_site_margin_angstrom: float = 5.0
     input_seeds: Path | None = None
     bwrap_executable: Path | None = None
     max_agent_turns: int = 0
@@ -91,6 +93,15 @@ class IsolatedRunConfig:
             raise ConfigurationError(f"hydrogenated protein PDB does not exist: {protein_h}")
         if protein_h is not None and protein_h.suffix.lower() != ".pdb":
             raise ConfigurationError("--protein-h must reference a .pdb file")
+        if "active_site.pdb" in (self.scientific_inputs or {}):
+            raise ConfigurationError("active_site.pdb is reserved for the generated analysis input")
+        if (
+            isinstance(self.active_site_margin_angstrom, bool)
+            or not isinstance(self.active_site_margin_angstrom, (int, float))
+            or not math.isfinite(self.active_site_margin_angstrom)
+            or not 0 <= self.active_site_margin_angstrom <= 50
+        ):
+            raise ConfigurationError("active-site margin must be between 0 and 50 angstrom")
         workspace = self.workspace_root.expanduser().resolve()
         state = self.state_root.expanduser().resolve()
         if workspace == state or workspace.is_relative_to(state) or state.is_relative_to(workspace):
@@ -491,6 +502,27 @@ def _verify_requested_protein_h(run_dir: Path, scientific_inputs: dict[str, Path
         )
 
 
+def _verify_active_site_policy(run_dir: Path, margin_angstrom: float) -> dict:
+    try:
+        manifest = json.loads(
+            (run_dir / "metadata" / "boundary.json").read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ConfigurationError("isolated run boundary manifest is unreadable or invalid") from exc
+    active_site = manifest.get("active_site")
+    if not isinstance(active_site, dict):
+        raise ConfigurationError(
+            "run predates active-site extraction metadata; initialize a fresh run ID"
+        )
+    if active_site.get("margin_angstrom") != float(margin_angstrom):
+        raise ConfigurationError(
+            "active-site margin differs from the immutable initialization policy"
+        )
+    if active_site.get("status") not in {"CREATED", "SKIPPED"}:
+        raise ConfigurationError("active-site extraction metadata is invalid")
+    return active_site
+
+
 def _verify_isolation_manifest(run_dir: Path, expected: dict) -> None:
     try:
         manifest = json.loads((run_dir / "metadata" / "boundary.json").read_text(encoding="utf-8"))
@@ -561,6 +593,31 @@ def _print_lifecycle(run_id: str, stage: str, *, progress_path: Path | None = No
         f"[{utcnow()}] CREM-AGENT run={run_id} stage={stage}",
         progress_path=progress_path,
         provider=provider,
+        session_state=session_state,
+    )
+
+
+def _report_active_site(run_id: str, active_site: dict, *,
+                        progress_path: Path | None = None,
+                        provider: str | None = None,
+                        session_state: Path | None = None) -> None:
+    fields = [
+        f"[{utcnow()}] CREM-AGENT",
+        f"run={run_id}",
+        "stage=active-site-input",
+        f"status={_format_progress_value(active_site.get('status'))}",
+        f"margin_angstrom={_format_progress_value(active_site.get('margin_angstrom'))}",
+    ]
+    if active_site.get("status") == "CREATED":
+        fields.extend([
+            f"atoms={_format_progress_value(active_site.get('selected_atom_count'))}",
+            f"residues={_format_progress_value(active_site.get('selected_residue_count'))}",
+            "path=/workspace/inputs/analysis/active_site.pdb",
+        ])
+    else:
+        fields.append(f"reason={_format_progress_value(active_site.get('reason'))}")
+    _emit_progress(
+        " ".join(fields), progress_path=progress_path, provider=provider,
         session_state=session_state,
     )
 
@@ -933,6 +990,11 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             "--setenv", "CREM_AGENT_PROTEIN_H_PATH",
             "/workspace/inputs/analysis/protein_h.pdb",
         ))
+    if (inputs / "analysis" / "active_site.pdb").is_file():
+        command.extend((
+            "--setenv", "CREM_AGENT_ACTIVE_SITE_PATH",
+            "/workspace/inputs/analysis/active_site.pdb",
+        ))
     if provider_runtime.sandbox_executable != f"/workspace/tool/provider/{config.agent}":
         command.extend((
             "--symlink", provider_runtime.sandbox_executable,
@@ -1169,6 +1231,9 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         state_action = "resume"
         _print_lifecycle(config.run_id, "resume-run")
         _verify_requested_protein_h(run_dir, config.scientific_inputs)
+        active_site = _verify_active_site_policy(
+            run_dir, config.active_site_margin_angstrom
+        )
         service = AgentService.resume(store.db_path(config.run_id), expected=config.run_config)
         if service.metadata["agent_provider"] != config.agent or service.metadata["agent_model"] != config.model:
             raise ConfigurationError("requested agent/model differs from the existing authoritative run")
@@ -1180,6 +1245,10 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             additional_inputs=config.scientific_inputs or {},
             isolation_mode="same-user-bubblewrap",
             isolation_metadata=bwrap_provenance,
+            active_site_margin_angstrom=config.active_site_margin_angstrom,
+        )
+        active_site = _verify_active_site_policy(
+            store.run_dir(config.run_id), config.active_site_margin_angstrom
         )
         service = AgentService(store.db_path(config.run_id))
     _verify_isolation_manifest(store.run_dir(config.run_id), bwrap_provenance)
@@ -1193,6 +1262,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         "session_state": session_state,
     }
     _print_lifecycle(config.run_id, f"{state_action}-complete", **progress_context)
+    _report_active_site(config.run_id, active_site, **progress_context)
     _report_diversity_feasibility(
         config.run_id, service.top_status(), **progress_context,
     )

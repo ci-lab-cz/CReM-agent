@@ -846,6 +846,16 @@ custom analysis. For typed ProLIF analysis, call `analyze_interactions` without 
 analysis evidence only and cannot replace the frozen receptor used by authoritative
 docking.
 """
+            active_site = os.environ.get("CREM_AGENT_ACTIVE_SITE_PATH")
+            if active_site == "/workspace/inputs/analysis/active_site.pdb":
+                contract += f"""
+
+A smaller docking-box-derived protein view is available read-only at `{active_site}`.
+It contains complete residues selected around the frozen docking box and is intended
+only for optional custom pocket analysis. Its coordinates are not loaded into provider
+context automatically; read or analyze the file only when that supports a stated
+scientific decision. It cannot replace any frozen authoritative docking input.
+"""
         (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
         _atomic_json(
             self.workspace / "tool-manifest.json",

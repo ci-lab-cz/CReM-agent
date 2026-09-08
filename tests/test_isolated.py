@@ -18,6 +18,7 @@ from crem_agent.isolated import (
     ProviderRuntime,
     _PathAliases,
     _create_service_socket_directory,
+    _report_active_site,
     _report_provider_usage,
     _report_diversity_feasibility,
     _report_service_progress,
@@ -26,6 +27,7 @@ from crem_agent.isolated import (
     discover_provider_runtime,
     preflight_isolated_provider,
     _verify_analysis_inputs,
+    _verify_active_site_policy,
     _verify_isolation_manifest,
     _verify_requested_protein_h,
     build_bwrap_command,
@@ -77,6 +79,7 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     inputs.mkdir(parents=True)
     (inputs / "analysis").mkdir()
     (inputs / "analysis" / "protein_h.pdb").write_text("ATOM")
+    (inputs / "analysis" / "active_site.pdb").write_text("ATOM")
     socket_dir = sandbox / "service-host"
     socket_dir.mkdir()
     provider_home = sandbox / "provider-home" / "codex"
@@ -102,6 +105,7 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     assert "--unshare-user" in command and "--cap-drop" in command
     assert "CREM_AGENT_FILESYSTEM_ISOLATED" in command
     assert "CREM_AGENT_PROTEIN_H_PATH" in command
+    assert "CREM_AGENT_ACTIVE_SITE_PATH" in command
     assert "CREM_AGENT_MANAGEMENT_TOKEN" not in command
     assert command[-2:] != [] and "/workspace/work" in command
 
@@ -189,10 +193,21 @@ def test_resumed_protein_h_must_match_immutable_archived_input(tmp_path):
     protein_h.write_text("different")
     with pytest.raises(ConfigurationError, match="differs from the immutable input"):
         _verify_requested_protein_h(run, {"protein_h.pdb": protein_h})
-
     (metadata / "boundary.json").write_text(json.dumps({"analysis_inputs": []}))
     with pytest.raises(ConfigurationError, match="cannot be added"):
         _verify_requested_protein_h(run, {"protein_h.pdb": protein_h})
+
+
+def test_resumed_active_site_margin_is_immutable(tmp_path):
+    metadata = tmp_path / "metadata"
+    metadata.mkdir()
+    (metadata / "boundary.json").write_text(json.dumps({
+        "active_site": {"status": "CREATED", "margin_angstrom": 5.0},
+    }))
+
+    assert _verify_active_site_policy(tmp_path, 5.0)["status"] == "CREATED"
+    with pytest.raises(ConfigurationError, match="margin differs"):
+        _verify_active_site_policy(tmp_path, 0.0)
 
 
 def test_isolated_manifest_requires_matching_bwrap_provenance(tmp_path):
@@ -471,6 +486,7 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
         "--agent", "claude", "--model", "sonnet", "--effort", "low",
         "--allow-agent-early-stop",
         "--protein-h", str(protein_h),
+        "--active-site-margin", "3.5",
         "--input", f"reference/ligand.sdf={crem}",
     ])
     assert status == 0
@@ -482,6 +498,7 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
         "reference/ligand.sdf": crem,
     }
     assert config.agent == "claude" and config.effort == "low"
+    assert config.active_site_margin_angstrom == 3.5
     assert config.run_config.allow_agent_early_stop is True
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
@@ -503,6 +520,21 @@ def test_protein_h_requires_existing_pdb(tmp_path):
         replace(
             config, scientific_inputs={"protein_h.pdb": tmp_path / "missing.pdb"}
         ).validate()
+
+
+@pytest.mark.parametrize("margin", [float("nan"), float("inf"), float("-inf")])
+def test_active_site_margin_must_be_finite(tmp_path, margin):
+    config = _isolated_config(tmp_path)
+    with pytest.raises(ConfigurationError, match="active-site margin"):
+        replace(config, active_site_margin_angstrom=margin).validate()
+
+
+def test_generated_active_site_name_is_reserved(tmp_path):
+    config = _isolated_config(tmp_path)
+    supplied = tmp_path / "active-site.pdb"
+    supplied.write_text("ATOM")
+    with pytest.raises(ConfigurationError, match="reserved"):
+        replace(config, scientific_inputs={"active_site.pdb": supplied}).validate()
 
 
 def test_server_snapshot_hook_runs_only_for_mutations_and_paths_are_aliased(tmp_path):
@@ -634,6 +666,24 @@ def test_human_progress_reports_task_and_authoritative_counts(capsys):
     assert "candidates_submitted=10 candidates_docked=7 candidates_failed=1 candidates_pending=2" in output
     assert "best_score=-9.126 direction=minimize" in output
     assert "remaining=43/50 seeds=10/10 docked_seeds=9/10" in output
+
+
+def test_active_site_status_is_visible_without_loading_file_content(capsys):
+    _report_active_site("lta4h-r0", {
+        "status": "CREATED", "margin_angstrom": 5.0,
+        "selected_atom_count": 321, "selected_residue_count": 27,
+    })
+    _report_active_site("lta4h-r1", {
+        "status": "SKIPPED", "margin_angstrom": 5.0,
+        "reason": "docking_box_unavailable",
+    })
+
+    output = capsys.readouterr().out
+    assert "run=lta4h-r0 stage=active-site-input status=CREATED" in output
+    assert "atoms=321 residues=27 path=/workspace/inputs/analysis/active_site.pdb" in output
+    assert "run=lta4h-r1 stage=active-site-input status=SKIPPED" in output
+    assert "reason=docking_box_unavailable" in output
+    assert "ATOM" not in output
 
 
 def test_human_progress_is_appended_to_persistent_per_run_log(tmp_path):

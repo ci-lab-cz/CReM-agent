@@ -202,6 +202,11 @@ def build_parser() -> argparse.ArgumentParser:
               "does not change the docking receptor"),
     )
     isolated.add_argument(
+        "--active-site-margin", type=float, default=5.0, metavar="ANGSTROM",
+        help=("margin added to each docking-box face when generating the read-only "
+              "active-site PDB (default: 5; use 0 for the strict grid box)"),
+    )
+    isolated.add_argument(
         "--input", action="append", default=[], metavar="LOGICAL_NAME=PATH",
         help="additional scientific input archived and exposed read-only; may be repeated",
     )
@@ -350,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_config=run_config,
                 input_seeds=args.input_seeds,
                 scientific_inputs=_parse_scientific_inputs(args.input, args.protein_h),
+                active_site_margin_angstrom=args.active_site_margin,
                 agent=args.agent,
                 model=args.model,
                 effort=args.effort,

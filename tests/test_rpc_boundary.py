@@ -92,8 +92,19 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     receptor.write_text("RECEPTOR")
     protein = tmp_path / "protein.pdbqt"
     protein.write_text("PROTEIN")
+    protein_h = tmp_path / "protein_h.pdb"
+    protein_h.write_text(
+        "ATOM      1   CA ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n"
+    )
+    setup = tmp_path / "grid.txt"
+    setup.write_text(
+        "center_x = 0\ncenter_y = 0\ncenter_z = 0\n"
+        "size_x = 10\nsize_y = 10\nsize_z = 10\n"
+    )
     docking = tmp_path / "dock.yml"
-    docking.write_text(f"protein: {protein}\nscript_file: qvina\n")
+    docking.write_text(
+        f"protein: {protein}\nprotein_setup: {setup}\nscript_file: qvina\n"
+    )
     executable = tmp_path.parent / "admin-installed-qvina"
     executable.write_text("#!/bin/sh\nexit 0\n")
     executable.chmod(0o500)
@@ -107,13 +118,22 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     result = store.initialize("abc123", RunConfig(
         output_db=tmp_path / "agent-selected.db", crem_db=canonical,
         docking_config=docking, receptor=receptor,
-    ))
+    ), additional_inputs={"protein_h.pdb": protein_h}, active_site_margin_angstrom=5.0)
     assert result["run_id"] == "abc123"
     run_dir = store.root / "abc123"
     assert store.db_path("abc123") == run_dir / "run.sqlite"
     boundary = json.loads((run_dir / "metadata" / "boundary.json").read_text())
     assert boundary["isolation_mode"] == "unix-service"
     assert boundary["isolation_metadata"] == {}
+    assert boundary["active_site"]["status"] == "CREATED"
+    assert boundary["active_site"]["margin_angstrom"] == 5.0
+    assert boundary["active_site"]["selected_residue_count"] == 1
+    active_site = run_dir / "inputs" / "analysis" / "active_site.pdb"
+    assert active_site.is_file() and "ALA A   1" in active_site.read_text()
+    assert any(
+        item["logical_name"] == "active_site.pdb" and item["generated"] is True
+        for item in boundary["analysis_inputs"]
+    )
     assert protein.read_text() == (store.root / "abc123" / "inputs" / "docking-protein.pdbqt").read_text()
     with connect(store.db_path("abc123"), readonly=True) as conn:
         metadata = json.loads(conn.execute("SELECT config_json FROM run_metadata WHERE id=1").fetchone()[0])

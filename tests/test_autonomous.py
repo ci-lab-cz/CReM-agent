@@ -172,6 +172,9 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "CREM_AGENT_PROTEIN_H_PATH", "/workspace/inputs/analysis/protein_h.pdb"
     )
+    monkeypatch.setenv(
+        "CREM_AGENT_ACTIVE_SITE_PATH", "/workspace/inputs/analysis/active_site.pdb"
+    )
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
     runner = AutonomousRunner(AutonomousConfig(
@@ -183,7 +186,9 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "/workspace/run.sqlite3" in contract
     assert "/workspace/crem-db/v2.db" in contract
     assert "/workspace/inputs/analysis/protein_h.pdb" in contract
+    assert "/workspace/inputs/analysis/active_site.pdb" in contract
     assert "call `analyze_interactions` without a" in contract
+    assert "not loaded into provider\ncontext automatically" in contract
     assert "cannot replace the frozen receptor" in contract
     assert "development_db" not in contract
     manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
