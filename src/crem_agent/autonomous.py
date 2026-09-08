@@ -334,6 +334,17 @@ Every proposed fragment is finally validated by pinned CReM for the configured s
 exact environment/site. Every docking candidate must use a server candidate token and
 is replayed and filtered by the deterministic service.
 
+Pose and ProLIF results expose `crem_atom_mapping`. When its status is `exact` or
+`symmetry_equivalent`, use its `crem_atom_id` values or interaction `crem_atom_ids`
+with its exact `input_smiles` for CReM. A `symmetry_equivalent` mapping is one complete,
+deterministically selected graph isomorphism; its IDs are chemically equivalent and
+safe for CReM operations. Atom elements/charges in this map describe the parent
+molecule. Raw pose and ProLIF indices are separate index spaces. Null IDs represent unmapped atoms
+(including added hydrogens); unavailable mappings must not be guessed. The mapping
+covers heavy atoms even without contacts. For grow/link, a mapped heavy atom with
+`total_hydrogens > 0` is a valid attachment-site proposal because pinned CReM expands
+that heavy-atom ID to its attached hydrogens. Absence of a contact does not prove space.
+
 Candidate-token creation automatically assigns exactly one reproducible stereoisomer
 when the endpoint contains unassigned stereochemistry. Treat the returned
 `candidate_smiles` as the concrete molecule: submit it, extend it with another CReM
