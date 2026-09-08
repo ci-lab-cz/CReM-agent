@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -17,13 +18,36 @@ def _service(run_db):
     return AgentService(run_db)
 
 
-def test_latest_complete_snapshot_restored(run_db, repo):
+def test_inspect_run_state_exposes_only_snapshot_metadata(run_db, repo):
     add_seed(repo); repo.start_iteration()
+    state_json = '{"strategy":"x","long_detail":"' + "z" * 20_000 + '"}'
     with connect(run_db) as c:
         c.execute("UPDATE agent_iterations SET status='COMPLETE',end_time=? WHERE iteration_id=1", (utcnow(),))
-        c.execute("INSERT INTO agent_state_snapshots(iteration_id,state_json,created_at) VALUES(1,?,?)", ('{"strategy":"x"}', utcnow()))
+        c.execute("INSERT INTO agent_state_snapshots(iteration_id,state_json,created_at) VALUES(1,?,?)", (state_json, utcnow()))
     state = _service(run_db).inspect_run_state()
-    assert json.loads(state["latest_state_snapshot"]["state_json"])["strategy"] == "x"
+    snapshot = state["latest_state_snapshot"]
+    assert snapshot["available"] is True
+    assert snapshot["iteration_id"] == 1
+    assert snapshot["state_sha256"] == hashlib.sha256(state_json.encode()).hexdigest()
+    assert "state_json" not in snapshot
+    assert "long_detail" not in json.dumps(state)
+    assert len(json.dumps(state).encode()) < 16 * 1024
+
+
+def test_inspect_run_state_excludes_iteration_narrative_and_ranking(run_db, repo):
+    add_seed(repo); repo.start_iteration()
+    with connect(run_db) as c:
+        c.execute(
+            """UPDATE agent_iterations SET observation_summary=?,iteration_conclusion=?,ranking_method_json=?
+               WHERE iteration_id=1""",
+            ("observation " + "x" * 20_000, "conclusion " + "y" * 20_000, '{"ranking":"z"}'),
+        )
+    state = _service(run_db).inspect_run_state()
+    iteration = state["latest_iteration"]
+    assert iteration["iteration_id"] == 1
+    assert iteration["status"] == "STARTED"
+    assert {"observation_summary", "iteration_conclusion", "ranking_method_json"}.isdisjoint(iteration)
+    assert "observation " not in json.dumps(state)
 
 
 def test_incomplete_iteration_distinguishable(repo):

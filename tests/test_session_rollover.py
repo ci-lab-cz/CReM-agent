@@ -98,6 +98,13 @@ def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, 
     )
     assert hashlib.sha256(serialized.encode()).hexdigest() == handoff["handoff_sha256"]
     assert len(serialized.encode()) <= 64 * 1024
+    inspected = service.inspect_run_state()
+    assert inspected["current_handoff"] == {
+        "available": True,
+        "completed_iteration": iteration,
+        "handoff_sha256": handoff["handoff_sha256"],
+    }
+    assert "test focused growth" not in json.dumps(inspected)
     with connect(run_db, readonly=True) as conn:
         session = conn.execute(
             "SELECT status,end_iteration FROM agent_provider_sessions WHERE session_id=?",

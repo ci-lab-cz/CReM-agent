@@ -1416,7 +1416,15 @@ class AgentService:
         with connect(self.db_path, readonly=True) as conn:
             seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
             docked_seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
-            iteration = conn.execute("SELECT * FROM agent_iterations ORDER BY iteration_id DESC LIMIT 1").fetchone()
+            iteration = conn.execute(
+                """SELECT iteration_id,status,start_time,end_time,success_count_before,success_count_after,
+                          remaining_budget,best_score_before,best_score_after,number_transformation_steps,
+                          number_generated_candidates,number_chemically_valid,number_physchem_failed,
+                          duplicate_count,number_shortlisted,number_selected,number_docking_successful,
+                          number_docking_failed,top_scaffold_count,top_ringless_fraction,n_molecules_to_dock,
+                          ncpu_total,ncpu_per_complex,dock_in_parallel
+                   FROM agent_iterations ORDER BY iteration_id DESC LIMIT 1"""
+            ).fetchone()
             iteration_state = dict(iteration) if iteration else None
             if iteration_state is not None:
                 counts = self.repo._iteration_docking_counts(conn, iteration_state["iteration_id"])
@@ -1431,10 +1439,13 @@ class AgentService:
                 iteration_state["number_generated_candidates"] = generation_counts["generated"]
                 iteration_state["number_chemically_valid"] = generation_counts["chemically_valid"]
                 iteration_state["number_transformation_steps"] = generation_counts["transformation_steps"]
-            snapshot = conn.execute("SELECT * FROM agent_state_snapshots ORDER BY iteration_id DESC LIMIT 1").fetchone()
+            snapshot = conn.execute(
+                """SELECT snapshot_id,iteration_id,state_json,created_at
+                   FROM agent_state_snapshots ORDER BY iteration_id DESC LIMIT 1"""
+            ).fetchone()
             failures = conn.execute("SELECT COUNT(*) FROM mols WHERE docking_status='FAILED'").fetchone()[0]
             run_state = conn.execute(
-                "SELECT n_seeds,final_stop_reason FROM run_metadata WHERE id=1"
+                "SELECT n_seeds,final_stop_reason,docking_score_direction FROM run_metadata WHERE id=1"
             ).fetchone()
             if run_state is None:
                 raise ConfigurationError("run metadata is missing")
@@ -1465,6 +1476,22 @@ class AgentService:
                 "successful_candidate_dockings": int(candidate_metrics[2] or 0),
                 "failed_candidate_dockings": int(candidate_metrics[3] or 0),
             })
+            best_raw_score = self.repo._best_raw_docking_score(
+                conn, run_state["docking_score_direction"]
+            )
+            snapshot_summary = {
+                "available": snapshot is not None,
+                "snapshot_id": int(snapshot["snapshot_id"]) if snapshot else None,
+                "iteration_id": int(snapshot["iteration_id"]) if snapshot else None,
+                "created_at": snapshot["created_at"] if snapshot else None,
+                "state_sha256": (hashlib.sha256(snapshot["state_json"].encode()).hexdigest()
+                                 if snapshot else None),
+            }
+            handoff_summary = {
+                "available": rollover is not None,
+                "completed_iteration": int(rollover["completed_iteration"]) if rollover else None,
+                "handoff_sha256": rollover["handoff_sha256"] if rollover else None,
+            }
         return {
             "seeds": seeds,
             "required_seeds": int(run_state["n_seeds"]),
@@ -1474,9 +1501,14 @@ class AgentService:
             "agent_model": self.metadata["agent_model"],
             "latest_iteration": iteration_state,
             "generation_metrics": generation_metrics,
-            "latest_state_snapshot": dict(snapshot) if snapshot else None,
+            "latest_state_snapshot": snapshot_summary,
+            "current_handoff": handoff_summary,
             "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
             "top_status": self.top_status(), "stopped": run_state["final_stop_reason"] is not None,
+            "run_status": "STOPPED" if run_state["final_stop_reason"] is not None else "ACTIVE",
+            "stop_reason": run_state["final_stop_reason"],
+            "best_raw_docking_score": best_raw_score,
+            "score_direction": run_state["docking_score_direction"],
             "docking_protocol_sha256": protocol[0] if protocol else None,
             "active_provider_session": dict(active_session) if active_session else None,
             "current_session_rollover": dict(rollover) if rollover else None,

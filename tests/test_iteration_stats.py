@@ -110,6 +110,13 @@ def test_inspect_run_state_exposes_authoritative_seed_requirements(run_db, repo)
     service = AgentService(run_db)
     initial = service.inspect_run_state()
     assert (initial["seeds"], initial["required_seeds"], initial["missing_seeds"]) == (0, 10, 10)
+    assert initial["latest_state_snapshot"] == {
+        "available": False, "snapshot_id": None, "iteration_id": None,
+        "created_at": None, "state_sha256": None,
+    }
+    assert initial["current_handoff"] == {
+        "available": False, "completed_iteration": None, "handoff_sha256": None,
+    }
 
     add_seed(repo)
     updated = service.inspect_run_state()
