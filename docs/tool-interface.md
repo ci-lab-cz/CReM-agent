@@ -1,0 +1,99 @@
+# Typed tool interface
+
+Every authoritative mutation goes through this allowlist. There is no unrestricted SQL
+write path for the agent.
+
+## Calling convention
+
+```bash
+crem-agent call --run abc123 inspect_crem_db --json '{}'
+crem-agent call --local-dev --db experiment.agent.db query_seed_fragments \
+  --json '{"limit":20,"offset":0}'
+```
+
+`call` accepts its JSON object through `--json`, from a regular UTF-8 file with
+`--json-file PATH`, or from stdin when `--json` is omitted or `--json-file -` is used.
+`--json` and `--json-file` are mutually exclusive, and payloads are limited to 1 MiB.
+Prefer file or stdin input for multiline, long, or quote-sensitive payloads.
+
+Every response is a compact JSON object with either `ok: true` or a structured error.
+Expected argument/JSON validation, database, filesystem, and RPC transport failures use
+`{"ok": false, "error": "<stable category>", "message": "<safe detail>"}`. Unexpected
+programming defects are not converted by the CLI and remain visible during development.
+
+The generated `tool-manifest.json` in the agent workspace carries each tool's exact
+required and optional fields plus operational notes. Unknown fields are rejected.
+
+## Tools by area
+
+- **run/state**: `inspect_run_state`, `resume_run`, `start_iteration`, `finish_iteration`,
+  `stop_run`, `summary`
+- **seeds/CReM**: `query_seed_fragments`, `select_crem_seeds`, `inspect_crem_db`,
+  `inspect_atoms`, `query_compatible_fragments`, `inspect_fragment`,
+  `apply_crem_operation`, `apply_multistep_path`
+- **candidates**: `get_candidate_properties`, `filter_candidates`,
+  `deduplicate_candidates`, `record_hypothesis`, `record_rejection`,
+  `reject_candidate_token`, `record_shortlist`, `submit_for_docking`
+- **docking/results**: `dock_seeds`, `dock_pending`, `get_docking_results`,
+  `list_best_molecules`, `inspect_molecule`, `inspect_pose`, `get_pose_atoms`,
+  `get_budget_status`, `get_top100_status`
+- **optional analysis**: `inspect_target`, `analyze_interactions`,
+  `get_interaction_details`, `record_custom_analysis`
+- **environment audit**: `record_service_environment_snapshot` records the pinned
+  deterministic service; the compatibility alias `record_environment_snapshot` has the
+  same service-only meaning. `record_analysis_environment` records agent-submitted
+  package and provenance data for the writable analysis environment.
+
+`record_agent_state` remains accepted as a compatibility alias of `finish_iteration`, but
+is deliberately absent from the generated manifest so that only one tool is offered for
+finalizing an iteration.
+
+`import_artifact` and `export_readonly_snapshot` are RPC-boundary operations owned by the
+service process. They appear in the manifest only for socket-based runs, and
+`export_readonly_snapshot` is additionally disabled under Bubblewrap, where the read-only
+snapshot is already mounted. Same-user `--local-dev` calls dispatch straight into the
+library and cannot reach either one.
+
+Dependency provenance is sanitized before output or persistence: URL user information,
+queries and fragments, credential fields, and identifying local paths are removed, while
+package versions, remote repository paths, requested revisions, and commit IDs are
+retained.
+
+## Seed selection
+
+`select_crem_seeds` inserts the complete requested seed batch atomically. A selection must
+include the `fragment_id` and `membership_row_id` from a radius-3 `query_seed_fragments`
+result. The service assigns exactly one reproducible random stereoisomer when a selected
+or user-supplied seed has unassigned stereochemistry.
+
+`inspect_run_state` reports `seeds`, `required_seeds`, and `missing_seeds`, so autonomous
+clients can size the required batch without a probing mutation.
+
+## Interaction analysis
+
+`analyze_interactions` calculates ProLIF once and returns a compact summary with exact
+interaction-type counts and the number of distinct interacting residues. Complete mapped
+interaction occurrences are retained in a compressed, integrity-checked run artifact
+rather than returned in provider context.
+
+`get_interaction_details` reads that artifact without recalculation and provides bounded
+pages either by residue (stable alphabetical grouping, not a scientific ranking), as full
+occurrences, or as the relevant ligand/protein atom tables. Residue and interaction
+filters apply to the interaction views.
+
+An identical request reuses the existing analysis only when the stored pose, raw pose
+mapping data, receptor contents, interaction selection, and ProLIF/RDKit runtime versions
+all match.
+
+The complete evidence is atomically published under service-owned run storage as
+`artifacts/analyses/prolif/<analysis-id>.json.gz`. It includes the exact SMILES, pose and
+mapping hashes, sanitized package provenance, complete pose-to-CReM correspondence,
+relevant ligand/protein atom descriptors, and every occurrence with all native ProLIF
+metadata fields converted to JSON-safe representations. Tool responses expose only its
+opaque ID, hashes, sizes, and paginated contents — never its service-side filesystem path.
+
+## Direct library imports
+
+Direct `AgentService`, `RunRepository`, and `CReMDatabase` imports are for same-user
+development and tests only. A production search agent receives neither repository access
+nor an authoritative DB path and must use the socket tools.

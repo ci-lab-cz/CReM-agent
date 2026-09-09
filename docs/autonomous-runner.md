@@ -57,6 +57,53 @@ PDB; the agent does not pass a receptor path. The logical file remains available
 custom analysis. This input is analysis-only and cannot replace the immutable receptor
 used by the docking service.
 
+When the archived docking configuration contains a valid Vina-style box, the launcher
+also derives `/workspace/inputs/analysis/active_site.pdb` from `protein_h.pdb`. It keeps
+whole residues with any atom inside the box expanded by `--active-site-margin` (5 Å by
+default; use `0` for a strict box), including matching waters, metals, and cofactors. The
+derived PDB is read-only, is never used for docking, and is not placed in model context
+unless the agent explicitly reads or analyzes it.
+
+Add other intended target resources with the repeatable
+`--input logical/name=/host/path`. `--workspace` is an alias of `--workspace-root`. If
+`--state-root` is omitted while a docking config is supplied, it defaults to
+`service-runs/` beside that config.
+
+Both providers accept `--effort`, which is stored with the autonomous session and cannot
+be changed when that session is resumed. Codex accepts `minimal|low|medium|high|xhigh`;
+Claude accepts `low|medium|high|xhigh|max`.
+
+## Progress reporting and logs
+
+`isolated-run` prints concise `CREM-AGENT` progress lines alongside the complete provider
+event stream. Lifecycle lines show preflight, initialization/resume, service startup,
+agent launch, and cleanup. Authoritative task lines show the current task and iteration,
+tracked candidates generated, molecules submitted, successful/failed/pending dockings,
+best raw docking score, remaining docking budget, and seed-docking progress. "Generated"
+means candidates actually materialized by recorded in-run generation events; it is not an
+estimate of the full compatible CReM space.
+
+The seed fields distinguish selection from docking: `seeds=selected/required` and
+`docked_seeds=successful/selected`.
+
+After initialization the same concise lines are appended and immediately flushed to
+`<state-root>/<run-id>/logs/progress.log`. The persistent file survives batch-job and
+agent-session restarts and includes the selected provider plus the current provider
+session ID when available. It intentionally excludes prompts, credentials, molecule
+payloads, and host environment details, so it can be followed with `tail -f` while the
+complete provider event stream remains in the disposable agent workspace.
+
+When a run reaches a terminal state the log also records a compact `stage=provider-usage`
+line with run-total, deduplicated provider-reported input, cache, and output token counts.
+The totals are reconstructed from the integrity-checked service-owned event archive, so
+terminal reruns and loss of disposable scratch do not change them. These are usage
+metrics, not an estimated billing cost.
+
+Unexpected docking-backend incidents are recorded separately in
+`<state-root>/<run-id>/logs/backend-errors.log`. That service-private log contains the
+incident ID, stage, backend, exception, and traceback, with recognizable credentials
+redacted; the agent-facing RPC response remains sanitized and non-retryable.
+
 For authentication, the launcher copies only the selected provider's required
 subscription file(s) into the selected provider's private sandbox home. It never mounts
 both provider directories or the full host home. Provider session/cache state persists

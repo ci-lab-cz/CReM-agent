@@ -11,3 +11,12 @@ Inspected before implementation:
 
 Minimal reused behavior is independently implemented in `crem_agent.chemistry`, `crem_agent.schema`, `crem_agent.docking`, and `crem_agent.repository`. No CReM-opt search-policy module is imported.
 
+## Discrepancies followed deliberately
+
+- CReM-opt's GA, population/archive, selection, survival, convergence, and implicit search heuristics were not copied.
+- The standalone `mols` schema remains the specified EasyDock-compatible schema; optional CReM-opt analysis/GA extension columns are deliberately not copied.
+- CReM-opt's special ringless diversity key was not reused. Final diversity uses exact canonical Bemis–Murcko scaffolds, with an empty scaffold for ringless molecules.
+- CReM-opt historically inferred score direction from the backend name. This tool persists the actual configured direction because GNINA can produce either affinity/minimizing or CNN/maximizing scores.
+- The corrected specification allows over-limit transient intermediates; only their chemical validity and absence of path cycles are enforced before the final hard filter.
+- EasyDock 1.3.1 has no declared package dependencies despite unconditional imports. The docking extra explicitly lists the minimal observed core dependencies.
+
