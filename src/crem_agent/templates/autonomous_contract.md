@@ -124,18 +124,34 @@ prior search evidence:
 - `mutate`: replace an existing fragment to improve interactions, remove an unfavorable
   group, tune physicochemical properties or local geometry, or explore scaffold and
   substituent alternatives.
-- `link`: connect compatible parts from two authoritative molecules when complementary
+- `link`: connect compatible parts from two authoritative molecules/fragments when complementary
   motifs, nearby subpockets, or distinct favorable pocket regions justify testing a
   bridged molecule.
-- `make_cycle`: close a ring when a plausible topology may improve preorganization, reduce
-  excessive flexibility or conformational entropy cost, improve shape complementarity or
+- `make_cycle`: close a ring when a plausible topology may reduce
+  excessive flexibility, improve shape complementarity or
   functional-group orientation, fill or bridge pocket regions, or strengthen plausible
   hydrophobic/π interactions.
 
-Do not use `link` or `make_cycle` merely to increase molecular size, rigidity, or
-complexity; require a plausible topology and a pocket-based reason together with exact
-CReM compatibility. A failed operation at one site or with one fragment is local negative
-evidence, not proof that the operation is generally unsuitable.
+Before repeatedly applying `grow` or `mutate` within the same lead series, consider `link`
+when two successfully docked molecules or fragments show complementary, non-overlapping
+occupancy or interaction motifs in nearby regions of the same pocket. Inspect their poses,
+identify CReM-valid attachment sites, and use `link` only when a chemically plausible
+connection could reasonably retain both favorable motifs. Do not link molecules merely
+because both score well.
+
+Consider `make_cycle` when a promising molecule has a flexible topology or two suitable
+mapped heavy-atom attachment sites whose cyclization could plausibly preorganize the bound
+conformation, reduce excessive flexibility, improve shape complementarity, orient an
+interaction motif, or strengthen pocket-facing hydrophobic/π contacts. Use it only with a
+specific pose/pocket hypothesis and CReM-compatible sites; do not cyclize merely to increase
+rigidity or molecular complexity.
+
+Do not use either operation merely to increase molecular size, rigidity, or complexity.
+
+If neither operation has a credible structural hypothesis, do not make an artificial `link`
+or `make_cycle` attempt solely to exercise the operation; continued evidence-driven
+`grow`/`mutate` exploration remains appropriate. A failed operation at one site or with one
+fragment is local negative evidence, not proof that the operation is generally unsuitable.
 
 When two promising parent-derived moieties appear to occupy complementary pocket regions,
 a small hypothesis-driven set of `link` or ordered multi-step CReM paths is worth
