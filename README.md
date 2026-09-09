@@ -123,10 +123,10 @@ crem-agent run --db experiment.agent.db --local-dev \
   --analysis-prefix /path/to/crem-agent-analysis
 ```
 
-This supplies the same generated contract and typed tools, but the database and scientific
-inputs are only *logically* read-only: agent and tool share a Unix identity, so filesystem
-isolation is not enforceable. The contract forbids direct SQL writes, file replacement,
-permission changes, protocol changes, and deterministic-code modification.
+This supplies the same generated contract and core typed scientific tools, but the database
+and scientific inputs are only *logically* read-only: agent and tool share a Unix identity,
+so filesystem isolation is not enforceable. The contract forbids direct SQL writes, file
+replacement, permission changes, protocol changes, and deterministic-code modification.
 
 > Same-user direct-library/`--local-dev` mode does not enforce the experimental trust
 > boundary and must not be used for production autonomous-agent runs.
