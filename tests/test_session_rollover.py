@@ -319,6 +319,32 @@ def test_handoff_contains_only_top_twenty_molecules(run_db, repo):
     assert [row["mol_id"] for row in best[:2]] == ["candidate-24", "candidate-23"]
 
 
+def test_handoff_diversity_uses_same_canonical_tie_breaker_as_top_status(run_db, repo):
+    add_seed(repo)
+    iteration = repo.start_iteration()["iteration_id"]
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET top_n=1,min_top_scaffolds=1")
+        conn.executemany(
+            """INSERT INTO mols(id,smi,iteration,parent_id,docking_score,docking_status,scaffold)
+               VALUES (?,?,?,?,?,'SUCCESS',?)""",
+            [
+                ("a-ring", "c1ccccc1", iteration, "seed-01", -7.0, "c1ccccc1"),
+                ("z-ringless", "CCCC", iteration, "seed-01", -7.0, ""),
+            ],
+        )
+    service = AgentService(run_db)
+    _register(service)
+    service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    handoff = service.get_current_handoff()["handoff"]["diversity_status"]
+    top = service.top_status()
+    assert handoff["distinct_scaffolds"] == top["current_distinct_scaffolds"] == 0
+    assert handoff["ringless_count"] == top["current_ringless_count"] == 1
+
+
 def test_handoff_rejects_oversized_strategy_without_partial_commit(run_db, repo):
     iteration = repo.start_iteration()["iteration_id"]
     service = AgentService(run_db)

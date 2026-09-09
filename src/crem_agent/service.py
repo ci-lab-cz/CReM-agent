@@ -936,7 +936,7 @@ class AgentService:
             f"""SELECT scaffold FROM mols
                 WHERE parent_id IS NOT NULL AND docking_status='SUCCESS'
                   AND docking_score IS NOT NULL
-                ORDER BY docking_score {direction},id ASC LIMIT ?""",
+                ORDER BY docking_score {direction},smi ASC LIMIT ?""",
             (top_n,),
         )]
         current_n = len(top_scaffolds)
