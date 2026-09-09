@@ -8,11 +8,13 @@ import pytest
 
 from crem_agent.autonomous import (
     AutonomousConfig, AutonomousRunner, _child_environment, _contract,
-    _load_state, _sanitize_event, _session_id_from_event, local_run_id,
+    _load_state, _render_contract_template, _sanitize_event, _session_id_from_event,
+    local_run_id,
     summarize_provider_usage,
 )
 from crem_agent.cli import main as cli_main
 from crem_agent.errors import ConfigurationError, StateError
+from crem_agent.util import source_tree_sha256
 
 
 def _environment(tmp_path):
@@ -166,6 +168,50 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "context usage, elapsed time" in contract
     assert "Do not print the complete manifest" in contract
     assert "bounded Python or JSON query" in contract
+    assert "CReM operation choice" in contract
+    for operation in ("`grow`", "`mutate`", "`link`", "`make_cycle`"):
+        assert operation in contract
+    assert "do not impose an operation quota" in contract
+    assert "local negative evidence" in contract
+    assert "merely to increase molecular\n  size, rigidity, or complexity" in contract
+
+
+def test_contract_template_rejects_unknown_or_missing_placeholders():
+    values = {
+        "RUN_ID": "run-1",
+        "CALL_PREFIX": "crem-agent call --run run-1",
+        "ANALYSIS_PREFIX": "/workspace/analysis-env",
+        "AGENT_NAME": "Codex",
+        "EXECUTION_BOUNDARY": "",
+        "ANALYSIS_INPUTS": "",
+    }
+    with pytest.raises(ConfigurationError, match="unknown placeholders"):
+        _render_contract_template("{{RUN_ID}} {{UNEXPECTED}}", values)
+    with pytest.raises(ConfigurationError, match="missing placeholders"):
+        _render_contract_template("{{RUN_ID}}", values)
+
+
+def test_contract_template_replaces_all_declared_placeholders(tmp_path):
+    contract = _contract(
+        "run-1", "crem-agent call --run run-1", tmp_path,
+        execution_boundary="boundary", analysis_inputs="inputs",
+    )
+    assert "{{" not in contract
+    assert "run-1" in contract
+    assert "boundary" in contract
+    assert "inputs" in contract
+
+
+def test_source_hash_includes_contract_template(tmp_path):
+    source = tmp_path / "source"
+    template = source / "src" / "crem_agent" / "templates" / "contract.md"
+    template.parent.mkdir(parents=True)
+    (source / "pyproject.toml").write_text("[project]\nname = 'fixture'\n")
+    (source / "src" / "crem_agent" / "module.py").write_text("VALUE = 1\n")
+    template.write_text("first\n")
+    first = source_tree_sha256(source)
+    template.write_text("second\n")
+    assert source_tree_sha256(source) != first
 
 
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):

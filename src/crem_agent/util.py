@@ -161,10 +161,14 @@ def source_tree_sha256(root: Path) -> str:
     """Hash tracked scientific source/config content independent of Git dirty state."""
     digest = hashlib.sha256()
     if (root / "src").is_dir():
-        files = [root / "pyproject.toml", *(root / "src").rglob("*.py")]
+        files = [
+            root / "pyproject.toml",
+            *(root / "src").rglob("*.py"),
+            *(root / "src" / "crem_agent" / "templates").glob("*.md"),
+        ]
     else:
         # Installed wheels/venvs do not retain the repository's src/ layout.
-        files = list(root.rglob("*.py"))
+        files = [*root.rglob("*.py"), *(root / "templates").glob("*.md")]
     for path in sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix()):
         relative = path.relative_to(root).as_posix().encode()
         digest.update(len(relative).to_bytes(4, "big"))
