@@ -304,22 +304,26 @@ def _child_environment(analysis_prefix: Path) -> dict[str, str]:
 _ALIAS_TOOLS = frozenset({"record_agent_state"})
 
 
-def _tool_manifest(*, filesystem_isolated: bool = False) -> dict:
+def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False) -> dict:
     tools = {}
     for name in sorted(ALLOWED_TOOLS - RUNNER_MANAGED_TOOLS - _ALIAS_TOOLS):
         required, optional = TOOL_PARAM_SCHEMAS[name]
         tools[name] = {"required": sorted(required), "optional": sorted(optional),
                        "notes": _TOOL_NOTES.get(name, "read-only inspection or direct typed operation")}
-    tools["import_artifact"] = {
-        "required": ["content_base64", "logical_name"],
-        "optional": ["artifact_type", "metadata", "sha256"],
-        "notes": "copies bounded base64 content into service-owned evidence storage; never accepts a path",
-    }
-    if not filesystem_isolated:
-        tools["export_readonly_snapshot"] = {
-            "required": [], "optional": [],
-            "notes": "exports a disposable non-authoritative SQLite snapshot for unrestricted analysis",
+    # import_artifact and export_readonly_snapshot are RPC-boundary operations owned by
+    # the service process. Same-user --local-dev calls dispatch straight into the library
+    # and cannot reach them, so advertising them there would offer unusable tools.
+    if not local_dev:
+        tools["import_artifact"] = {
+            "required": ["content_base64", "logical_name"],
+            "optional": ["artifact_type", "metadata", "sha256"],
+            "notes": "copies bounded base64 content into service-owned evidence storage; never accepts a path",
         }
+        if not filesystem_isolated:
+            tools["export_readonly_snapshot"] = {
+                "required": [], "optional": [],
+                "notes": "exports a disposable non-authoritative SQLite snapshot for unrestricted analysis",
+            }
     return {"protocol": "crem-agent typed RPC", "tools": tools}
 
 
@@ -729,7 +733,8 @@ class AutonomousRunner:
         _atomic_json(
             self.workspace / "tool-manifest.json",
             _tool_manifest(
-                filesystem_isolated=os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") == "1"
+                filesystem_isolated=os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") == "1",
+                local_dev=self.db_path is not None,
             ),
         )
         return contract

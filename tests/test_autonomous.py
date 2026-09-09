@@ -315,13 +315,14 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
         model="gpt-test", workspace=tmp_path / "workspace",
         analysis_prefix=prefix, codex_executable=codex,
     ))
-    contract = runner._write_contract()
+    contract = _flat(runner._write_contract())
     assert "/workspace/run.sqlite3" in contract
     assert "/workspace/crem-db/v2.db" in contract
     assert f"{root}/protein_h.pdb" in contract
     assert f"{root}/active_site.pdb" in contract
     assert "call `analyze_interactions` without a" in contract
-    assert "not loaded into provider\ncontext automatically" in contract
+    # Both archived analysis inputs are lazy context, not automatic pose data.
+    assert contract.count("not loaded into provider context automatically") == 2
     assert "cannot replace the frozen receptor" in contract
     assert "development_db" not in contract
     manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
@@ -949,9 +950,14 @@ def test_local_autonomous_mode_uses_typed_direct_cli_and_service(tmp_path, monke
     prefix_text = runner._call_prefix()
     assert "--db" in prefix_text and str(database.resolve()) in prefix_text
     assert "--local-dev" in prefix_text and "--run" not in prefix_text
-    contract = runner._write_contract()
+    contract = _flat(runner._write_contract())
     assert "Advisory same-user execution boundary" in contract
-    assert "operating system does\nnot enforce" in contract
+    assert "operating system does not enforce" in contract
+    # --local-dev dispatches into the library, so RPC-boundary tools must not be offered.
+    manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
+    assert "export_readonly_snapshot" not in manifest["tools"]
+    assert "import_artifact" not in manifest["tools"]
+    assert "exported disposable snapshots" not in contract
     command = runner._command({"model": "gpt-test", "effort": "low", "session_id": None})
     assert "--approve-for-me" in command
     assert "--sandbox" not in command
