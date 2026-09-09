@@ -296,46 +296,68 @@ def _sanitize_event(value):
     return sanitize_provider_event(value)
 
 
-_CONTRACT_TEMPLATE = ("templates", "autonomous_contract.md")
+_TEMPLATES = {
+    "contract": "autonomous_contract.md",
+    "local_dev_boundary": "local_dev_boundary.md",
+    "isolated_boundary": "isolated_boundary.md",
+    "protein_h_input": "protein_h_input.md",
+    "active_site_input": "active_site_input.md",
+    "rollover_prompt": "rollover_prompt.md",
+    "resume_prompt": "resume_prompt.md",
+}
 _CONTRACT_PLACEHOLDERS = frozenset({
     "RUN_ID", "CALL_PREFIX", "ANALYSIS_PREFIX", "AGENT_NAME",
     "EXECUTION_BOUNDARY", "ANALYSIS_INPUTS",
 })
-_CONTRACT_PLACEHOLDER_PATTERN = re.compile(r"\{\{([A-Z_]+)\}\}")
+_TEMPLATE_PLACEHOLDER_PATTERN = re.compile(r"\{\{([^{}\r\n]+)\}\}")
+
+
+def _load_template(name: str) -> str:
+    filename = _TEMPLATES.get(name)
+    if filename is None:
+        raise ConfigurationError(f"unknown autonomous template: {name}")
+    try:
+        return resources.files("crem_agent").joinpath("templates", filename).read_text(encoding="utf-8")
+    except (FileNotFoundError, ModuleNotFoundError, OSError) as exc:
+        raise ConfigurationError(f"autonomous template is unavailable: {filename}") from exc
 
 
 def _load_contract_template() -> str:
-    try:
-        return resources.files("crem_agent").joinpath(*_CONTRACT_TEMPLATE).read_text(
-            encoding="utf-8"
-        )
-    except (FileNotFoundError, ModuleNotFoundError, OSError) as exc:
-        raise ConfigurationError("autonomous contract template is unavailable") from exc
+    return _load_template("contract")
 
 
-def _render_contract_template(template: str, values: dict[str, str]) -> str:
-    found = set(_CONTRACT_PLACEHOLDER_PATTERN.findall(template))
-    unknown = found - _CONTRACT_PLACEHOLDERS
-    missing = _CONTRACT_PLACEHOLDERS - found
-    unexpected_values = set(values) - _CONTRACT_PLACEHOLDERS
-    if unknown or missing or unexpected_values or set(values) != _CONTRACT_PLACEHOLDERS:
+def _render_template(template: str, values: dict[str, str]) -> str:
+    found = set(_TEMPLATE_PLACEHOLDER_PATTERN.findall(template))
+    malformed_source = _TEMPLATE_PLACEHOLDER_PATTERN.sub("", template)
+    malformed = "{{" in malformed_source or "}}" in malformed_source
+    expected = set(values)
+    unknown = found - expected
+    missing = expected - found
+    if unknown or missing or malformed:
         details = []
         if unknown:
             details.append(f"unknown placeholders: {sorted(unknown)!r}")
         if missing:
             details.append(f"missing placeholders: {sorted(missing)!r}")
-        if unexpected_values:
-            details.append(f"unexpected values: {sorted(unexpected_values)!r}")
-        if set(values) != _CONTRACT_PLACEHOLDERS:
-            details.append("incomplete rendering values")
-        raise ConfigurationError("invalid autonomous contract template: " + "; ".join(details))
+        if malformed:
+            details.append("malformed placeholder syntax")
+        raise ConfigurationError("invalid autonomous template: " + "; ".join(details))
     rendered = template
-    for name in sorted(_CONTRACT_PLACEHOLDERS):
+    for name in sorted(expected):
         value = values[name]
         if not isinstance(value, str):
-            raise ConfigurationError(f"invalid autonomous contract value for {name}")
+            raise ConfigurationError(f"invalid autonomous template value for {name}")
         rendered = rendered.replace(f"{{{{{name}}}}}", value)
     return rendered.rstrip() + "\n"
+
+
+def _render_contract_template(template: str, values: dict[str, str]) -> str:
+    unexpected_values = set(values) - _CONTRACT_PLACEHOLDERS
+    if unexpected_values:
+        raise ConfigurationError(
+            f"invalid autonomous contract values: {sorted(unexpected_values)!r}"
+        )
+    return _render_template(template, values)
 
 
 def _contract(
@@ -612,56 +634,27 @@ class AutonomousRunner:
         execution_boundary = ""
         analysis_inputs = ""
         if self.db_path is not None:
-            execution_boundary = """
-
-## Advisory same-user execution boundary
-
-This run uses explicitly acknowledged same-user local development mode. Treat the
-authoritative run database, deterministic source/environment, docking configuration,
-receptor, protonation setup, and CReM database as logically read-only. Do not open the
-authoritative run database in write mode, issue SQL mutations, replace files, change
-permissions, or patch deterministic code. Make every authoritative mutation only with
-the typed command prefix above. Use exported disposable snapshots for unrestricted SQL
-analysis. These restrictions are experimental instructions; the operating system does
-not enforce them in this mode.
-"""
+            execution_boundary = _render_template(
+                _load_template("local_dev_boundary"), {}
+            )
         elif os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") == "1":
-            execution_boundary = """
-
-## Enforced isolated filesystem
-
-Bubblewrap restricts this process to the active experiment. `/workspace/work` is your
-writable working directory. `/workspace/run.sqlite3` is an automatically refreshed,
-read-only SQLite analysis snapshot; use it freely for SQL SELECTs, but remember it is
-not authoritative. `/workspace/crem-db/v2.db` and `/workspace/inputs` are read-only
-scientific resources. Copy anything you want to modify into `/workspace/work`.
-
-The authoritative database and docking service are outside this filesystem namespace.
-All authoritative mutations must use the typed command prefix above through
-`/workspace/service/agent.sock`. Host paths, the user's normal home, neighboring
-projects, targets, configurations, databases, and previous runs are intentionally not
-visible. Do not attempt to locate or bypass those boundaries.
-"""
+            execution_boundary = _render_template(
+                _load_template("isolated_boundary"), {}
+            )
             protein_h = os.environ.get("CREM_AGENT_PROTEIN_H_PATH")
             if protein_h == "/workspace/inputs/analysis/protein_h.pdb":
-                analysis_inputs += f"""
-
-The provided hydrogenated protein PDB is available read-only at `{protein_h}` for
-custom analysis. For typed ProLIF analysis, call `analyze_interactions` without a
-`receptor` argument; the service automatically uses this immutable archived PDB. It is
-analysis evidence only and cannot replace the frozen receptor used by authoritative
-docking.
-"""
+                analysis_inputs += _render_template(
+                    _load_template("protein_h_input"),
+                    {"PROTEIN_H_PATH": protein_h},
+                )
             active_site = os.environ.get("CREM_AGENT_ACTIVE_SITE_PATH")
             if active_site == "/workspace/inputs/analysis/active_site.pdb":
-                analysis_inputs += f"""
-
-A smaller docking-box-derived protein view is available read-only at `{active_site}`.
-It contains complete residues selected around the frozen docking box and is intended
-only for optional custom pocket analysis. Its coordinates are not loaded into provider
-context automatically; read or analyze the file only when that supports a stated
-scientific decision. It cannot replace any frozen authoritative docking input.
-"""
+                if analysis_inputs:
+                    analysis_inputs += "\n"
+                analysis_inputs += _render_template(
+                    _load_template("active_site_input"),
+                    {"ACTIVE_SITE_PATH": active_site},
+                )
         contract = _contract(
             self.config.run_id, prefix, self.config.analysis_prefix.resolve(),
             "Claude" if self.config.agent == "claude" else "Codex",
@@ -864,6 +857,8 @@ scientific decision. It cannot replace any frozen authoritative docking input.
             if self._synchronize_provider_session(state, initial, recorded_model):
                 _atomic_json(self.state_path, state)
             contract = self._write_contract()
+            rollover_prompt = _render_template(_load_template("rollover_prompt"), {})
+            resume_prompt = _render_template(_load_template("resume_prompt"), {})
             current_state = initial
             previous_fingerprint = canonical_json(initial)
             stalled_turns = 0
@@ -872,17 +867,9 @@ scientific decision. It cannot replace any frozen authoritative docking input.
                 if self.config.max_agent_turns and turn_count >= self.config.max_agent_turns:
                     raise StateError("maximum agent turn count reached while the run is still active")
                 if not state.get("session_id") and current_state.get("current_session_rollover"):
-                    prompt = (
-                        "Read AGENT_CONTRACT.md. Call inspect_run_state. Call get_current_handoff "
-                        "and verify its hash. Continue the autonomous optimization from that "
-                        "authoritative state.\n"
-                    )
+                    prompt = rollover_prompt
                 else:
-                    prompt = contract if not state.get("session_id") else (
-                        "Resume the same autonomous molecular-search run. Read AGENT_CONTRACT.md, "
-                        "inspect authoritative run state first, recover the persisted strategy, and continue until "
-                        "you call stop_run for a scientifically valid terminal reason.\n"
-                    )
+                    prompt = contract if not state.get("session_id") else resume_prompt
                 turn_session_token = (
                     secrets.token_urlsafe(32) if self.management_token is not None else None
                 )

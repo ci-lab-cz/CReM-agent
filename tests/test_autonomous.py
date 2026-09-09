@@ -8,8 +8,8 @@ import pytest
 
 from crem_agent.autonomous import (
     AutonomousConfig, AutonomousRunner, _child_environment, _contract,
-    _load_state, _render_contract_template, _sanitize_event, _session_id_from_event,
-    local_run_id,
+    _load_state, _load_template, _render_contract_template, _render_template,
+    _sanitize_event, _session_id_from_event, local_run_id,
     summarize_provider_usage,
 )
 from crem_agent.cli import main as cli_main
@@ -174,6 +174,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "do not impose an operation quota" in contract
     assert "local negative evidence" in contract
     assert "merely to increase molecular\n  size, rigidity, or complexity" in contract
+    assert "recover strategy from its latest state snapshot" not in contract
+    assert "current authoritative handoff when available" in contract
 
 
 def test_contract_template_rejects_unknown_or_missing_placeholders():
@@ -189,6 +191,13 @@ def test_contract_template_rejects_unknown_or_missing_placeholders():
         _render_contract_template("{{RUN_ID}} {{UNEXPECTED}}", values)
     with pytest.raises(ConfigurationError, match="missing placeholders"):
         _render_contract_template("{{RUN_ID}}", values)
+    valid = " ".join(f"{{{{{name}}}}}" for name in values)
+    for bad in ("{{TYPO2}}", "{{lowercase}}"):
+        with pytest.raises(ConfigurationError, match="unknown placeholders"):
+            _render_contract_template(f"{valid} {bad}", values)
+    for bad in ("{{}}", "{{BROKEN"):
+        with pytest.raises(ConfigurationError, match="malformed placeholder syntax"):
+            _render_contract_template(f"{valid} {bad}", values)
 
 
 def test_contract_template_replaces_all_declared_placeholders(tmp_path):
@@ -212,6 +221,21 @@ def test_source_hash_includes_contract_template(tmp_path):
     first = source_tree_sha256(source)
     template.write_text("second\n")
     assert source_tree_sha256(source) != first
+
+
+def test_all_provider_instruction_fragments_are_packaged_and_renderable():
+    expected = {
+        "local_dev_boundary": {},
+        "isolated_boundary": {},
+        "protein_h_input": {"PROTEIN_H_PATH": "/workspace/inputs/protein_h.pdb"},
+        "active_site_input": {"ACTIVE_SITE_PATH": "/workspace/inputs/active_site.pdb"},
+        "rollover_prompt": {},
+        "resume_prompt": {},
+    }
+    for name, values in expected.items():
+        rendered = _render_template(_load_template(name), values)
+        assert rendered.strip()
+        assert "{{" not in rendered and "}}" not in rendered
 
 
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
@@ -637,13 +661,18 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
         analysis_prefix=prefix, codex_executable=codex, max_stalled_turns=1,
     ))
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
-    monkeypatch.setattr(
-        runner, "_run_turn", lambda _state, _prompt, _callback, **_kwargs: (0, None)
-    )
+    prompts = []
+
+    def run_turn(_state, prompt, _callback, **_kwargs):
+        prompts.append(prompt)
+        return 0, None
+
+    monkeypatch.setattr(runner, "_run_turn", run_turn)
 
     assert "resume" in runner._command(json.loads((workspace / "orchestrator.json").read_text()))
     with pytest.raises(StateError, match="without changing authoritative run state"):
         runner.run()
+    assert prompts == [_render_template(_load_template("resume_prompt"), {})]
     assert json.loads((workspace / "orchestrator.json").read_text())["turn_count"] == 2
 
 
@@ -697,11 +726,7 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
     result = runner.run()
 
     assert result["session_id"] == replacement
-    assert prompts == [
-        "Read AGENT_CONTRACT.md. Call inspect_run_state. Call get_current_handoff "
-        "and verify its hash. Continue the autonomous optimization from that "
-        "authoritative state.\n"
-    ]
+    assert prompts == [_render_template(_load_template("rollover_prompt"), {})]
     assert ("register_provider_session", {
         "session_id": replacement, "provider": "codex", "model": "gpt-test",
     }) in calls
