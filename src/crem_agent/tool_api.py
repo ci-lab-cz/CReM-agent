@@ -43,7 +43,7 @@ TOOL_PARAM_SCHEMAS = {
     )},
     "query_seed_fragments": _schema(optional="limit offset min_frequency"),
     "select_crem_seeds": _schema("selections"),
-    "inspect_fragment": _schema("fragment_id", "radius"),
+    "inspect_fragment": _schema("fragment_id radius"),
     "inspect_atoms": _schema("smiles"),
     "query_compatible_fragments": _schema(
         "operation smiles radius", "second_smiles replace_ids replace_ids_2 parameters limit offset"
@@ -142,6 +142,10 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         raise InvalidArgumentsError(f"{tool}.smiles must contain only strings")
     if tool == "get_candidate_properties" and not isinstance(params["smiles"], str):
         raise InvalidArgumentsError("get_candidate_properties.smiles must be a single SMILES string")
+    if tool == "inspect_fragment" and (
+        not isinstance(params["radius"], int) or isinstance(params["radius"], bool)
+    ):
+        raise InvalidArgumentsError("inspect_fragment.radius must be an integer")
     if tool == "record_rejection":
         validate_rejection_reason(params["reason"])
     if tool == "reject_candidate_token":

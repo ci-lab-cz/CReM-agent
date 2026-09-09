@@ -59,6 +59,12 @@ def test_fragment_inspection_is_selected_set_only(cremdb):
     assert detail["memberships"]["3_returned"] == len(detail["memberships"]["3"])
 
 
+def test_fragment_inspection_requires_an_explicit_radius(cremdb):
+    row = cremdb.seed_fragments(limit=1)[0]
+    with pytest.raises(TypeError):
+        cremdb.inspect_fragment(row["fragment_id"])
+
+
 def test_inspect_atoms_returns_stable_topology_without_selecting_sites(cremdb):
     result = cremdb.inspect_atoms("CCO")
     assert [atom["atom_id"] for atom in result["atoms"]] == [0, 1, 2]

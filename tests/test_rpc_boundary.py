@@ -450,6 +450,8 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
             params["smiles"] = "C"
         if tool in {"filter_candidates", "deduplicate_candidates"}:
             params["smiles"] = []
+        if tool == "inspect_fragment":
+            params["radius"] = 3
         if tool == "record_rejection":
             params["reason"] = "OTHER"
         if tool == "reject_candidate_token":
@@ -462,6 +464,13 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
         if required:
             with pytest.raises(ConfigurationError, match="missing required"):
                 validate_tool_params(tool, {name: None for name in sorted(required)[1:]})
+
+
+def test_inspect_fragment_requires_an_explicit_radius():
+    with pytest.raises(ConfigurationError, match="missing required"):
+        validate_tool_params("inspect_fragment", {"fragment_id": 1})
+    with pytest.raises(InvalidArgumentsError, match="radius must be an integer"):
+        validate_tool_params("inspect_fragment", {"fragment_id": 1, "radius": None})
 
 
 def test_removed_stereoisomer_api_is_not_exposed():

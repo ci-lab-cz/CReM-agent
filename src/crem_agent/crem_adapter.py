@@ -219,10 +219,9 @@ class CReMDatabase:
             )
         return dict(row)
 
-    def inspect_fragment(self, fragment_id: int, radius: int | None = None) -> dict:
-        radii = [radius] if radius is not None else list(range(self.radius_min, self.radius_max + 1))
-        for r in radii:
-            self._validate_radius(r)
+    def inspect_fragment(self, fragment_id: int, radius: int) -> dict:
+        """Inspect one fragment's detailed environments at one explicit radius."""
+        self._validate_radius(radius)
         set_col = _quote_identifier(self.fragment_set)
         with self._connect() as conn:
             frag = conn.execute(
@@ -232,15 +231,14 @@ class CReMDatabase:
             if frag is None:
                 raise ConfigurationError(f"unknown fragment ID: {fragment_id}")
             memberships = {}
-            for r in radii:
-                membership_rows = [dict(x) for x in conn.execute(
-                    f"""SELECT x.rowid AS row_id,e.env,x.core_num_atoms,x.dist2,x.{set_col} AS frequency
-                        FROM radius{r} x JOIN envs e ON e.env_id=x.env_id
-                        WHERE x.core_smi_id=? AND x.{set_col}>0 ORDER BY x.rowid LIMIT 101""", (fragment_id,)
-                )]
-                memberships[str(r)] = membership_rows[:100]
-                memberships[f"{r}_truncated"] = len(membership_rows) > 100
-                memberships[f"{r}_returned"] = min(len(membership_rows), 100)
+            membership_rows = [dict(x) for x in conn.execute(
+                f"""SELECT x.rowid AS row_id,e.env,x.core_num_atoms,x.dist2,x.{set_col} AS frequency
+                    FROM radius{radius} x JOIN envs e ON e.env_id=x.env_id
+                    WHERE x.core_smi_id=? AND x.{set_col}>0 ORDER BY x.rowid LIMIT 101""", (fragment_id,)
+            )]
+            memberships[str(radius)] = membership_rows[:100]
+            memberships[f"{radius}_truncated"] = len(membership_rows) > 100
+            memberships[f"{radius}_returned"] = min(len(membership_rows), 100)
             return {**dict(frag), "selected_set": self.fragment_set, "memberships": memberships}
 
     def inspect_atoms(self, smiles: str) -> dict:

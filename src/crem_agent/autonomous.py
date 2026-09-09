@@ -108,8 +108,9 @@ _TOOL_NOTES = {
         "and optional metrics; unassigned stereochemistry is sampled automatically"
     ),
     "inspect_fragment": (
-        "detailed fragment/environment record; seeding does not need it, because query_seed_fragments already "
-        "returns the authoritative membership and select_crem_seeds revalidates that exact row"
+        "detailed fragment/environment record at one required explicit radius; seeding does not need it, so do not "
+        "use it to rank or revalidate seeds, because query_seed_fragments already returns the authoritative "
+        "radius-3 membership and select_crem_seeds revalidates that exact row"
     ),
     "query_compatible_fragments": (
         "requires an agent-selected replace_ids atom set (and replace_ids_2 plus second_smiles for link); "
