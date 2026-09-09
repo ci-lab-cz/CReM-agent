@@ -24,11 +24,13 @@ ALLOWED_TOOLS = frozenset({
     "get_interaction_details",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
     "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff",
+    "record_open_iteration_checkpoint", "retire_provider_session",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
     "stop_run", "summary",
 })
 RUNNER_MANAGED_TOOLS = frozenset({
     "register_provider_session", "archive_provider_event", "get_provider_usage",
+    "retire_provider_session",
 })
 
 
@@ -102,6 +104,10 @@ TOOL_PARAM_SCHEMAS = {
         "query", "session_id iteration tool mol_id hypothesis_id limit cursor"
     ),
     "get_session_history_page": _schema("session_id", "cursor limit max_bytes"),
+    "record_open_iteration_checkpoint": _schema(
+        "iteration trigger state", "observed_context_tokens provider_requests"
+    ),
+    "retire_provider_session": _schema("session_id reason"),
     "stop_run": _schema("reason", "detail"),
 }
 
@@ -112,7 +118,8 @@ _ACTIVE_RUN_REQUIRED_TOOLS = frozenset({
     "record_service_environment_snapshot", "record_analysis_environment",
     "submit_for_docking", "dock_pending", "dock_seeds", "finish_iteration",
     "record_agent_state",
-    "register_provider_session",
+    "register_provider_session", "record_open_iteration_checkpoint",
+    "retire_provider_session",
 })
 MUTATING_TOOLS = _ACTIVE_RUN_REQUIRED_TOOLS | frozenset({
     "apply_crem_operation", "record_custom_analysis", "analyze_interactions", "stop_run",
@@ -276,6 +283,10 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.inspect_run_state()
     if tool == "get_current_handoff":
         return service.get_current_handoff()
+    if tool == "record_open_iteration_checkpoint":
+        return service.record_open_iteration_checkpoint(**p)
+    if tool == "retire_provider_session":
+        return service.retire_provider_session(p["session_id"], reason=p["reason"])
     if tool == "register_provider_session":
         return service.register_provider_session(**p)
     if tool == "archive_provider_event":

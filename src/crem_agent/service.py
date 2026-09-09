@@ -5,6 +5,7 @@ import gzip
 import hmac
 import io
 import json
+import logging
 import os
 import random
 import re
@@ -27,7 +28,8 @@ from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
 from .errors import (AgentSessionAuthenticationError, ChemistryError,
                      ConfigurationError, DuplicateMoleculeError,
-                     SessionRolloverRequiredError, StateError)
+                     ImmutableProtocolDriftError, SessionRolloverRequiredError,
+                     StateError)
 from .provider_usage import summarize_provider_events
 from .repository import RunRepository, optimization_score
 from .schema import SCHEMA_VERSION, connect, migrate, schema_version
@@ -39,6 +41,8 @@ from .util import (acquire_initialization_lock, canonical_json,
                    sanitize_provenance, sanitize_provider_event, source_tree_sha256,
                    stable_child_seed, utcnow)
 
+
+LOGGER = logging.getLogger(__name__)
 
 _DOCKING_DEPENDENCIES = ("rdkit", "easydock", "meeko", "vina", "gemmi")
 _RUN_DEPENDENCIES = ("crem", *_DOCKING_DEPENDENCIES, "prolif", "MDAnalysis")
@@ -116,7 +120,7 @@ def _is_sensitive_handoff_key(key: str) -> bool:
 def _bounded_state_section(value: Any, name: str) -> Any:
     bounded = _bounded_handoff_value(value)
     if len(canonical_json(bounded).encode()) > _HANDOFF_STATE_SECTION_MAX_BYTES:
-        raise ConfigurationError(f"finish_iteration.state.{name} exceeds 8 KiB after bounding")
+        raise ConfigurationError(f"agent state section {name!r} exceeds 8 KiB after bounding")
     return bounded
 
 
@@ -692,6 +696,20 @@ class AgentService:
                 raise ConfigurationError("protonation program/container or container hash differs from the initialized run")
         return service
 
+    @staticmethod
+    def _protocol_drift(message: str, *, component: str) -> ImmutableProtocolDriftError:
+        """Report frozen-input drift as terminal, and log the detail service-side only."""
+        incident_id = uuid.uuid4().hex
+        LOGGER.error(
+            "immutable protocol drift incident_id=%s component=%s: %s",
+            incident_id, component, message,
+        )
+        return ImmutableProtocolDriftError(
+            f"{message} (incident {incident_id}). This frozen run input changed outside "
+            "the agent's control; it cannot be retried or repaired from the agent side.",
+            component=component, incident_id=incident_id,
+        )
+
     def _verify_current_inputs(self) -> None:
         crem_path = Path(self.metadata["crem_db_path"])
         try:
@@ -703,11 +721,15 @@ class AgentService:
         except (TypeError, json.JSONDecodeError) as exc:
             raise ConfigurationError("stored CReM DB filesystem identity is invalid") from exc
         if current_identity != recorded_identity:
-            raise ConfigurationError("CReM DB filesystem identity differs from the initialized run")
+            raise self._protocol_drift(
+                "CReM DB filesystem identity differs from the initialized run",
+                component="crem_db")
         if self.crem.info.get("version") != self.metadata["crem_db_schema"]:
-            raise ConfigurationError("CReM DB schema differs from the initialized run")
+            raise self._protocol_drift("CReM DB schema differs from the initialized run",
+                                       component="crem_db")
         if self.crem.fragment_set != self.metadata["crem_set"]:
-            raise ConfigurationError("CReM fragment set differs from the initialized run")
+            raise self._protocol_drift("CReM fragment set differs from the initialized run",
+                                       component="crem_set")
         with connect(self.db_path, readonly=True) as conn:
             archived = [dict(row) for row in conn.execute(
                 "SELECT role,original_path,sha256 FROM run_input_files ORDER BY role"
@@ -718,12 +740,16 @@ class AgentService:
         for item in archived:
             path = _resolve_recorded_path(self.db_path, item["original_path"])
             if not path.is_file() or file_sha256(path) != item["sha256"]:
-                raise ConfigurationError(f"restart input differs from archived {item['role']}: {path}")
+                raise self._protocol_drift(
+                    f"archived {item['role']} differs from the initialized run",
+                    component=f"input:{item['role']}")
         for item in dependencies:
             if item["dependency_kind"] in {"EXECUTABLE", "IMMUTABLE_FILE"}:
                 path = Path(item["resolved_reference"])
                 if not path.is_file() or file_sha256(path) != item["sha256"]:
-                    raise ConfigurationError(f"external dependency differs from initialized {item['role']}: {path}")
+                    raise self._protocol_drift(
+                        f"external dependency differs from the initialized run: {item['role']}",
+                        component=f"dependency:{item['role']}")
             elif item["dependency_kind"] == "OCI_IMAGE":
                 if not item["resolved_reference"].endswith(item["sha256"]):
                     raise ConfigurationError(f"invalid pinned OCI dependency metadata for {item['role']}")
@@ -743,7 +769,9 @@ class AgentService:
         if protonation.get("kind") == "apptainer_sif":
             path = Path(protonation["program"])
             if not path.is_file() or file_sha256(path) != protonation.get("sha256"):
-                raise ConfigurationError("protonation container is missing or changed since initialization")
+                raise self._protocol_drift(
+                    "protonation container is missing or changed since initialization",
+                    component="protonation")
 
     def _verify_docking_protocol(self) -> None:
         """Verify mutable docking inputs against the frozen protocol.
@@ -771,7 +799,8 @@ class AgentService:
         stored_json = protocol["manifest_json"]
         stored_hash = hashlib.sha256(stored_json.encode()).hexdigest()
         if stored_hash != protocol["manifest_sha256"]:
-            raise ConfigurationError("stored docking protocol manifest hash is invalid")
+            raise self._protocol_drift("stored docking protocol manifest hash is invalid",
+                                       component="docking_protocol")
         try:
             stored_manifest = json.loads(stored_json)
             source_hash = stored_manifest["service"]["tool_source_sha256"]
@@ -784,7 +813,8 @@ class AgentService:
             source_hash,
         )
         if canonical_json(current) != stored_json:
-            raise ConfigurationError("frozen docking protocol differs from run initialization")
+            raise self._protocol_drift("frozen docking protocol differs from run initialization",
+                                       component="docking_protocol")
 
     def register_provider_session(self, session_id: str, provider: str, model: str,
                                   session_token: str | None = None) -> dict:
@@ -832,7 +862,22 @@ class AgentService:
             rollover = conn.execute(
                 "SELECT * FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"
             ).fetchone()
-            if rollover is not None:
+            # A mid-iteration checkpoint deliberately hands over an open iteration, so the
+            # completed-iteration preconditions below do not apply to it.
+            checkpoint = conn.execute(
+                """SELECT c.* FROM agent_session_checkpoints c
+                   JOIN agent_provider_sessions s ON s.session_id=c.session_id
+                   WHERE s.status='RETIRED'
+                     AND c.iteration_id IN (SELECT iteration_id FROM agent_iterations
+                                            WHERE status NOT IN ('COMPLETE','FAILED','ABORTED'))
+                   ORDER BY c.checkpoint_id DESC LIMIT 1"""
+            ).fetchone()
+            checkpointed = checkpoint is not None
+            if checkpointed and (
+                    hashlib.sha256(checkpoint["checkpoint_json"].encode()).hexdigest()
+                    != checkpoint["checkpoint_sha256"]):
+                raise StateError("cannot register a provider session with an invalid checkpoint")
+            if rollover is not None and not checkpointed:
                 if conn.execute(
                     "SELECT 1 FROM agent_iterations WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')"
                 ).fetchone() is not None:
@@ -882,15 +927,15 @@ class AgentService:
                 raise AgentSessionAuthenticationError("agent session authentication is invalid")
             if allow_latest_retired:
                 retired = conn.execute(
-                    """SELECT s.session_id,s.session_token_sha256
-                       FROM agent_session_rollovers r
-                       JOIN agent_provider_sessions s ON s.session_id=r.retired_session_id
-                       ORDER BY r.completed_iteration DESC LIMIT 1"""
+                    """SELECT session_id,session_token_sha256 FROM agent_provider_sessions
+                       WHERE status='RETIRED' ORDER BY retired_at DESC LIMIT 1"""
                 ).fetchone()
                 if (retired is not None and retired["session_token_sha256"] is not None
                         and hmac.compare_digest(retired["session_token_sha256"], digest)):
                     return retired["session_id"]
-            if conn.execute("SELECT 1 FROM agent_session_rollovers LIMIT 1").fetchone() is not None:
+            if conn.execute(
+                "SELECT 1 FROM agent_provider_sessions WHERE status='RETIRED' LIMIT 1"
+            ).fetchone() is not None:
                 raise SessionRolloverRequiredError("a fresh provider session must be registered")
         raise AgentSessionAuthenticationError("agent session authentication is invalid")
 
@@ -994,6 +1039,158 @@ class AgentService:
             raise StateError("deterministic iteration handoff exceeds the 64 KiB ceiling")
         return serialized
 
+    def _build_open_iteration_checkpoint(self, conn, iteration: int, state: dict) -> str:
+        """Describe an in-flight iteration well enough for a fresh session to continue.
+
+        Everything reconstructible from SQLite is rebuilt here; only strategy, priorities
+        and the in-flight intent come from the retiring session, which is the one place
+        that knowledge exists.
+        """
+        metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
+        row = conn.execute(
+            "SELECT * FROM agent_iterations WHERE iteration_id=?", (iteration,)
+        ).fetchone()
+        if row is None:
+            raise StateError(f"unknown iteration: {iteration}")
+        hypotheses = [dict(item) for item in conn.execute(
+            """SELECT hypothesis_id,hypothesis,expected_effect,status,conclusion
+               FROM agent_hypotheses WHERE iteration_id=? ORDER BY hypothesis_id""",
+            (iteration,),
+        )]
+        molecules = [dict(item) for item in conn.execute(
+            """SELECT id AS mol_id,smi AS canonical_smiles,docking_status,docking_score,
+                      parent_id
+               FROM mols WHERE iteration=? AND parent_id IS NOT NULL ORDER BY id""",
+            (iteration,),
+        )]
+        tokens = [dict(item) for item in conn.execute(
+            """SELECT token,status,candidate_smiles,primary_parent_mol_id,final_mol_id
+               FROM agent_candidate_tokens WHERE iteration_id=? ORDER BY created_at""",
+            (iteration,),
+        )]
+        shortlist = [dict(item) for item in conn.execute(
+            """SELECT candidate_smiles,agent_rank,reason,selected
+               FROM agent_candidate_shortlist WHERE iteration_id=?
+               ORDER BY COALESCE(agent_rank, 1000000),candidate_smiles LIMIT 50""",
+            (iteration,),
+        )]
+        after = self.repo.generated_success_count(conn)
+        checkpoint = {
+            "schema_version": _HANDOFF_SCHEMA_VERSION,
+            "kind": "OPEN_ITERATION_CHECKPOINT",
+            "open_iteration": {
+                "iteration_id": iteration, "status": row["status"],
+                "number_selected": row["number_selected"],
+                "observation_summary": row["observation_summary"],
+            },
+            "current_strategy": _bounded_state_section(
+                state.get("current_strategy", {}), "current_strategy"),
+            "next_step_priorities": _bounded_state_section(
+                state.get("next_step_priorities", []), "next_step_priorities"),
+            "important_evidence": _bounded_state_section(
+                state.get("important_evidence", []), "important_evidence"),
+            "in_flight": _bounded_state_section(state.get("in_flight", {}), "in_flight"),
+            "hypotheses": hypotheses,
+            "iteration_molecules": molecules,
+            "candidate_tokens": tokens,
+            "shortlist": shortlist,
+            "diversity_status": self._top_status(conn),
+            "budget": {
+                "successful_generated_dockings": after,
+                "maximum": int(metadata["max_successful_dockings"]),
+                "remaining": max(int(metadata["max_successful_dockings"]) - after, 0),
+            },
+        }
+        serialized = canonical_json(_bounded_handoff_value(checkpoint))
+        if len(serialized.encode()) > _HANDOFF_MAX_BYTES:
+            raise StateError("open-iteration checkpoint exceeds the 64 KiB ceiling")
+        return serialized
+
+    def record_open_iteration_checkpoint(self, *, iteration: int, trigger: str, state: dict,
+                                         observed_context_tokens: int | None = None,
+                                         provider_requests: int | None = None) -> dict:
+        """Persist a bounded continuation for the currently open iteration.
+
+        The retiring session keeps its mutation authority here; only after this succeeds
+        may the runner retire it, so a failed checkpoint can never strand an iteration.
+        """
+        self.require_active_run()
+        if trigger not in {"CONTEXT_THRESHOLD", "TURN_THRESHOLD"}:
+            raise ConfigurationError("trigger must be CONTEXT_THRESHOLD or TURN_THRESHOLD")
+        if not isinstance(state, dict):
+            raise ConfigurationError("checkpoint state must be a JSON object")
+        for name, value in (("observed_context_tokens", observed_context_tokens),
+                            ("provider_requests", provider_requests)):
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, int) or value < 0):
+                raise ConfigurationError(f"{name} must be a non-negative integer or null")
+        missing = {"current_strategy", "next_step_priorities"} - state.keys()
+        if missing:
+            raise ConfigurationError(
+                f"checkpoint state is missing required fields: {sorted(missing)}"
+            )
+        with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
+            self.repo._require_open_iteration(conn, iteration)
+            active = conn.execute(
+                "SELECT session_id FROM agent_provider_sessions WHERE status='ACTIVE'"
+            ).fetchone()
+            if active is None:
+                raise StateError("an open-iteration checkpoint requires an active provider session")
+            serialized = self._build_open_iteration_checkpoint(conn, iteration, state)
+            digest = hashlib.sha256(serialized.encode()).hexdigest()
+            # Append-only: a retried checkpoint must be distinguishable from a failed
+            # one, and the superseded attempt stays visible for later analysis.
+            cursor = conn.execute(
+                """INSERT INTO agent_session_checkpoints(
+                   iteration_id,session_id,trigger,observed_context_tokens,provider_requests,
+                   checkpoint_json,checkpoint_sha256,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+                (iteration, active[0], trigger, observed_context_tokens, provider_requests,
+                 serialized, digest, utcnow()),
+            )
+            checkpoint_id = int(cursor.lastrowid)
+            conn.commit()
+        return {"checkpoint_id": checkpoint_id, "iteration": iteration,
+                "session_id": active[0], "checkpoint_sha256": digest,
+                "bytes": len(serialized.encode())}
+
+    def retire_provider_session(self, session_id: str, *, reason: str) -> dict:
+        """Runner-managed retirement, valid only once a continuation is persisted."""
+        if reason not in {"CONTEXT_THRESHOLD", "TURN_THRESHOLD"}:
+            raise ConfigurationError("retirement reason must be CONTEXT_THRESHOLD or TURN_THRESHOLD")
+        with connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo._require_active_run(conn)
+            active = conn.execute(
+                "SELECT session_id FROM agent_provider_sessions WHERE status='ACTIVE'"
+            ).fetchone()
+            if active is None or active[0] != session_id:
+                raise StateError("only the active provider session can be retired")
+            iteration = conn.execute(
+                """SELECT iteration_id FROM agent_iterations
+                   WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')
+                   ORDER BY iteration_id DESC LIMIT 1"""
+            ).fetchone()
+            if iteration is not None and conn.execute(
+                "SELECT 1 FROM agent_session_checkpoints WHERE session_id=? AND iteration_id=?",
+                (session_id, iteration[0]),
+            ).fetchone() is None:
+                raise StateError(
+                    "refusing to retire a session that has not checkpointed its open iteration"
+                )
+            now = utcnow()
+            conn.execute(
+                """UPDATE agent_provider_sessions
+                   SET status='RETIRED',retired_at=?,retirement_reason=?,end_iteration=?
+                   WHERE session_id=? AND status='ACTIVE'""",
+                (now, reason, iteration[0] if iteration else None, session_id),
+            )
+            conn.commit()
+        return {"session_id": session_id, "status": "RETIRED", "retired_at": now,
+                "retirement_reason": reason,
+                "open_iteration": int(iteration[0]) if iteration else None}
+
     def _create_rollover_if_due(self, conn, iteration: int, state: dict, after: int) -> dict | None:
         metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
         every = int(metadata["session_rollover_every"])
@@ -1037,18 +1234,41 @@ class AgentService:
         ).fetchone())
 
     def get_current_handoff(self) -> dict | None:
+        """Return the most recent authoritative handoff, of either rollover kind.
+
+        A completed-iteration rollover and a mid-iteration checkpoint are both bounded,
+        hash-verified continuations, so a resumed session reads exactly one tool.
+        """
         with connect(self.db_path, readonly=True) as conn:
-            row = conn.execute(
+            rollover = conn.execute(
                 "SELECT * FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"
             ).fetchone()
-        if row is None:
+            checkpoint = conn.execute(
+                """SELECT c.* FROM agent_session_checkpoints c
+                   JOIN agent_iterations i ON i.iteration_id=c.iteration_id
+                   WHERE i.status NOT IN ('COMPLETE','FAILED','ABORTED')
+                   ORDER BY c.checkpoint_id DESC LIMIT 1"""
+            ).fetchone()
+        if rollover is None and checkpoint is None:
             return None
-        result = dict(row)
-        serialized = result.pop("handoff_json")
-        if hashlib.sha256(serialized.encode()).hexdigest() != result["handoff_sha256"]:
+        if checkpoint is not None and (
+            rollover is None or checkpoint["created_at"] >= rollover["created_at"]
+        ):
+            result = dict(checkpoint)
+            serialized = result.pop("checkpoint_json")
+            digest = result["checkpoint_sha256"]
+            kind, open_iteration = "OPEN_ITERATION_CHECKPOINT", int(checkpoint["iteration_id"])
+        else:
+            result = dict(rollover)
+            serialized = result.pop("handoff_json")
+            digest = result["handoff_sha256"]
+            kind, open_iteration = "ITERATION_HANDOFF", None
+        if hashlib.sha256(serialized.encode()).hexdigest() != digest:
             raise StateError("authoritative iteration handoff hash is invalid")
-        result["handoff"] = json.loads(serialized)
-        return result
+        return {
+            **result, "kind": kind, "open_iteration": open_iteration,
+            "handoff_sha256": digest, "handoff": json.loads(serialized),
+        }
 
     def _history_directory(self) -> Path:
         directory = self.db_path.parent / "provider-history"
@@ -1571,6 +1791,11 @@ class AgentService:
                           handoff_sha256,created_at
                    FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"""
             ).fetchone()
+            last_retired = conn.execute(
+                """SELECT session_id,retired_at,retirement_reason,end_iteration
+                   FROM agent_provider_sessions WHERE status='RETIRED'
+                   ORDER BY retired_at DESC LIMIT 1"""
+            ).fetchone()
             generation_metrics = self._generation_metrics(conn)
             candidate_metrics = conn.execute(
                 """SELECT
@@ -1624,6 +1849,7 @@ class AgentService:
             "docking_protocol_sha256": protocol[0] if protocol else None,
             "active_provider_session": dict(active_session) if active_session else None,
             "current_session_rollover": dict(rollover) if rollover else None,
+            "last_retired_session": dict(last_retired) if last_retired else None,
         }
 
     def progress_status(self) -> dict:

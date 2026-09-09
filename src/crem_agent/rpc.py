@@ -5,7 +5,8 @@ import socket
 import warnings
 from pathlib import Path
 
-from .errors import AgentToolError, DockingBackendError, QueryTooBroadError
+from .errors import (AgentToolError, DockingBackendError,
+                     ImmutableProtocolDriftError, QueryTooBroadError)
 
 
 DEFAULT_SOCKET = Path("/run/crem-agent/agent.sock")
@@ -75,6 +76,15 @@ def call(socket_path: Path | str, run_id: str, tool: str, params: dict, *,
             raise QueryTooBroadError(
                 response.get("message", "compatible-fragment query exceeded its limits"),
                 details=response.get("details", {}),
+            )
+        if response.get("error") == "IMMUTABLE_PROTOCOL_DRIFT":
+            details = response.get("details")
+            if not isinstance(details, dict):
+                details = {}
+            raise ImmutableProtocolDriftError(
+                response.get("message", "a frozen run input changed under the live run"),
+                component=str(details.get("component", "unknown")),
+                incident_id=str(details.get("incident_id", "unknown")),
             )
         if response.get("error") == "DockingBackendError":
             details = response.get("details")

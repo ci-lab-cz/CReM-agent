@@ -6,6 +6,26 @@ class ConfigurationError(AgentToolError):
     pass
 
 
+class ImmutableProtocolDriftError(ConfigurationError):
+    """A frozen run input, protocol, or deterministic source changed under a live run.
+
+    This is an operator-side integrity failure, not chemistry feedback: the agent is
+    forbidden to touch these files and cannot remediate it. It is reported with a
+    distinct non-retryable category so the agent stops instead of investigating.
+    """
+
+    error_code = "IMMUTABLE_PROTOCOL_DRIFT"
+
+    def __init__(self, message: str, *, component: str, incident_id: str):
+        super().__init__(message)
+        self.component = component
+        self.details = {
+            "component": component,
+            "retryable": False,
+            "incident_id": incident_id,
+        }
+
+
 class InvalidArgumentsError(AgentToolError):
     error_code = "InvalidArguments"
 

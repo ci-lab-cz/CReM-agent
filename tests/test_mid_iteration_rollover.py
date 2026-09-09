@@ -1,0 +1,336 @@
+"""Mid-iteration context rollover and terminal immutable-protocol drift."""
+import json
+
+import pytest
+
+from conftest import add_seed
+from crem_agent.autonomous import AutonomousConfig, observed_context_tokens
+from crem_agent.errors import ConfigurationError, ImmutableProtocolDriftError, StateError
+from crem_agent.schema import connect
+from crem_agent.service import AgentService
+from crem_agent.tool_api import ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, dispatch_tool
+
+
+SESSION = "session-checkpoint-0001"
+
+
+def _open_run(run_db, repo, session=SESSION):
+    add_seed(repo, "seed-01", "CCO", -5.0)
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET agent_provider='codex',agent_model='gpt-test'")
+    service = AgentService(run_db)
+    with connect(run_db) as conn:
+        conn.execute(
+            """INSERT INTO agent_provider_sessions(session_id,provider,model,status,started_at)
+               VALUES (?,'codex','gpt-test','ACTIVE',datetime('now'))""", (session,))
+    iteration = repo.start_iteration("observation")["iteration_id"]
+    return service, iteration
+
+
+def _state():
+    return {"current_strategy": {"focus": "polar subpocket"},
+            "next_step_priorities": ["grow at atom 7"],
+            "in_flight": {"tool": "apply_multistep_path", "parent": "seed-01"}}
+
+
+# --- observed context ------------------------------------------------------
+
+def test_observed_context_is_per_request_not_cumulative():
+    event = {"message": {"usage": {"input_tokens": 12, "cache_read_input_tokens": 90_000,
+                                   "cache_creation_input_tokens": 500, "output_tokens": 700}}}
+    assert observed_context_tokens(event) == 90_512  # output is not context
+    assert observed_context_tokens({"message": {}}) == 0
+    assert observed_context_tokens("not an event") == 0
+
+
+@pytest.mark.parametrize("state,due", [
+    ({"observed_context_tokens": 64_000, "provider_requests_since_rollover": 1}, True),
+    ({"observed_context_tokens": 63_999, "provider_requests_since_rollover": 19}, False),
+    ({"observed_context_tokens": 1_000, "provider_requests_since_rollover": 20}, True),
+])
+def test_rollover_trigger_uses_context_with_a_request_fallback(state, due, tmp_path):
+    from crem_agent.autonomous import AutonomousRunner
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path))
+    assert runner._context_rollover_due(state) is due
+
+
+def test_thresholds_are_individually_disableable(tmp_path):
+    from crem_agent.autonomous import AutonomousRunner
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path),
+                                     rollover_context_tokens=0, rollover_provider_requests=0)
+    assert runner._context_rollover_due(
+        {"observed_context_tokens": 10**9, "provider_requests_since_rollover": 10**6}) is False
+
+
+def test_checkpoint_retirement_preserves_context_trigger_after_small_checkpoint_turn(tmp_path, monkeypatch):
+    """A checkpoint turn must not relabel an already context-triggered rollover."""
+    from crem_agent.autonomous import AutonomousRunner
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path))
+    runner.management_token = None
+    runner.state_path = tmp_path / "state.json"
+    state = {
+        "session_id": "session-checkpoint-0001",
+        "observed_context_tokens": 64_000,
+        "provider_requests_since_rollover": 1,
+    }
+    run_state = {"latest_iteration": {"iteration_id": 1, "status": "STARTED"}}
+    checkpoint_ids = iter((None, 42))
+    monkeypatch.setattr(runner, "_checkpoint_id", lambda _iteration: next(checkpoint_ids))
+    monkeypatch.setattr(
+        runner, "_run_turn",
+        lambda *_args, **_kwargs: (0, None, {"observed_context_tokens": 100, "provider_requests": 1}),
+    )
+    retirement = {}
+
+    def tool_call(tool, params):
+        if tool == "retire_provider_session":
+            retirement.update(params)
+        return {}
+
+    monkeypatch.setattr(runner, "_tool_call", tool_call)
+    monkeypatch.setattr(runner, "_retire_local_event_log", lambda _state: None)
+    monkeypatch.setattr("crem_agent.autonomous._atomic_json", lambda *_args: None)
+
+    assert runner._checkpoint_and_retire(state, run_state, "gpt-test", "checkpoint") is True
+    assert retirement["reason"] == "CONTEXT_THRESHOLD"
+
+
+def _prefix(tmp_path):
+    prefix = tmp_path / "analysis"
+    (prefix / "bin").mkdir(parents=True, exist_ok=True)
+    (prefix / "bin" / "python").write_text("python")
+    return prefix
+
+
+# --- checkpoint ------------------------------------------------------------
+
+def test_checkpoint_captures_open_iteration_and_agent_strategy(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    hypothesis = repo.record_hypothesis(iteration, "grow helps", "better score", {})
+
+    result = service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state(),
+        observed_context_tokens=70_000, provider_requests=12)
+
+    assert result["iteration"] == iteration and result["bytes"] <= 64 * 1024
+    handoff = service.get_current_handoff()
+    assert handoff["kind"] == "OPEN_ITERATION_CHECKPOINT"
+    assert handoff["open_iteration"] == iteration
+    payload = handoff["handoff"]
+    # Deterministic parts are rebuilt from SQLite...
+    assert payload["open_iteration"]["iteration_id"] == iteration
+    assert [h["hypothesis_id"] for h in payload["hypotheses"]] == [hypothesis]
+    assert "budget" in payload and "diversity_status" in payload
+    # ...and conversation-only parts come from the retiring session.
+    assert payload["current_strategy"] == {"focus": "polar subpocket"}
+    assert payload["next_step_priorities"] == ["grow at atom 7"]
+    assert payload["in_flight"]["tool"] == "apply_multistep_path"
+
+
+def test_checkpoint_requires_strategy_and_priorities(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    with pytest.raises(ConfigurationError, match="missing required fields"):
+        service.record_open_iteration_checkpoint(
+            iteration=iteration, trigger="CONTEXT_THRESHOLD", state={"current_strategy": {}})
+
+
+def test_checkpoint_requires_an_open_iteration_and_active_session(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    with pytest.raises(StateError, match="unknown or already complete"):
+        service.record_open_iteration_checkpoint(
+            iteration=iteration + 99, trigger="TURN_THRESHOLD", state=_state())
+
+
+def test_retiring_without_a_checkpoint_is_refused(run_db, repo):
+    """A failed checkpoint must never strand the open iteration."""
+    service, _iteration = _open_run(run_db, repo)
+    with pytest.raises(StateError, match="has not checkpointed its open iteration"):
+        service.retire_provider_session(SESSION, reason="CONTEXT_THRESHOLD")
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT status FROM agent_provider_sessions WHERE session_id=?", (SESSION,)
+        ).fetchone()[0] == "ACTIVE"
+
+
+def test_checkpoint_then_retire_then_fresh_session_continues_same_iteration(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+
+    retired = service.retire_provider_session(SESSION, reason="CONTEXT_THRESHOLD")
+    assert retired["status"] == "RETIRED" and retired["open_iteration"] == iteration
+
+    state = service.inspect_run_state()
+    assert state["active_provider_session"] is None
+    assert state["last_retired_session"]["session_id"] == SESSION
+
+    # A fresh session registers even though the iteration is still open.
+    fresh = service.register_provider_session("session-checkpoint-0002", "codex", "gpt-test")
+    assert fresh["status"] == "ACTIVE"
+    # ...and the same iteration is still open, not restarted.
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)
+        ).fetchone()[0] in ("STARTED", "GENERATING")
+    assert service.get_current_handoff()["open_iteration"] == iteration
+
+
+def test_corrupt_checkpoint_blocks_fresh_session_registration(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+    service.retire_provider_session(SESSION, reason="CONTEXT_THRESHOLD")
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE agent_session_checkpoints SET checkpoint_json='{}' WHERE iteration_id=?",
+            (iteration,),
+        )
+    with pytest.raises(StateError, match="invalid checkpoint"):
+        service.register_provider_session("session-checkpoint-0002", "codex", "gpt-test")
+
+
+def test_a_retried_checkpoint_is_a_new_row_so_retry_is_detectable(run_db, repo):
+    """A retry after a failed retire must not look like a missing checkpoint."""
+    service, iteration = _open_run(run_db, repo)
+    first = service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+    second = service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="TURN_THRESHOLD", state=_state())
+    assert second["checkpoint_id"] > first["checkpoint_id"]
+    # The newest attempt is the one a fresh session continues from.
+    assert service.get_current_handoff()["checkpoint_id"] == second["checkpoint_id"]
+
+
+def test_checkpoint_tools_are_exposed_with_the_right_authority():
+    assert "record_open_iteration_checkpoint" in ALLOWED_TOOLS
+    assert "record_open_iteration_checkpoint" not in RUNNER_MANAGED_TOOLS
+    # Retirement stays with the runner, never the model.
+    assert "retire_provider_session" in RUNNER_MANAGED_TOOLS
+
+
+def test_checkpoint_is_rejected_after_the_run_stops(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    with connect(run_db) as conn:
+        value = json.loads(conn.execute("SELECT config_json FROM run_metadata").fetchone()[0])
+        value["allow_agent_early_stop"] = True
+        conn.execute("UPDATE run_metadata SET config_json=?", (json.dumps(value),))
+    AgentService(run_db).stop_run("AGENT_STOP", "done")
+    with pytest.raises(StateError, match="run is stopped"):
+        service.record_open_iteration_checkpoint(
+            iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+
+
+# --- immutable protocol drift ---------------------------------------------
+
+def test_frozen_input_drift_is_terminal_and_not_ordinary_agent_feedback(run_db, repo, monkeypatch):
+    """Immutable-input drift is an operator failure the agent must not investigate."""
+    service = AgentService(run_db)
+    monkeypatch.setattr("crem_agent.service.file_identity",
+                        lambda _path: {"st_dev": 1, "st_ino": 2, "st_size": 3,
+                                       "st_mtime_ns": 4, "st_ctime_ns": 5})
+    with pytest.raises(ImmutableProtocolDriftError) as excinfo:
+        service._verify_current_inputs()
+    error = excinfo.value
+    assert error.error_code == "IMMUTABLE_PROTOCOL_DRIFT"
+    assert error.details["retryable"] is False
+    assert error.details["incident_id"] and error.details["component"] == "crem_db"
+    # Still a ConfigurationError so existing boundary handling keeps working.
+    assert isinstance(error, ConfigurationError)
+
+
+def test_drift_error_survives_the_rpc_envelope_with_its_incident_id(monkeypatch):
+    import crem_agent.rpc as rpc
+
+    response = {"ok": False, "error": "IMMUTABLE_PROTOCOL_DRIFT",
+                "message": "frozen docking protocol differs from run initialization",
+                "details": {"component": "docking_protocol", "retryable": False,
+                            "incident_id": "abc123"}}
+
+    class _Socket:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def connect(self, *a): pass
+        def sendall(self, *a): pass
+        def shutdown(self, *a): pass
+
+    monkeypatch.setattr(rpc.socket, "socket", lambda *a, **k: _Socket())
+    monkeypatch.setattr(rpc, "recv_message", lambda _s: response)
+    with pytest.raises(ImmutableProtocolDriftError) as excinfo:
+        rpc.call("/tmp/x.sock", "run-1", "dock_pending", {"iteration": 1})
+    assert excinfo.value.details["incident_id"] == "abc123"
+    assert excinfo.value.details["retryable"] is False
+
+
+def test_live_source_edits_no_longer_invalidate_a_running_docking_batch(run_db, repo, monkeypatch):
+    """Editing the checkout mid-run must not break docking; the stored fingerprint wins."""
+    import inspect
+    from crem_agent import service as service_module
+    source = inspect.getsource(service_module.AgentService._verify_docking_protocol)
+    assert "_tool_source_hash()" not in source
+    assert 'stored_manifest["service"]["tool_source_sha256"]' in source
+
+
+def test_codex_usage_field_names_are_understood():
+    """The context trigger must not silently read zero for Codex."""
+    codex = {"type": "turn.completed",
+             "usage": {"input_tokens": 100, "cached_input_tokens": 90_000,
+                       "cache_write_input_tokens": 400, "output_tokens": 700}}
+    assert observed_context_tokens(codex) == 90_500
+
+
+def test_request_cap_counts_turns_even_when_usage_is_absent(tmp_path, monkeypatch):
+    """The fallback exists for missing usage, so it must not depend on usage."""
+    from crem_agent.autonomous import AutonomousRunner
+    prefix = _prefix(tmp_path)
+    codex = tmp_path / "codex"; codex.write_text("x")
+    client = tmp_path / "crem-agent"; client.write_text("x")
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "ws",
+        analysis_prefix=prefix, codex_executable=codex))
+
+    events = "".join(json.dumps(e) + "\n" for e in [
+        {"type": "system", "subtype": "init", "session_id": "aaaaaaaa-bbbb-cccc-dddd"},
+        {"type": "assistant", "message": {"id": "m1", "content": []}},
+        {"type": "assistant", "message": {"id": "m2", "content": []}},
+        {"type": "turn.completed"},
+    ])
+    script = tmp_path / "fake"; script.write_text("#!/bin/sh\ncat >/dev/null\nprintf '%s'" )
+    monkeypatch.setattr(runner, "_archive_provider_event", lambda *a, **k: None)
+
+    class _Proc:
+        stdin = type("S", (), {"write": lambda s, d: None, "close": lambda s: None})()
+        stdout = events.splitlines(keepends=True)
+        def wait(self): return 0
+    monkeypatch.setattr("crem_agent.autonomous.subprocess.Popen", lambda *a, **k: _Proc())
+    _code, _sid, telemetry = runner._run_turn({"session_id": None, "model": "gpt-test"}, "p")
+    assert telemetry["provider_requests"] == 3      # 2 assistant + 1 turn.completed
+    assert telemetry["observed_context_tokens"] == 0
+
+
+def test_a_completed_iteration_supersedes_its_own_checkpoint(run_db, repo):
+    """A finalized iteration must never be handed back as still open."""
+    service, iteration = _open_run(run_db, repo)
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+    assert service.get_current_handoff()["kind"] == "OPEN_ITERATION_CHECKPOINT"
+
+    service.finish_iteration(iteration, observation="o", conclusion="c",
+                             ranking_method=None, state=_state())
+    handoff = service.get_current_handoff()
+    assert handoff["kind"] == "ITERATION_HANDOFF"
+    assert handoff["open_iteration"] is None
+
+
+@pytest.mark.parametrize("value", [-1, "20", True, 1.5])
+def test_checkpoint_telemetry_is_validated(run_db, repo, value):
+    service, iteration = _open_run(run_db, repo)
+    with pytest.raises(ConfigurationError, match="non-negative integer"):
+        service.record_open_iteration_checkpoint(
+            iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state(),
+            observed_context_tokens=value)

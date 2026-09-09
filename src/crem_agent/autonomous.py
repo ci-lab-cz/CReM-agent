@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 from importlib import resources
 import json
+import logging
 import os
 import re
 import secrets
@@ -39,6 +40,7 @@ _SAFE_ENV_PREFIXES = (
     "CUDA_", "NVIDIA_", "SLURM_", "OMP_", "MKL_", "OPENBLAS_",
     "APPTAINER_", "SINGULARITY_",
 )
+LOGGER = logging.getLogger(__name__)
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}$")
 _MANAGEMENT_TOKEN_ENV = "CREM_AGENT_MANAGEMENT_TOKEN"
 _AGENT_SESSION_TOKEN_ENV = "CREM_AGENT_SESSION_TOKEN"
@@ -226,6 +228,11 @@ _TOOL_NOTES = {
         "returns a deterministic bounded page of pose atoms, CReM atom IDs, coordinates, and closest protein "
         "contacts; optional limit defaults to 25 and is capped at 100"
     ),
+    "record_open_iteration_checkpoint": (
+        "runner-requested bounded continuation for the open iteration; state requires current_strategy and "
+        "next_step_priorities and may add important_evidence and in_flight; database-derivable context is added "
+        "automatically, and the retiring session keeps authority until this succeeds"
+    ),
     "stop_run": (
         "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
         "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED unless an "
@@ -247,11 +254,21 @@ class AutonomousConfig:
     codex_executable: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
+    # Context size is the real driver of provider cost, so it is the primary rollover
+    # trigger; the request cap is a deterministic fallback if usage stops being reported.
+    rollover_context_tokens: int = 64_000
+    rollover_provider_requests: int = 20
     agent: str = "codex"
     claude_executable: Path | None = None
     db_path: Path | None = None
     local_dev: bool = False
     effort: str | None = None
+    # Claude's harness ships ~27 built-in tools (Cron*, DesignSync, Workflow, Task,
+    # WebSearch, ...) unrelated to this contract; every one is a fixed per-session
+    # token cost regardless of use. Only Bash actually drives the typed CLI; Read and
+    # Write cover the workspace-file conventions the contract already describes. This
+    # has no effect on Codex, whose harness has no comparable built-in-tool surface.
+    claude_tools: str = "Bash,Read,Write"
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.run_id):
@@ -275,6 +292,21 @@ class AutonomousConfig:
             raise ConfigurationError("max_agent_turns must be non-negative (0 means until terminal)")
         if self.max_stalled_turns <= 0:
             raise ConfigurationError("max_stalled_turns must be positive")
+        if self.rollover_context_tokens < 0:
+            raise ConfigurationError("rollover_context_tokens must be non-negative (0 disables)")
+        if self.rollover_provider_requests < 0:
+            raise ConfigurationError("rollover_provider_requests must be non-negative (0 disables)")
+        if self.claude_tools != "default":
+            names = self.claude_tools.split(",")
+            if not self.claude_tools or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", n) for n in names):
+                raise ConfigurationError(
+                    'claude_tools must be "default" or a comma-separated list of tool names'
+                )
+            if "Bash" not in names:
+                raise ConfigurationError(
+                    "claude_tools must include Bash; it is the only way the agent can "
+                    "reach the typed crem-agent CLI"
+                )
         if not self.analysis_prefix.is_dir() or not (self.analysis_prefix / "bin" / "python").is_file():
             raise ConfigurationError("analysis_prefix must be an existing Python environment")
 
@@ -340,6 +372,7 @@ _TEMPLATES = {
     "protein_h_input": "protein_h_input.md",
     "active_site_input": "active_site_input.md",
     "rollover_prompt": "rollover_prompt.md",
+    "checkpoint_prompt": "checkpoint_prompt.md",
     "resume_prompt": "resume_prompt.md",
 }
 _CONTRACT_PLACEHOLDERS = frozenset({
@@ -521,7 +554,37 @@ def _load_state(path: Path, config: AutonomousConfig) -> dict:
         value["effort"] = stored_effort
     else:
         value["effort"] = config.effort
+    stored_tools = value.get("claude_tools")
+    if stored_tools is not None and stored_tools != config.claude_tools:
+        raise ConfigurationError(
+            "requested claude_tools differs from the persisted agent session; the "
+            "built-in tool surface must stay fixed for one session, like the model"
+        )
+    value["claude_tools"] = config.claude_tools
     return value
+
+
+def observed_context_tokens(event: object) -> int:
+    """Effective context of one provider request, not a cumulative total.
+
+    Cumulative cache reads would trigger a rollover merely because many cheap requests
+    occurred; what matters is how large the next request will be.
+    """
+    if not isinstance(event, dict):
+        return 0
+    message = event.get("message")
+    usage = message.get("usage") if isinstance(message, dict) else event.get("usage")
+    if not isinstance(usage, dict):
+        return 0
+    total = 0
+    # Claude and Codex name the same three quantities differently.
+    for field in ("input_tokens",
+                  "cache_read_input_tokens", "cached_input_tokens",
+                  "cache_creation_input_tokens", "cache_write_input_tokens"):
+        value = usage.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total += value
+    return total
 
 
 def _session_id_from_event(event: object) -> str | None:
@@ -662,8 +725,13 @@ class AutonomousRunner:
         local = state.get("session_id")
         active = run_state.get("active_provider_session")
         rollover = run_state.get("current_session_rollover")
+        last_retired = run_state.get("last_retired_session")
         active_id = active.get("session_id") if isinstance(active, dict) else None
         retired_id = rollover.get("retired_session_id") if isinstance(rollover, dict) else None
+        # Either rollover kind retires the session; the checkpoint kind records no
+        # completed-iteration rollover row, so fall back to the authoritative status.
+        if retired_id is None and isinstance(last_retired, dict):
+            retired_id = last_retired.get("session_id")
         if local is not None and local == retired_id:
             self._retire_local_event_log(state)
             state["session_id"] = None
@@ -680,6 +748,83 @@ class AutonomousRunner:
         if local is not None and active_id != local:
             raise StateError("disposable provider session differs from authoritative session state")
         return False
+
+    def _context_rollover_due(self, state: dict) -> bool:
+        """Decide on the size of the next request, not on cumulative spend."""
+        context = int(state.get("observed_context_tokens", 0))
+        requests = int(state.get("provider_requests_since_rollover", 0))
+        limit = self.config.rollover_context_tokens
+        cap = self.config.rollover_provider_requests
+        return bool((limit and context >= limit) or (cap and requests >= cap))
+
+    def _checkpoint_and_retire(self, state: dict, run_state: dict, model: str,
+                               checkpoint_prompt: str) -> bool:
+        """Hand an open iteration to a fresh session without ever losing it.
+
+        The retiring session keeps authority until its checkpoint is persisted, so a
+        refused or failed checkpoint simply leaves the run exactly as it was.
+        """
+        iteration = (run_state.get("latest_iteration") or {})
+        iteration_id = iteration.get("iteration_id")
+        if iteration_id is None or iteration.get("status") in {
+            None, "COMPLETE", "FAILED", "ABORTED",
+        }:
+            # No open iteration: an ordinary completed-iteration rollover applies instead.
+            return False
+        session_id = state.get("session_id")
+        if session_id is None:
+            return False
+        before = self._checkpoint_id(iteration_id)
+        token = secrets.token_urlsafe(32) if self.management_token is not None else None
+        if token is not None:
+            self._register_provider_session(session_id, model, token)
+        exit_code, _discovered, telemetry = self._run_turn(
+            state, checkpoint_prompt, session_token=token,
+        )
+        state["provider_requests_since_rollover"] = (
+            int(state.get("provider_requests_since_rollover", 0))
+            + telemetry["provider_requests"]
+        )
+        # Preserve the largest observed per-request context size so the retirement
+        # record reflects why this checkpoint was requested, including usage emitted
+        # by the checkpoint turn itself.
+        state["observed_context_tokens"] = max(
+            int(state.get("observed_context_tokens", 0)),
+            int(telemetry["observed_context_tokens"]),
+        )
+        if exit_code != 0 or self._checkpoint_id(iteration_id) == before:
+            LOGGER.warning(
+                "open-iteration checkpoint was not persisted for iteration %s; "
+                "keeping the current provider session", iteration_id,
+            )
+            state["checkpoint_failed_at"] = utcnow()
+            _atomic_json(self.state_path, state)
+            return False
+        self._tool_call("retire_provider_session", {
+            "session_id": session_id,
+            "reason": ("CONTEXT_THRESHOLD"
+                       if int(state.get("observed_context_tokens", 0))
+                       >= (self.config.rollover_context_tokens or 1 << 62)
+                       else "TURN_THRESHOLD"),
+        })
+        self._retire_local_event_log(state)
+        state["session_id"] = None
+        state["last_retired_session_id"] = session_id
+        state["provider_requests_since_rollover"] = 0
+        state["observed_context_tokens"] = 0
+        state["updated_at"] = utcnow()
+        _atomic_json(self.state_path, state)
+        return True
+
+    def _checkpoint_id(self, iteration: int) -> int | None:
+        handoff = self._tool_call("get_current_handoff", {})
+        if not isinstance(handoff, dict):
+            return None
+        if handoff.get("kind") != "OPEN_ITERATION_CHECKPOINT":
+            return None
+        if handoff.get("open_iteration") != iteration:
+            return None
+        return handoff.get("checkpoint_id")
 
     def _preflight_subscription(self) -> None:
         try:
@@ -788,18 +933,24 @@ class AutonomousRunner:
         model_args = ["--model", model] if model else []
         effort = state.get("effort") or self.config.effort
         effort_args = ["--effort", effort] if effort else []
+        claude_tools = state.get("claude_tools") or self.config.claude_tools
+        # "default" restores Claude's full built-in set; --tools defines the surface
+        # actually loaded into context, unlike --allowed-tools, which only gates
+        # permission for tools whose definitions the harness still sends regardless.
+        tools_args = [] if claude_tools == "default" else ["--tools", claude_tools]
         command = [
             str(self.agent_executable), "--print", "--output-format", "stream-json", "--verbose",
             "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-            "--dangerously-skip-permissions", "--add-dir", str(self.config.analysis_prefix.resolve()),
-            *model_args, *effort_args,
+            "--dangerously-skip-permissions", "--disable-slash-commands",
+            "--add-dir", str(self.config.analysis_prefix.resolve()),
+            *model_args, *effort_args, *tools_args,
         ]
         if state.get("session_id"):
             command.extend(("--resume", state["session_id"]))
         return command
 
     def _run_turn(self, state: dict, prompt: str, session_callback=None, *,
-                  session_token: str | None = None) -> tuple[int, str | None]:
+                  session_token: str | None = None) -> tuple[int, str | None, dict]:
         command = self._command(state)
         if self.management_token is not None and session_token is None:
             session_token = secrets.token_urlsafe(32)
@@ -817,6 +968,8 @@ class AutonomousRunner:
         discovered_session = None
         invocation_id = secrets.token_hex(16)
         event_sequence = 0
+        peak_context = 0
+        provider_requests = 0
         provider_turn_index = 0
         pending_history: list[tuple[str, object, str, int | None]] = []
         try:
@@ -830,12 +983,17 @@ class AutonomousRunner:
                         event = json.loads(line)
                     except json.JSONDecodeError:
                         event = {"type": f"{self.config.agent}.output", "text": line.rstrip("\n")[:4000]}
+                    event_type = event.get("type") if isinstance(event, dict) else None
+                    peak_context = max(peak_context, observed_context_tokens(event))
+                    # Counted independently of usage reporting: this cap is the
+                    # fallback for exactly the case where usage is missing.
+                    if event_type in {"assistant", "turn.completed"}:
+                        provider_requests += 1
                     session_id = _session_id_from_event(event)
                     if session_id is not None:
                         discovered_session = session_id
                         if session_callback is not None:
                             session_callback(session_id, session_token)
-                    event_type = event.get("type") if isinstance(event, dict) else None
                     if self.config.agent == "codex":
                         if event_type == "turn.started":
                             provider_turn_index += 1
@@ -879,7 +1037,10 @@ class AutonomousRunner:
                         "event": safe_event,
                     }) + "\n")
                     log.flush()
-            return process.wait(), discovered_session
+            return process.wait(), discovered_session, {
+                "observed_context_tokens": peak_context,
+                "provider_requests": provider_requests,
+            }
         except BaseException:
             process.terminate()
             try:
@@ -928,6 +1089,7 @@ class AutonomousRunner:
                 _atomic_json(self.state_path, state)
             contract = self._write_contract()
             rollover_prompt = _render_template(_load_template("rollover_prompt"), {})
+            checkpoint_prompt = _render_template(_load_template("checkpoint_prompt"), {})
             resume_prompt = _render_template(_load_template("resume_prompt"), {})
             current_state = initial
             previous_fingerprint = canonical_json(initial)
@@ -936,10 +1098,14 @@ class AutonomousRunner:
                 turn_count = int(state.get("turn_count", 0))
                 if self.config.max_agent_turns and turn_count >= self.config.max_agent_turns:
                     raise StateError("maximum agent turn count reached while the run is still active")
-                if not state.get("session_id") and current_state.get("current_session_rollover"):
+                if state.get("session_id"):
+                    prompt = resume_prompt
+                elif (current_state.get("current_session_rollover")
+                      or current_state.get("last_retired_session")):
+                    # Either rollover kind leaves an authoritative continuation to fetch.
                     prompt = rollover_prompt
                 else:
-                    prompt = contract if not state.get("session_id") else resume_prompt
+                    prompt = contract
                 turn_session_token = (
                     secrets.token_urlsafe(32) if self.management_token is not None else None
                 )
@@ -959,8 +1125,13 @@ class AutonomousRunner:
                         state["updated_at"] = utcnow()
                         _atomic_json(self.state_path, state)
 
-                exit_code, discovered = self._run_turn(
+                exit_code, discovered, telemetry = self._run_turn(
                     state, prompt, persist_session, session_token=turn_session_token
+                )
+                state["observed_context_tokens"] = telemetry["observed_context_tokens"]
+                state["provider_requests_since_rollover"] = (
+                    int(state.get("provider_requests_since_rollover", 0))
+                    + telemetry["provider_requests"]
                 )
                 if state.get("session_id") is None:
                     if discovered is None:
@@ -990,6 +1161,12 @@ class AutonomousRunner:
                 rolled_over = self._synchronize_provider_session(state, current, recorded_model)
                 if rolled_over:
                     _atomic_json(self.state_path, state)
+                elif self._context_rollover_due(state):
+                    rolled_over = self._checkpoint_and_retire(
+                        state, current, recorded_model, checkpoint_prompt,
+                    )
+                    if rolled_over:
+                        current = self._tool_call("inspect_run_state", {})
                 current_state = current
                 fingerprint = canonical_json(current)
                 stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint and not rolled_over else 0

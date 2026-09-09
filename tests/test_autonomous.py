@@ -586,9 +586,9 @@ def test_runner_starts_persistent_session_and_stops_on_terminal_run(tmp_path, mo
         }},
     }) + "\n")
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
-    monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, callback, **_kwargs: (
-        callback("0199aabb-1234-5678-9abc-0123456789ab", None) or
-        0, "0199aabb-1234-5678-9abc-0123456789ab"
+    monkeypatch.setattr(runner, "_run_turn", lambda _state, _prompt, callback=None, **_kwargs: (
+        (callback and callback("0199aabb-1234-5678-9abc-0123456789ab", None)) or
+        0, "0199aabb-1234-5678-9abc-0123456789ab", {"observed_context_tokens": 0, "provider_requests": 1}
     ))
 
     result = runner.run()
@@ -697,7 +697,7 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
         ),
     )
     observed = []
-    exit_code, discovered = runner._run_turn(
+    exit_code, discovered, _telemetry = runner._run_turn(
         {"session_id": None, "model": "gpt-test"}, "contract",
         lambda session, token: observed.append((session, token)),
         session_token=session_token,
@@ -736,9 +736,9 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
     prompts = []
 
-    def run_turn(_state, prompt, _callback, **_kwargs):
+    def run_turn(_state, prompt, _callback=None, **_kwargs):
         prompts.append(prompt)
-        return 0, None
+        return 0, None, {"observed_context_tokens": 0, "provider_requests": 1}
 
     monkeypatch.setattr(runner, "_run_turn", run_turn)
 
@@ -788,11 +788,12 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
     prompts = []
 
-    def run_turn(state, prompt, callback, **_kwargs):
+    def run_turn(state, prompt, callback=None, **_kwargs):
         assert state["session_id"] is None
         prompts.append(prompt)
-        callback(replacement, None)
-        return 0, replacement
+        if callback:
+            callback(replacement, None)
+        return 0, replacement, {"observed_context_tokens": 0, "provider_requests": 1}
 
     monkeypatch.setattr(runner, "_run_turn", run_turn)
 

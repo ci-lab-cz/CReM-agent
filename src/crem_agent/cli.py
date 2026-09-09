@@ -148,6 +148,16 @@ def build_parser() -> argparse.ArgumentParser:
                      help="safety cap across resumes; 0 continues until the run is terminal")
     run.add_argument("--max-stalled-turns", type=int, default=3,
                      help="fail resumably after this many no-progress Codex turns")
+    run.add_argument("--rollover-context-size", dest="rollover_context_tokens",
+                     type=int, default=64_000,
+                     help="checkpoint and roll over once a provider request reaches this "
+                          "context size; 0 disables the context trigger")
+    run.add_argument("--rollover-provider-requests", type=int, default=20,
+                     help="deterministic fallback trigger when provider usage is "
+                          "unreported; 0 disables the request cap")
+    run.add_argument("--claude-tools", default="Bash,Read,Write",
+                     help='comma-separated built-in Claude tools to load ("default" for '
+                          "Claude's full set); has no effect for --agent codex")
     isolated = sub.add_parser(
         "isolated-run",
         help="initialize/resume and run an autonomous agent in an automatic Bubblewrap sandbox",
@@ -213,6 +223,10 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--bwrap", dest="bwrap_executable", type=Path)
     isolated.add_argument("--max-agent-turns", type=int, default=0)
     isolated.add_argument("--max-stalled-turns", type=int, default=3)
+    isolated.add_argument("--rollover-context-size", dest="rollover_context_tokens",
+                          type=int, default=64_000)
+    isolated.add_argument("--rollover-provider-requests", type=int, default=20)
+    isolated.add_argument("--claude-tools", default="Bash,Read,Write")
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
     target.add_argument("--run", help="production run ID resolved by the isolated service")
@@ -318,6 +332,9 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace, analysis_prefix=args.analysis_prefix,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
+                rollover_context_tokens=args.rollover_context_tokens,
+                rollover_provider_requests=args.rollover_provider_requests,
+                claude_tools=args.claude_tools,
             ))
         elif args.command == "isolated-run":
             state_root = args.state_root
@@ -362,6 +379,9 @@ def main(argv: list[str] | None = None) -> int:
                 bwrap_executable=args.bwrap_executable,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
+                rollover_context_tokens=args.rollover_context_tokens,
+                rollover_provider_requests=args.rollover_provider_requests,
+                claude_tools=args.claude_tools,
             ))
         else:
             payload = _payload(args.json, args.json_file)

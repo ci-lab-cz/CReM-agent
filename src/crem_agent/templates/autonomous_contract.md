@@ -163,6 +163,11 @@ Persist the reasoning needed to resume; conversational memory is not authoritati
 analyses are optional guidance — CReM validation, filtering, and docking results remain
 decisive — so record only those that materially influence the search.
 
+If you are asked for an open-iteration checkpoint, your context has reached its rollover
+threshold mid-iteration. Call `record_open_iteration_checkpoint` with your current
+strategy, next-step priorities and the operation you were about to attempt, then end the
+turn; a fresh session continues the same iteration from it.
+
 If `finish_iteration` returns `session_rollover_required: true`, do not start another
 iteration: end the current {{AGENT_NAME}} turn immediately. The runner starts a fresh
 session, which must call `get_current_handoff`, verify its reported hash, and continue
@@ -247,6 +252,11 @@ exception is an unrecoverable failure: if that is why the run is terminating, us
 and keep its incident detail even at `remaining` `0`. The service records budget
 exhaustion separately as run state, so `ERROR` never hides it and `BUDGET_EXHAUSTED` never
 hides a failure.
+
+If a tool reports `IMMUTABLE_PROTOCOL_DRIFT`, a frozen run input, docking protocol, or
+the deterministic source changed outside your control. Do not investigate it, retry it,
+or work around it: it is an operator-side integrity failure you are forbidden to repair.
+Stop the run with `ERROR` immediately and quote the reported incident ID.
 
 `NO_VALID_ACTIONS` is a strong claim about the complete currently accessible search space,
 not a convenience stop. It requires that no candidates are pending and that reasonable

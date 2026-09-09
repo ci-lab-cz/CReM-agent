@@ -77,6 +77,9 @@ class IsolatedRunConfig:
     bwrap_executable: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
+    rollover_context_tokens: int = 64_000
+    rollover_provider_requests: int = 20
+    claude_tools: str = "Bash,Read,Write"
 
     def validate(self) -> None:
         validate_run_id(self.run_id)
@@ -1012,6 +1015,9 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             "--workspace", "/workspace/work", "--analysis-prefix", "/workspace/analysis-env",
             "--max-agent-turns", str(config.max_agent_turns),
             "--max-stalled-turns", str(config.max_stalled_turns),
+            "--rollover-context-size", str(config.rollover_context_tokens),
+            "--rollover-provider-requests", str(config.rollover_provider_requests),
+            "--claude-tools", config.claude_tools,
         ]
         if config.effort:
             child.extend(("--effort", config.effort))

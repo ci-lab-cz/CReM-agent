@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -369,6 +369,19 @@ def _create_base(conn: sqlite3.Connection) -> None:
             handoff_sha256 TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS agent_session_checkpoints (
+            checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
+            session_id TEXT NOT NULL REFERENCES agent_provider_sessions(session_id),
+            trigger TEXT NOT NULL CHECK (trigger IN ('CONTEXT_THRESHOLD','TURN_THRESHOLD')),
+            observed_context_tokens INTEGER,
+            provider_requests INTEGER,
+            checkpoint_json TEXT NOT NULL,
+            checkpoint_sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_session_checkpoints_iteration
+            ON agent_session_checkpoints(iteration_id, checkpoint_id);
         CREATE TABLE IF NOT EXISTS agent_provider_history_events (
             history_event_id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL REFERENCES agent_provider_sessions(session_id),
@@ -600,7 +613,8 @@ def migrate(path: Path | str, now: str) -> None:
             "agent_hypotheses", "agent_actions", "agent_rejections",
             "agent_candidate_shortlist", "agent_state_snapshots",
             "agent_environment_snapshots", "agent_analyses", "agent_generation_events",
-            "agent_session_rollovers", "agent_provider_history_events",
+            "agent_session_rollovers", "agent_session_checkpoints",
+            "agent_provider_history_events",
             "agent_provider_history_retrievals",
         )
         violations = [
