@@ -134,6 +134,12 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         raise ConfigurationError(f"missing required parameters for {tool}: {sorted(missing)}")
     if unknown:
         raise ConfigurationError(f"unknown parameters for {tool}: {sorted(unknown)}")
+    if tool in {"filter_candidates", "deduplicate_candidates"} and not isinstance(params["smiles"], list):
+        raise InvalidArgumentsError(f"{tool}.smiles must be a list of SMILES strings")
+    if tool in {"filter_candidates", "deduplicate_candidates"} and any(
+        not isinstance(smi, str) for smi in params["smiles"]
+    ):
+        raise InvalidArgumentsError(f"{tool}.smiles must contain only strings")
     if tool == "get_candidate_properties" and not isinstance(params["smiles"], str):
         raise InvalidArgumentsError("get_candidate_properties.smiles must be a single SMILES string")
     if tool == "record_rejection":
@@ -309,7 +315,7 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
                 props = properties(can)
                 reasons = filter_reasons(props, limits)
                 out.append({"smiles": can, "properties": props.to_dict(), "accepted": not reasons, "reasons": reasons})
-            except Exception as exc:
+            except ChemistryError as exc:
                 out.append({"smiles": smi, "accepted": False, "reasons": ["INVALID_STRUCTURE"], "error": str(exc)})
         if iteration is not None:
             events = []
@@ -332,10 +338,16 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         if iteration is None and any(contexts):
             raise ConfigurationError("rejection_contexts require an iteration")
         known = service.repo.known_smiles()
-        accepted, duplicates = [], []
+        accepted, duplicates, invalid = [], [], []
         duplicate_events = []
+        invalid_events = []
         for index, smi in enumerate(p["smiles"]):
-            can = canonical_smiles(smi)
+            try:
+                can = canonical_smiles(smi)
+            except ChemistryError as exc:
+                invalid.append({"smiles": smi, "error": str(exc)})
+                invalid_events.append((smi, contexts[index], str(exc)))
+                continue
             if can in known or can in accepted:
                 duplicates.append(can)
                 duplicate_events.append((can, contexts[index]))
@@ -346,8 +358,13 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
                 {"iteration": iteration, "reason": "DUPLICATE",
                  "details": {"detected_by": "deduplicate_candidates"}, "smiles": can, **context}
                 for can, context in duplicate_events
+            ] + [
+                {"iteration": iteration, "reason": "INVALID_STRUCTURE",
+                 "details": {"detected_by": "deduplicate_candidates", "error": error},
+                 "smiles": smi, **context}
+                for smi, context, error in invalid_events
             ])
-        return {"accepted": accepted, "duplicates": duplicates}
+        return {"accepted": accepted, "duplicates": duplicates, "invalid": invalid}
     if tool == "start_iteration":
         return service.start_iteration(**p)
     if tool == "record_hypothesis":

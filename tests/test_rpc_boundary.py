@@ -448,6 +448,8 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
         params = {name: None for name in required}
         if tool == "get_candidate_properties":
             params["smiles"] = "C"
+        if tool in {"filter_candidates", "deduplicate_candidates"}:
+            params["smiles"] = []
         if tool == "record_rejection":
             params["reason"] = "OTHER"
         if tool == "reject_candidate_token":

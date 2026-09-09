@@ -82,21 +82,21 @@ def test_stop_aborts_open_iteration_and_is_idempotent_only_for_same_record(run_d
 
 
 @pytest.mark.parametrize("requested_reason", ["AGENT_STOP", "NO_VALID_ACTIONS", "ERROR"])
-def test_exhausted_budget_canonicalizes_stop_reason(run_db, repo, requested_reason):
+def test_exhausted_budget_preserves_explicit_stop_reason(run_db, repo, requested_reason):
     with connect(run_db) as conn:
         conn.execute("UPDATE run_metadata SET max_successful_dockings=0 WHERE id=1")
     service = AgentService(run_db)
 
     stopped = service.stop_run(requested_reason, "model selected the wrong terminal reason")
-    assert stopped["stop_reason"] == "BUDGET_EXHAUSTED"
+    assert stopped["stop_reason"] == requested_reason
     with connect(run_db, readonly=True) as conn:
         stored_reason = conn.execute(
             "SELECT final_stop_reason FROM run_metadata WHERE id=1"
         ).fetchone()[0]
-    assert stored_reason == "BUDGET_EXHAUSTED"
+    assert stored_reason == requested_reason
 
     repeated = service.stop_run(requested_reason, "model selected the wrong terminal reason")
-    assert repeated["stop_reason"] == "BUDGET_EXHAUSTED"
+    assert repeated["stop_reason"] == requested_reason
     assert repeated["already_stopped"] is True
 
 

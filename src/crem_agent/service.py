@@ -898,7 +898,7 @@ class AgentService:
                 FROM mols
                 WHERE parent_id IS NOT NULL AND docking_status='SUCCESS'
                   AND docking_score IS NOT NULL
-                ORDER BY docking_score {direction},id ASC LIMIT 20"""
+                ORDER BY docking_score {direction},smi ASC LIMIT 20"""
         )]
         active_hypotheses = [dict(row) for row in conn.execute(
             """SELECT hypothesis_id,iteration_id,hypothesis,expected_effect,references_json,status
@@ -2164,12 +2164,13 @@ class AgentService:
     def record_shortlist(self, iteration: int, candidates: list[dict]) -> int:
         self.require_active_run()
         maximum = self.metadata["store_shortlist"]
-        if maximum == 0:
-            return 0
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
             self.repo._require_open_iteration(conn, iteration)
+            if maximum == 0:
+                conn.rollback()
+                return 0
             for item in candidates:
                 smi = canonical_smiles(item["candidate_smiles"])
                 conn.execute(
@@ -2897,8 +2898,6 @@ class AgentService:
             ).fetchone()
             successful = self.repo.generated_success_count(conn)
             remaining = max(existing["max_successful_dockings"] - successful, 0)
-            if remaining == 0:
-                reason = "BUDGET_EXHAUSTED"
             if existing[0] is not None:
                 stored = json.loads(existing[1] or "{}")
                 if existing[0] != reason or stored.get("detail") != detail:
@@ -2926,6 +2925,16 @@ class AgentService:
             ):
                 self.repo._reconcile_iteration_docking_counts(conn, row[0])
                 self.repo._reconcile_iteration_rejection_counts(conn, row[0])
+            conn.execute(
+                """UPDATE mols SET docking_status='FAILED', docking_error=?
+                   WHERE docking_status='PENDING'""",
+                ("run stopped before docking",),
+            )
+            conn.execute(
+                """UPDATE agent_candidate_tokens SET status='EXPIRED', expired_at=?
+                   WHERE status='READY'""",
+                (now,),
+            )
             conn.execute(
                 """UPDATE agent_iterations SET status='ABORTED',end_time=?,
                    iteration_conclusion=? WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')""",

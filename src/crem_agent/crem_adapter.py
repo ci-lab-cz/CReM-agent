@@ -319,6 +319,13 @@ class CReMDatabase:
                     message = incoming
                     break
                 if not process.is_alive():
+                    # The worker may have sent its terminal result immediately
+                    # before exiting; drain the pipe before treating exit as loss.
+                    if receive.poll(0):
+                        try:
+                            message = receive.recv()
+                        except EOFError:
+                            pass
                     break
         except BaseException:
             # Cleanup only; external interruption and programming defects must propagate.
