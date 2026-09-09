@@ -187,6 +187,17 @@ def test_contract_states_no_valid_actions_as_a_principle_not_a_checklist(tmp_pat
     assert "both grow and mutate where chemically applicable" not in contract
 
 
+def test_local_dev_contract_keeps_database_mutations_on_typed_tools(tmp_path):
+    contract = _flat(_contract(
+        "run-1", "crem-agent call --local-dev --db run.sqlite", tmp_path,
+        execution_boundary=_load_template("local_dev_boundary"),
+    ))
+
+    assert "every authoritative mutation only with the typed command prefix" in contract
+    assert "For unrestricted SQL analysis, open the authoritative database read-only" in contract
+    assert "own copy" not in contract
+
+
 def test_contract_delegates_api_mechanics_to_the_manifest(tmp_path, monkeypatch):
     """Operational detail belongs in the manifest the agent queries on demand."""
     prefix, codex, client = _environment(tmp_path)
