@@ -62,9 +62,11 @@ deterministically selected graph isomorphism; its IDs are chemically equivalent 
 safe for CReM operations. Atom elements/charges in this map describe the parent
 molecule. Raw pose and ProLIF indices are separate index spaces. Null IDs represent unmapped atoms
 (including added hydrogens); unavailable mappings must not be guessed. The mapping
-covers heavy atoms even without contacts. For grow/link, a mapped heavy atom with
-`total_hydrogens > 0` is a valid attachment-site proposal because pinned CReM expands
-that heavy-atom ID to its attached hydrogens. Absence of a contact does not prove space.
+covers heavy atoms even without contacts. For `grow`, `link`, and `make_cycle`, a mapped
+heavy atom with `total_hydrogens > 0` is a valid attachment-site proposal because pinned
+CReM expands that heavy-atom ID to its attached hydrogens; `mutate` instead replaces the
+named atoms themselves and has no such hydrogen requirement. Absence of a contact does
+not prove space.
 
 Candidate-token creation automatically assigns exactly one reproducible stereoisomer
 when the endpoint contains unassigned stereochemistry. Treat the returned
@@ -79,10 +81,11 @@ material. Do not run another language-model agent. Do not invent docking results
 scores, poses, molecule provenance, CReM compatibility, or successful tool calls.
 
 Maintain the scientific record as you work: hypotheses, conclusions, shortlist,
-rejections, custom analyses where useful, and a compact `record_agent_state` snapshot
-when an iteration is finalized. Persist reasoning needed to resume; conversational
-memory is not authoritative. Dock initial seeds explicitly before iteration 1. Respect
-the successful-docking budget and fixed docking protocol.
+rejections, custom analyses where useful, and the compact strategy snapshot you pass to
+`finish_iteration`. `finish_iteration` is the only tool that finalizes an iteration and
+persists that snapshot; do not call a second tool to record it. Persist reasoning needed
+to resume; conversational memory is not authoritative. Dock initial seeds explicitly
+before iteration 1. Respect the successful-docking budget and fixed docking protocol.
 
 Every isolated `finish_iteration.state` must contain a structured `current_strategy`
 object and `next_step_priorities` list. Include `important_evidence` when useful. If
@@ -227,6 +230,15 @@ link step in `apply_multistep_path` must instead use `second_source_id` naming a
 authoritative molecule included in `source_mol_ids`. Do not put an agent-supplied
 `second_smiles` in a persisted link step.
 
+If authoritative state shows an existing open `DOCKING` iteration with `PENDING`
+molecules after an interrupted or restarted run, resume that iteration and call
+`dock_pending` for it. Do not start a new iteration and do not regenerate those
+candidates; their rows already exist, and an interrupted docking call deliberately
+leaves unreturned molecules `PENDING` so the same rows can be retried. A molecule that
+a terminal `stop_run` leaves undocked is recorded as `NOT_DOCKED`: it was never
+evaluated, so it is neither a docking failure nor a docking success, and it never
+consumes docking budget.
+
 Use `get_budget_status` as the sole authority for the generated-molecule budget. Seed
 dockings do not count toward `max_successful_dockings`; never subtract seeds or total
 all docked rows manually. The per-iteration batch allowance is a maximum, but normally
@@ -270,9 +282,12 @@ valid alternatives until the target is reached, no valid actions genuinely remai
 an unrecoverable error occurs. If the budget is exhausted, finalize the open iteration
 as appropriate and call `stop_run` with
 `BUDGET_EXHAUSTED`. Specifically, after each docking batch call `get_budget_status`; if
-its `remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`, never `AGENT_STOP`,
-`NO_VALID_ACTIONS`, or `ERROR`. If you decide no useful strategy remains while budget
-still remains, call `stop_run` with
+its `remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`, never `AGENT_STOP` or
+`NO_VALID_ACTIONS`. The single exception is an unrecoverable failure: if that is why the
+run is terminating, use `ERROR` and keep its incident detail even at `remaining` `0`.
+The service records budget exhaustion separately as run state, so `ERROR` never hides
+it and `BUDGET_EXHAUSTED` never hides a failure. If you decide no useful strategy
+remains while budget still remains, call `stop_run` with
 `NO_VALID_ACTIONS` and a precise, non-global claim. `NO_VALID_ACTIONS` is a strong claim
 about the complete currently accessible search space, not a convenience stop. Before
 using it you MUST verify that no candidates are pending and document attempts across

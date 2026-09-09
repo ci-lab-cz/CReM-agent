@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -18,7 +18,7 @@ MOLS_COLUMNS = {
     "qed": "REAL",
     "scaffold": "TEXT",
     "fcsp3_bm": "REAL",
-    "docking_status": "TEXT NOT NULL DEFAULT 'PENDING' CHECK (docking_status IN ('PENDING','SUCCESS','FAILED'))",
+    "docking_status": "TEXT NOT NULL DEFAULT 'PENDING' CHECK (docking_status IN ('PENDING','SUCCESS','FAILED','NOT_DOCKED'))",
     "docking_error": "TEXT",
     "pose_available": "INTEGER",
     "pose_error": "TEXT",
@@ -111,8 +111,11 @@ def _create_base(conn: sqlite3.Connection) -> None:
             qed REAL,
             scaffold TEXT,
             fcsp3_bm REAL,
+            -- NOT_DOCKED is terminal and distinct from FAILED: the molecule was
+            -- never evaluated by the backend, so it is neither a docking failure
+            -- nor a docking success and must not be counted as either.
             docking_status TEXT NOT NULL DEFAULT 'PENDING'
-              CHECK (docking_status IN ('PENDING','SUCCESS','FAILED')),
+              CHECK (docking_status IN ('PENDING','SUCCESS','FAILED','NOT_DOCKED')),
             docking_error TEXT,
             pose_available INTEGER,
             pose_error TEXT,

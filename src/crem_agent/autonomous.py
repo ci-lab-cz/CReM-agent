@@ -204,8 +204,11 @@ _TOOL_NOTES = {
     ),
     "stop_run": (
         "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
-        "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED; AGENT_STOP before then is "
-        "rejected unless the run was explicitly initialized with allow_agent_early_stop"
+        "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED unless an "
+        "unrecoverable failure is why the run is terminating, in which case use ERROR and keep its "
+        "incident detail; AGENT_STOP and NO_VALID_ACTIONS are rejected at remaining=0, and AGENT_STOP "
+        "before then is rejected unless the run was explicitly initialized with allow_agent_early_stop; "
+        "budget exhaustion is recorded separately as run state, so neither reason hides the other"
     ),
 }
 
@@ -272,9 +275,15 @@ def _child_environment(analysis_prefix: Path) -> dict[str, str]:
     return environment
 
 
+#: Still accepted by the service, but deliberately not advertised: it dispatches to
+#: finish_iteration, and offering two names for one action invites a second finalizing
+#: call per iteration, which the completed-iteration guard then rejects.
+_ALIAS_TOOLS = frozenset({"record_agent_state"})
+
+
 def _tool_manifest(*, filesystem_isolated: bool = False) -> dict:
     tools = {}
-    for name in sorted(ALLOWED_TOOLS - RUNNER_MANAGED_TOOLS):
+    for name in sorted(ALLOWED_TOOLS - RUNNER_MANAGED_TOOLS - _ALIAS_TOOLS):
         required, optional = TOOL_PARAM_SCHEMAS[name]
         tools[name] = {"required": sorted(required), "optional": sorted(optional),
                        "notes": _TOOL_NOTES.get(name, "read-only inspection or direct typed operation")}
@@ -380,6 +389,51 @@ def _contract(
             "ANALYSIS_INPUTS": analysis_inputs,
         },
     )
+
+
+#: Read-only mount that the isolated boundary uses for archived analysis inputs.
+#: This directory, not an environment variable, is the authoritative record of which
+#: scientific inputs the agent can actually open.
+SANDBOX_ANALYSIS_ROOT = "/workspace/inputs/analysis"
+_ANALYSIS_INPUTS = (
+    ("protein_h.pdb", "CREM_AGENT_PROTEIN_H_PATH", "protein_h_input", "PROTEIN_H_PATH"),
+    ("active_site.pdb", "CREM_AGENT_ACTIVE_SITE_PATH", "active_site_input", "ACTIVE_SITE_PATH"),
+)
+
+
+def _isolated_analysis_inputs() -> str:
+    """Describe every mounted analysis input, failing closed on any mapping mismatch.
+
+    A recognized input that exists but cannot be advertised at an agent-visible path,
+    or an advertised path the agent cannot open, is a boundary defect: raise before the
+    provider launches rather than silently omitting the input from the contract.
+    """
+    root = Path(SANDBOX_ANALYSIS_ROOT)
+    sections = []
+    for logical_name, variable, template, placeholder in _ANALYSIS_INPUTS:
+        expected = f"{SANDBOX_ANALYSIS_ROOT}/{logical_name}"
+        advertised = os.environ.get(variable)
+        mounted = (root / logical_name).is_file()
+        if advertised is not None and advertised != expected:
+            raise ConfigurationError(
+                f"{variable} is {advertised!r}, which is not the isolated analysis-input "
+                f"mount {expected}; refusing to launch with an unmappable scientific input"
+            )
+        if mounted and advertised is None:
+            raise ConfigurationError(
+                f"archived analysis input {logical_name} is mounted at {expected} but "
+                f"{variable} is unset; refusing to hide it from the agent contract"
+            )
+        if advertised is not None and not mounted:
+            raise ConfigurationError(
+                f"{variable} advertises {expected}, but the agent cannot read that file; "
+                "refusing to launch with a missing scientific input"
+            )
+        if not mounted:
+            continue
+        sections.append(_render_template(_load_template(template), {placeholder: expected}))
+    return "\n".join(sections)
+
 
 def _atomic_json(path: Path, value: dict) -> None:
     fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -641,20 +695,7 @@ class AutonomousRunner:
             execution_boundary = _render_template(
                 _load_template("isolated_boundary"), {}
             )
-            protein_h = os.environ.get("CREM_AGENT_PROTEIN_H_PATH")
-            if protein_h == "/workspace/inputs/analysis/protein_h.pdb":
-                analysis_inputs += _render_template(
-                    _load_template("protein_h_input"),
-                    {"PROTEIN_H_PATH": protein_h},
-                )
-            active_site = os.environ.get("CREM_AGENT_ACTIVE_SITE_PATH")
-            if active_site == "/workspace/inputs/analysis/active_site.pdb":
-                if analysis_inputs:
-                    analysis_inputs += "\n"
-                analysis_inputs += _render_template(
-                    _load_template("active_site_input"),
-                    {"ACTIVE_SITE_PATH": active_site},
-                )
+            analysis_inputs = _isolated_analysis_inputs()
         contract = _contract(
             self.config.run_id, prefix, self.config.analysis_prefix.resolve(),
             "Claude" if self.config.agent == "claude" else "Codex",

@@ -1563,7 +1563,8 @@ class AgentService:
                        COUNT(*),
                        SUM(CASE WHEN docking_status='PENDING' THEN 1 ELSE 0 END),
                        SUM(CASE WHEN docking_status='SUCCESS' AND docking_score IS NOT NULL THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN docking_status='FAILED' THEN 1 ELSE 0 END)
+                       SUM(CASE WHEN docking_status='FAILED' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN docking_status='NOT_DOCKED' THEN 1 ELSE 0 END)
                    FROM mols WHERE parent_id IS NOT NULL"""
             ).fetchone()
             generation_metrics.update({
@@ -1571,6 +1572,7 @@ class AgentService:
                 "pending_candidate_dockings": int(candidate_metrics[1] or 0),
                 "successful_candidate_dockings": int(candidate_metrics[2] or 0),
                 "failed_candidate_dockings": int(candidate_metrics[3] or 0),
+                "not_docked_candidates": int(candidate_metrics[4] or 0),
             })
             best_raw_score = self.repo._best_raw_docking_score(
                 conn, run_state["docking_score_direction"]
@@ -1632,7 +1634,8 @@ class AgentService:
                        SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='PENDING' THEN 1 ELSE 0 END),
                        SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='SUCCESS'
                                      AND docking_score IS NOT NULL THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='FAILED' THEN 1 ELSE 0 END)
+                       SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='FAILED' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN parent_id IS NOT NULL AND docking_status='NOT_DOCKED' THEN 1 ELSE 0 END)
                    FROM mols"""
             ).fetchone()
             score_aggregate = (
@@ -1652,6 +1655,7 @@ class AgentService:
             "pending_candidate_dockings": int(molecules[3] or 0),
             "successful_candidate_dockings": successful,
             "failed_candidate_dockings": int(molecules[5] or 0),
+            "not_docked_candidates": int(molecules[6] or 0),
             "seed_molecules": int(molecules[0] or 0),
             "required_seeds": int(metadata["n_seeds"]),
             "missing_seeds": max(int(metadata["n_seeds"]) - int(molecules[0] or 0), 0),
@@ -2906,9 +2910,19 @@ class AgentService:
                     )
                 conn.rollback()
                 summary = self.summary()
-                return {**summary, "stop_reason": reason, "detail": detail, "already_stopped": True}
+                return {**summary, "stop_reason": reason, "detail": detail,
+                        "budget_exhausted": bool(stored.get("budget_exhausted", remaining == 0)),
+                        "already_stopped": True}
             if reason == "BUDGET_EXHAUSTED" and remaining != 0:
                 raise StateError("BUDGET_EXHAUSTED is invalid while successful-docking budget remains")
+            # An exhausted budget is the ordinary terminal outcome, but it must never
+            # mask an unrecoverable failure: ERROR keeps its own reason and incident
+            # detail, and budget exhaustion is recorded separately as run state.
+            if remaining == 0 and reason not in {"BUDGET_EXHAUSTED", "ERROR"}:
+                raise StateError(
+                    "the successful-docking budget is exhausted; stop with BUDGET_EXHAUSTED, "
+                    f"or ERROR for an unrecoverable failure, not {reason}"
+                )
             allow_early_stop = bool(
                 json.loads(existing["config_json"]).get("allow_agent_early_stop", False)
             )
@@ -2925,10 +2939,18 @@ class AgentService:
             ):
                 self.repo._reconcile_iteration_docking_counts(conn, row[0])
                 self.repo._reconcile_iteration_rejection_counts(conn, row[0])
+            # Molecules that never reached the backend are not docking failures.
+            # They terminate as NOT_DOCKED so that failure counts, budget accounting
+            # and the final record keep their scientific meaning.
             conn.execute(
-                """UPDATE mols SET docking_status='FAILED', docking_error=?
+                """UPDATE mols SET docking_status='NOT_DOCKED', docking_error=?
                    WHERE docking_status='PENDING'""",
-                ("run stopped before docking",),
+                (f"run stopped ({reason}) before this molecule was docked",),
+            )
+            conn.execute(
+                """UPDATE agent_actions SET docking_outcome='NOT_DOCKED'
+                   WHERE docking_outcome IS NULL AND final_mol_id IN
+                   (SELECT id FROM mols WHERE docking_status='NOT_DOCKED')"""
             )
             conn.execute(
                 """UPDATE agent_candidate_tokens SET status='EXPIRED', expired_at=?
@@ -2944,7 +2966,9 @@ class AgentService:
                 """UPDATE run_metadata SET run_end=?,final_stop_reason=?,final_success_count=?,final_best_score=?,
                    final_diversity_json=? WHERE id=1""",
                 (now, reason, summary["successfully_docked_generated_molecules"], summary["best_raw_docking_score"],
-                 canonical_json({**summary["top_status"], "detail": detail})),
+                 canonical_json({**summary["top_status"], "detail": detail,
+                                 "budget_exhausted": remaining == 0,
+                                 "remaining_budget": remaining})),
             )
             conn.execute(
                 """UPDATE agent_provider_sessions
@@ -2955,7 +2979,8 @@ class AgentService:
             )
             conn.commit()
         self.metadata = self.repo.metadata()
-        return {**self.summary(), "stop_reason": reason, "detail": detail}
+        return {**self.summary(), "stop_reason": reason, "detail": detail,
+                "budget_exhausted": remaining == 0}
 
     def summary(self) -> dict:
         top = self.top_status()
@@ -2968,6 +2993,9 @@ class AgentService:
                 "SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='PENDING'"
             ).fetchone()[0]
             failed = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='FAILED'").fetchone()[0]
+            not_docked = conn.execute(
+                "SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='NOT_DOCKED'"
+            ).fetchone()[0]
             success = self.repo.generated_success_count(conn)
             iterations = conn.execute("SELECT COUNT(*) FROM agent_iterations WHERE status='COMPLETE'").fetchone()[0]
             aborted = conn.execute("SELECT COUNT(*) FROM agent_iterations WHERE status='ABORTED'").fetchone()[0]
@@ -2977,10 +3005,12 @@ class AgentService:
                 "pending_candidate_dockings": int(pending),
                 "successful_candidate_dockings": int(success),
                 "failed_candidate_dockings": int(failed),
+                "not_docked_candidates": int(not_docked),
             })
         return {
             "seed_molecules": seed_count, "successfully_docked_seeds": seed_success,
             "generated_molecules_submitted": submitted, "generated_docking_failures": failed,
+            "generated_molecules_not_docked": not_docked,
             "successfully_docked_generated_molecules": success,
             "generation_metrics": generation_metrics,
             "best_raw_docking_score": best[0]["docking_score"] if best else None,

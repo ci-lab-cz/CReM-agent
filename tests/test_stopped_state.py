@@ -81,23 +81,45 @@ def test_stop_aborts_open_iteration_and_is_idempotent_only_for_same_record(run_d
     assert iteration == 1
 
 
-@pytest.mark.parametrize("requested_reason", ["AGENT_STOP", "NO_VALID_ACTIONS", "ERROR"])
+@pytest.mark.parametrize("requested_reason", ["ERROR", "BUDGET_EXHAUSTED"])
 def test_exhausted_budget_preserves_explicit_stop_reason(run_db, repo, requested_reason):
+    """An unrecoverable failure keeps ERROR and its detail even at remaining == 0."""
     with connect(run_db) as conn:
         conn.execute("UPDATE run_metadata SET max_successful_dockings=0 WHERE id=1")
     service = AgentService(run_db)
 
-    stopped = service.stop_run(requested_reason, "model selected the wrong terminal reason")
+    stopped = service.stop_run(requested_reason, "backend incident 9f3c1a")
     assert stopped["stop_reason"] == requested_reason
+    # Budget exhaustion is recorded as separate state, so ERROR never hides it.
+    assert stopped["budget_exhausted"] is True
     with connect(run_db, readonly=True) as conn:
-        stored_reason = conn.execute(
-            "SELECT final_stop_reason FROM run_metadata WHERE id=1"
-        ).fetchone()[0]
+        stored_reason, diversity = conn.execute(
+            "SELECT final_stop_reason,final_diversity_json FROM run_metadata WHERE id=1"
+        ).fetchone()
     assert stored_reason == requested_reason
+    stored = json.loads(diversity)
+    assert stored["budget_exhausted"] is True and stored["remaining_budget"] == 0
+    assert stored["detail"] == "backend incident 9f3c1a"
 
-    repeated = service.stop_run(requested_reason, "model selected the wrong terminal reason")
+    repeated = service.stop_run(requested_reason, "backend incident 9f3c1a")
     assert repeated["stop_reason"] == requested_reason
     assert repeated["already_stopped"] is True
+    assert repeated["budget_exhausted"] is True
+
+
+@pytest.mark.parametrize("requested_reason", ["AGENT_STOP", "NO_VALID_ACTIONS"])
+def test_exhausted_budget_rejects_non_terminal_stop_reasons(run_db, repo, requested_reason):
+    """An exhausted budget is BUDGET_EXHAUSTED unless an unrecoverable failure ended it."""
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET max_successful_dockings=0 WHERE id=1")
+    service = AgentService(run_db)
+
+    with pytest.raises(StateError, match="budget is exhausted"):
+        service.stop_run(requested_reason, "model selected the wrong terminal reason")
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT final_stop_reason FROM run_metadata WHERE id=1"
+        ).fetchone()[0] is None
 
 
 def test_all_search_mutation_boundaries_reject_after_stop(run_db, repo, tmp_path):
@@ -223,3 +245,64 @@ def test_mutating_cli_tools_fail_at_dispatch_boundary_after_stop(run_db, repo):
     for tool, params in calls.items():
         with pytest.raises(StateError, match="run is stopped"):
             dispatch_tool(service, tool, params)
+
+
+def test_stop_records_undocked_molecules_as_not_docked_not_failed(run_db, repo):
+    """A molecule the backend never evaluated is neither a failure nor a success."""
+    from conftest import add_candidate
+
+    add_seed(repo, "seed-01", "CCO", -5.0)
+    repo.start_iteration("observation")
+    failed_id = add_candidate(repo, 1, "CCCO")
+    undocked_id = add_candidate(repo, 1, "CCCCO")
+    repo.set_docking_result(failed_id, None, "ligand preparation failed")
+    _allow_agent_early_stop(run_db)
+    service = AgentService(run_db)
+
+    service.stop_run("AGENT_STOP", "operator ended the pilot")
+
+    with connect(run_db, readonly=True) as conn:
+        statuses = dict(conn.execute(
+            "SELECT id,docking_status FROM mols WHERE parent_id IS NOT NULL"
+        ))
+        error = conn.execute(
+            "SELECT docking_error FROM mols WHERE id=?", (undocked_id,)
+        ).fetchone()[0]
+        outcome = conn.execute(
+            "SELECT docking_outcome FROM agent_actions WHERE final_mol_id=?", (undocked_id,)
+        ).fetchone()[0]
+    assert statuses == {failed_id: "FAILED", undocked_id: "NOT_DOCKED"}
+    assert "never" in error or "before this molecule was docked" in error
+    assert outcome == "NOT_DOCKED"
+
+    summary = service.summary()
+    assert summary["generated_docking_failures"] == 1
+    assert summary["generated_molecules_not_docked"] == 1
+    assert summary["successfully_docked_generated_molecules"] == 0
+    # Every submitted molecule is accounted for by exactly one terminal state.
+    assert summary["generated_molecules_submitted"] == (
+        summary["generated_docking_failures"]
+        + summary["generated_molecules_not_docked"]
+        + summary["successfully_docked_generated_molecules"]
+    )
+    assert summary["generation_metrics"]["pending_candidate_dockings"] == 0
+
+
+def test_not_docked_molecules_are_terminal_and_never_regenerated(run_db, repo):
+    from conftest import add_candidate
+
+    add_seed(repo, "seed-01", "CCO", -5.0)
+    repo.start_iteration("observation")
+    undocked_id = add_candidate(repo, 1, "CCCO")
+    _allow_agent_early_stop(run_db)
+    AgentService(run_db).stop_run("AGENT_STOP", "operator ended the pilot")
+
+    # Terminal: the stopped run rejects any further docking result for the row, and
+    # it never returns to the docking queue.
+    with pytest.raises(StateError, match="run is stopped"):
+        repo.set_docking_result(undocked_id, {"docking_score": -7.0})
+    assert repo.pending() == []
+    # Still a known molecule, so duplicate prevention keeps holding.
+    assert "CCCO" in repo.known_smiles()
+    # It never counted toward the successful-docking budget.
+    assert repo.generated_success_count() == 0

@@ -79,6 +79,7 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         "pending_candidate_dockings": 0,
         "successful_candidate_dockings": 0,
         "failed_candidate_dockings": 0,
+        "not_docked_candidates": 0,
         "seed_molecules": 1,
         "required_seeds": 10,
         "missing_seeds": 9,
@@ -102,6 +103,7 @@ def test_progress_status_derives_compact_authoritative_counts(run_db, repo, monk
         "pending_candidate_dockings": 0,
         "successful_candidate_dockings": 0,
         "failed_candidate_dockings": 0,
+        "not_docked_candidates": 0,
     }
     assert service.summary()["generation_metrics"] == inspected
 

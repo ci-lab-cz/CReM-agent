@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from crem_agent import autonomous
 from crem_agent.autonomous import (
     AutonomousConfig, AutonomousRunner, _child_environment, _contract,
     _load_state, _load_template, _render_contract_template, _render_template,
@@ -14,6 +15,7 @@ from crem_agent.autonomous import (
 )
 from crem_agent.cli import main as cli_main
 from crem_agent.errors import ConfigurationError, StateError
+from crem_agent.tool_api import ALLOWED_TOOLS
 from crem_agent.util import source_tree_sha256
 
 
@@ -109,6 +111,20 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "DockingBackendError" in contract
     assert "do not repeat the\nidentical docking call" in contract
     assert "remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`" in contract
+    # An unrecoverable failure must survive an exhausted budget with its incident detail.
+    assert "The single exception is an unrecoverable failure" in contract
+    assert "use `ERROR` and keep its incident detail even at `remaining` `0`" in contract
+    assert "records budget exhaustion separately as run state" in contract
+    # One tool finalizes an iteration; record_agent_state is not offered as a second.
+    assert "record_agent_state" not in contract
+    assert "the only tool that finalizes an iteration" in contract
+    # make_cycle shares grow/link attachment-site semantics; mutate does not.
+    assert "For `grow`, `link`, and `make_cycle`, a mapped" in contract
+    assert "`mutate` instead replaces the\nnamed atoms themselves" in contract
+    # An interrupted run resumes its open DOCKING iteration instead of regenerating.
+    assert "resume that iteration and call\n`dock_pending` for it" in contract
+    assert "do not regenerate those\ncandidates" in contract
+    assert "is recorded as `NOT_DOCKED`" in contract
     assert "`parameters.min_freq`, not `min_frequency`" in contract
     assert (
         "fragment_id`, `membership_row_id`, and `fragment_row_id` are different"
@@ -244,14 +260,28 @@ def test_all_provider_instruction_fragments_are_packaged_and_renderable():
         assert "{{" not in rendered and "}}" not in rendered
 
 
+def _mount_analysis_inputs(tmp_path, monkeypatch, *names) -> str:
+    """Emulate the read-only sandbox analysis mount and its advertised environment."""
+    root = tmp_path / "inputs" / "analysis"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("crem_agent.autonomous.SANDBOX_ANALYSIS_ROOT", str(root))
+    variables = {
+        "protein_h.pdb": "CREM_AGENT_PROTEIN_H_PATH",
+        "active_site.pdb": "CREM_AGENT_ACTIVE_SITE_PATH",
+    }
+    for name in names:
+        (root / name).write_text("ATOM\n")
+        monkeypatch.setenv(variables[name], f"{root}/{name}")
+    return str(root)
+
+
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     prefix, codex, client = _environment(tmp_path)
     monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
-    monkeypatch.setenv(
-        "CREM_AGENT_PROTEIN_H_PATH", "/workspace/inputs/analysis/protein_h.pdb"
-    )
-    monkeypatch.setenv(
-        "CREM_AGENT_ACTIVE_SITE_PATH", "/workspace/inputs/analysis/active_site.pdb"
+    # The production mount the contract advertises; the test emulates it below.
+    assert autonomous.SANDBOX_ANALYSIS_ROOT == "/workspace/inputs/analysis"
+    root = _mount_analysis_inputs(
+        tmp_path, monkeypatch, "protein_h.pdb", "active_site.pdb"
     )
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
@@ -263,8 +293,8 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     contract = runner._write_contract()
     assert "/workspace/run.sqlite3" in contract
     assert "/workspace/crem-db/v2.db" in contract
-    assert "/workspace/inputs/analysis/protein_h.pdb" in contract
-    assert "/workspace/inputs/analysis/active_site.pdb" in contract
+    assert f"{root}/protein_h.pdb" in contract
+    assert f"{root}/active_site.pdb" in contract
     assert "call `analyze_interactions` without a" in contract
     assert "not loaded into provider\ncontext automatically" in contract
     assert "cannot replace the frozen receptor" in contract
@@ -961,3 +991,120 @@ def test_run_cli_requires_explicit_local_dev_acknowledgement(tmp_path, capsys):
     error = json.loads(capsys.readouterr().out)
     assert error["error"] == "InvalidArguments"
     assert "--local-dev" in error["message"]
+
+
+@pytest.mark.parametrize("name", ["protein_h.pdb", "active_site.pdb"])
+def test_mounted_analysis_input_without_advertised_path_fails_closed(
+    tmp_path, monkeypatch, name,
+):
+    """A readable scientific input must never be silently omitted from the contract."""
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
+    monkeypatch.delenv("CREM_AGENT_PROTEIN_H_PATH", raising=False)
+    monkeypatch.delenv("CREM_AGENT_ACTIVE_SITE_PATH", raising=False)
+    root = _mount_analysis_inputs(tmp_path, monkeypatch)
+    (Path(root) / name).write_text("ATOM\n")
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda item: str(client) if item == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", socket_path=Path("/workspace/service/agent.sock"),
+        model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    with pytest.raises(ConfigurationError, match="refusing to hide it"):
+        runner._write_contract()
+
+
+def test_advertised_analysis_input_that_is_unreadable_fails_closed(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
+    root = _mount_analysis_inputs(tmp_path, monkeypatch)
+    monkeypatch.setenv("CREM_AGENT_PROTEIN_H_PATH", f"{root}/protein_h.pdb")
+    monkeypatch.delenv("CREM_AGENT_ACTIVE_SITE_PATH", raising=False)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda item: str(client) if item == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", socket_path=Path("/workspace/service/agent.sock"),
+        model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    with pytest.raises(ConfigurationError, match="cannot read that file"):
+        runner._write_contract()
+
+
+def test_analysis_input_outside_the_sandbox_mount_fails_closed(tmp_path, monkeypatch):
+    """A drifted mount policy must raise rather than advertise an unmappable path."""
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
+    root = _mount_analysis_inputs(tmp_path, monkeypatch, "protein_h.pdb")
+    monkeypatch.setenv("CREM_AGENT_PROTEIN_H_PATH", "/elsewhere/protein_h.pdb")
+    monkeypatch.delenv("CREM_AGENT_ACTIVE_SITE_PATH", raising=False)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda item: str(client) if item == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", socket_path=Path("/workspace/service/agent.sock"),
+        model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    with pytest.raises(ConfigurationError, match="unmappable scientific input"):
+        runner._write_contract()
+    assert root  # the mount itself was well-formed; only the advertised path drifted
+
+
+def test_run_without_analysis_inputs_advertises_none(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
+    monkeypatch.delenv("CREM_AGENT_PROTEIN_H_PATH", raising=False)
+    monkeypatch.delenv("CREM_AGENT_ACTIVE_SITE_PATH", raising=False)
+    _mount_analysis_inputs(tmp_path, monkeypatch)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda item: str(client) if item == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", socket_path=Path("/workspace/service/agent.sock"),
+        model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    contract = runner._write_contract()
+    assert "protein_h.pdb" not in contract and "active_site.pdb" not in contract
+    assert "/workspace/run.sqlite3" in contract
+
+
+def test_manifest_stop_run_note_agrees_with_the_contract_and_service(tmp_path, monkeypatch):
+    """The manifest note is a third source of truth; it must not contradict the others."""
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda item: str(client) if item == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    contract = runner._write_contract()
+    note = json.loads(
+        (runner.workspace / "tool-manifest.json").read_text()
+    )["tools"]["stop_run"]["notes"]
+
+    # The ERROR exception the contract and stop_run() both implement.
+    assert "unless an unrecoverable failure" in note
+    assert "use ERROR and keep its" in note
+    assert "AGENT_STOP and NO_VALID_ACTIONS are rejected at remaining=0" in note
+    assert "budget exhaustion is recorded separately as run state" in note
+    # The note must not restate the superseded absolute rule.
+    assert "reason must be BUDGET_EXHAUSTED;" not in note
+    assert "The single exception is an unrecoverable failure" in contract
+
+
+def test_manifest_hides_the_finish_iteration_alias(tmp_path, monkeypatch):
+    """One advertised name per action: record_agent_state stays a silent alias."""
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda item: str(client) if item == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    runner._write_contract()
+    manifest = json.loads((runner.workspace / "tool-manifest.json").read_text())
+    assert "record_agent_state" not in manifest["tools"]
+    assert "finish_iteration" in manifest["tools"]
+    # The service still accepts the alias for compatibility.
+    assert "record_agent_state" in ALLOWED_TOOLS
