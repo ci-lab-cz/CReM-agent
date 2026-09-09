@@ -100,105 +100,130 @@ def test_local_run_id_is_stable_and_path_specific(tmp_path):
     assert first.startswith("local-replica-")
 
 
+def _flat(text: str) -> str:
+    """Collapse wrapping so assertions test meaning, not line breaks."""
+    return " ".join(text.split())
+
+
 def test_contract_preserves_scientific_autonomy(tmp_path):
-    contract = _contract("run-1", "crem-agent call --run run-1", tmp_path)
-    for choice in ("parents", "atom sites", "CReM operations", "compatible fragments",
-                   "exploration/exploitation", "ProLIF"):
-        assert choice in contract
+    """The central principles must survive any compression of the contract."""
+    contract = _flat(_contract("run-1", "crem-agent call --run run-1", tmp_path))
+
+    # The agent owns the scientific decisions.
     assert "sole molecular-search policy" in contract
+    for choice in ("parents", "atom sites", "CReM operations", "compatible fragments",
+                   "exploration/exploitation", "ProLIF", "hypotheses"):
+        assert choice in contract
+    assert "The infrastructure must not make those choices." in contract
     assert "propose fragment row IDs directly" in contract
+    assert "or methods you invent" in contract
+
+    # The deterministic layer owns validation, not selection.
+    assert "The deterministic service owns validation, never selection." in contract
+    assert "must use a server candidate token" in contract
+    assert "Do not enumerate or override stereochemistry." in contract
     assert "Never directly write or replace the authoritative run database" in contract
-    assert "DockingBackendError" in contract
-    assert "do not repeat the\nidentical docking call" in contract
-    assert "remaining` value is `0`, you MUST use `BUDGET_EXHAUSTED`" in contract
-    # An unrecoverable failure must survive an exhausted budget with its incident detail.
-    assert "The single exception is an unrecoverable failure" in contract
-    assert "use `ERROR` and keep its incident detail even at `remaining` `0`" in contract
-    assert "records budget exhaustion separately as run state" in contract
-    # One tool finalizes an iteration; record_agent_state is not offered as a second.
-    assert "record_agent_state" not in contract
-    assert "the only tool that finalizes an iteration" in contract
-    # make_cycle shares grow/link attachment-site semantics; mutate does not.
-    assert "For `grow`, `link`, and `make_cycle`, a mapped" in contract
-    assert "`mutate` instead replaces the\nnamed atoms themselves" in contract
-    # An interrupted run resumes its open DOCKING iteration instead of regenerating.
-    assert "resume that iteration and call\n`dock_pending` for it" in contract
-    assert "do not regenerate those\ncandidates" in contract
-    assert "is recorded as `NOT_DOCKED`" in contract
-    assert "`parameters.min_freq`, not `min_frequency`" in contract
-    assert (
-        "fragment_id`, `membership_row_id`, and `fragment_row_id` are different"
-        in contract
-    )
-    assert "Do not join them with `&&`" in contract
-    assert "Use `--json` only for small, simple payloads" in contract
-    assert "pass `--json-file FILE`, or pipe it with `--json-file -`" in contract
-    assert "do not embed\nsuch payloads in nested shell quoting" in contract
-    assert "Seed\ndockings do not count" in contract
-    assert "read `missing_seeds` from `inspect_run_state`" in contract
-    assert "Never use an empty `select_crem_seeds` call" in contract
-    assert "returns only radius-3 seed memberships" in contract
-    assert "selected result's `membership_row_id`" in contract
-    assert "Do not call\n`inspect_fragment` merely to revalidate seed membership" in contract
-    assert "necessary for a specific scientific decision" in contract
-    assert "Target-informed seed and fragment selection" in contract
+    assert "never use a custom script to bypass a typed service mutation" in contract
+    assert "Do not invent docking results" in contract
+
+    # Evidence-driven, target-informed search.
+    assert "Before selecting, inspect the target, docking box" in contract
     assert "diverse, testable target-binding hypotheses" in contract
-    assert "after each candidate docking batch" in contract
-    assert "strongest, surprising, and scientifically\n  representative" in contract
-    assert "does not establish compatibility with the\n  protein" in contract
-    assert "until the resulting molecule has\n  been docked and its pose inspected" in contract
-    assert "hypothesis-driven set of `link` or\n  ordered multi-step CReM paths" in contract
-    assert "This is optional rather than a default" in contract
-    assert "short multi-step CReM path when a promising intermediate needs\n  successive" in contract
-    assert "intermediate must remain a chemically valid single-component molecule" in contract
-    assert "only the concrete endpoint\n  selected for docking must pass" in contract
-    assert "do not add steps merely to increase molecular complexity" in contract
-    assert "may optionally build a QSAR, pharmacophore, similarity, clustering" in contract
-    assert "features, parameters, validation, applicability limits, uncertainty" in contract
-    assert "early, sparse, or highly correlated data may be inadequate" in contract
-    assert "Keep evidence gathering bounded and decision-directed" in contract
-    assert "do not routinely print complete fragment tables" in contract
-    assert "Do not repeat an identical potentially\nlarge read request" in contract
-    assert "against unchanged authoritative state" in contract
-    assert "Required `inspect_run_state` and\n`get_budget_status` checks" in contract
-    assert "Retrieving a\ndifferent bounded page is allowed" in contract
-    assert "Run custom scripts only in the writable workspace or analysis environment" in contract
-    assert "Never use scripts to bypass typed service mutations" in contract
-    assert "Treat custom analyses\nas optional guidance" in contract
-    assert "Record only analyses that materially influence the search" in contract
-    assert "cannot alter\n  the frozen docking protocol" in contract
-    assert "Never\n  reuse a grow/mutate row ID for link without exact link validation" in contract
-    assert "Each step operates on the exact selected product" in contract
-    assert "Predictions are prioritization evidence, never docking" in contract
-    assert "provide useful matched-parent comparisons" in contract
-    assert "session_rollover_required: true" in contract
-    assert "call `get_current_handoff`, verify its reported hash" in contract
-    assert "Except when `finish_iteration` requires the provider-session rollover" in contract
-    assert "do not end this Codex turn while the run remains active" in contract
-    assert "Docking scores are model outputs, not measured binding affinities" in contract
-    assert "`best_score_before`, and `best_score_after` are raw backend" in contract
-    assert "smaller is better for `minimize`" in contract
-    assert "`optimization_score` is always larger-is-better" in contract
-    assert "positive is improvement and negative is deterioration" in contract
-    assert "Never negate or\nreinterpret raw scores yourself" in contract
-    assert "submit the\ncomplete intended candidate batch" in contract
-    assert "Never submit against a hypothesis from another iteration" in contract
-    assert "must instead use `second_source_id`" in contract
-    assert "A score difference alone cannot confirm" in contract
-    assert "requested completion target, not merely a ceiling" in contract
-    assert "at least five chemically distinct successfully docked parents" in contract
-    assert "context usage, elapsed time" in contract
-    assert "Do not print the complete manifest" in contract
-    assert "bounded Python or JSON query" in contract
-    assert "CReM operation choice" in contract
+    assert "no credible target-binding or elaboration hypothesis" in contract
+    assert "after each batch, compare outcomes and inspect poses" in contract
+    assert "including worse or null results where informative" in contract
+    assert "Preserve useful parent interactions" in contract
+    assert "keep exploring when evidence is weak" in contract
+
+    # All four CReM operations remain available and hypothesis-driven.
     for operation in ("`grow`", "`mutate`", "`link`", "`make_cycle`"):
         assert operation in contract
-    assert "do not impose an operation quota" in contract
+    assert "Do not impose an operation quota" in contract
     assert "local negative evidence" in contract
-    assert "merely to increase molecular\n  size, rigidity, or complexity" in contract
-    assert "recover strategy from its latest state snapshot" not in contract
-    assert "current authoritative handoff when available" in contract
+    assert "merely to increase molecular size, rigidity, or complexity" in contract
+    assert "radii 3--5" in contract
+    assert "may exceed the configured physicochemical limits" in contract
+    assert "only the concrete endpoint selected for docking must pass those hard limits" in contract
 
+    # Docking evidence is not measured activity.
+    assert "not measured binding affinities" in contract
+    assert "A score difference alone cannot confirm" in contract
+    assert "Never negate or reinterpret raw scores yourself" in contract
+    assert "says nothing about the protein" in contract
+    assert "cannot alter the frozen docking protocol" in contract
+    assert "Compare results with their recorded parents" in contract
+    assert "Do not infer a general SAR from one or two analogues" in contract
+    assert "Predictions are prioritization evidence" in contract
+
+    # Bounded context and persistent scientific state.
+    assert "Keep evidence gathering bounded and decision-directed" in contract
+    assert "routinely print complete fragment tables" in contract
+    assert "Do not print the complete manifest" in contract
+    assert "conversational memory is not authoritative" in contract
+    assert "record only those that materially influence the search" in contract
+
+    # Strict rollover and no premature termination.
+    assert "session_rollover_required" in contract
+    assert "verify its reported hash" in contract
+    assert "do not end this Codex turn while the run remains active" in contract
+    assert "requested completion target, not merely a ceiling" in contract
+    assert "Never call `stop_run` merely because an operation" in contract
+    assert "current authoritative handoff" in contract
+    assert "recover strategy from its latest state snapshot" not in contract
+
+
+def test_contract_states_no_valid_actions_as_a_principle_not_a_checklist(tmp_path):
+    """Stop-gating must not become an infrastructure-prescribed search recipe."""
+    contract = _flat(_contract("run-1", "crem-agent call --run run-1", tmp_path))
+
+    assert "strong claim about the complete currently accessible search space" in contract
+    assert "no candidates are pending" in contract
+    assert "multiple parents, sites, operations, radii, and query refinements" in contract
+    assert "Failure of a few guessed combinations is insufficient" in contract
+    assert "Record the search breadth you attempted" in contract
+    assert "not scientifically credible" in contract
+    # The former deterministic checklist must not reappear.
+    assert "at least five chemically distinct" not in contract
+    assert "both grow and mutate where chemically applicable" not in contract
+
+
+def test_contract_delegates_api_mechanics_to_the_manifest(tmp_path, monkeypatch):
+    """Operational detail belongs in the manifest the agent queries on demand."""
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda item: str(client) if item == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    contract = _flat(runner._write_contract())
+    tools = json.loads((runner.workspace / "tool-manifest.json").read_text())["tools"]
+
+    relocated = {
+        "min_freq, not min_frequency": "query_compatible_fragments",
+        "never transfer a row ID to another site or parent": "query_compatible_fragments",
+        "are different identifiers": "apply_crem_operation",
+        "idempotent retry of the identical request": "apply_crem_operation",
+        "each step operates on the exact selected product": "apply_multistep_path",
+        "second_source_id": "apply_multistep_path",
+        "radius-3 query_seed_fragments result": "select_crem_seeds",
+        "seeding does not need it": "inspect_fragment",
+        "missing_seeds to size the initial": "inspect_run_state",
+        "smaller better for minimize": "list_best_molecules",
+        "DockingBackendError with retryable false": "dock_pending",
+        "an empty pre-docking call is rejected": "dock_pending",
+        "current_strategy and next_step_priorities": "finish_iteration",
+        # The contract still names the status; only its explanation moved.
+        "deterministically selected graph isomorphism": "inspect_pose",
+        "separate index spaces": "inspect_pose",
+    }
+    for phrase, tool in relocated.items():
+        assert phrase.casefold() in tools[tool]["notes"].casefold(), (phrase, tool)
+        assert phrase.casefold() not in contract.casefold(), phrase
+
+    # The contract keeps the pointer to the manifest and the payload convention.
+    assert "`tool-manifest.json` holds every tool's exact fields" in contract
+    assert "--json-file FILE" in contract
 
 def test_contract_template_rejects_unknown_or_missing_placeholders():
     values = {
@@ -1078,7 +1103,7 @@ def test_manifest_stop_run_note_agrees_with_the_contract_and_service(tmp_path, m
         run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
         analysis_prefix=prefix, codex_executable=codex,
     ))
-    contract = runner._write_contract()
+    contract = _flat(runner._write_contract())
     note = json.loads(
         (runner.workspace / "tool-manifest.json").read_text()
     )["tools"]["stop_run"]["notes"]

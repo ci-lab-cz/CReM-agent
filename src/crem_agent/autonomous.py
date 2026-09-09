@@ -107,21 +107,33 @@ _TOOL_NOTES = {
         "membership_row_id from its radius-3 query_seed_fragments result, rationale, "
         "and optional metrics; unassigned stereochemistry is sampled automatically"
     ),
+    "inspect_fragment": (
+        "detailed fragment/environment record; seeding does not need it, because query_seed_fragments already "
+        "returns the authoritative membership and select_crem_seeds revalidates that exact row"
+    ),
     "query_compatible_fragments": (
-        "requires an agent-selected replace_ids atom set (and replace_ids_2 for link); parameters are "
+        "requires an agent-selected replace_ids atom set (and replace_ids_2 plus second_smiles for link); "
+        "parameters are "
         "CReM constraints such as min_freq/size (use min_freq, not min_frequency); timeout is non-authoritative "
         "and direct row proposals remain allowed; each returned fragment_row_id is compatible only with the exact "
-        "queried parent, operation, radius, replace_ids, replace_ids_2, second_smiles, and parameters"
+        "queried parent, operation, radius, replace_ids, replace_ids_2, second_smiles, and parameters, so never "
+        "transfer a row ID to another site or parent because its fragment looks suitable"
     ),
     "apply_crem_operation": (
-        "enumerates products for one fragment_row_id and agent-selected site; production requires event_key; "
-        "it does not create a candidate token; scope is IN_RUN or POSTHOC, while CReM constraints belong in parameters"
+        "enumerates products for one fragment_row_id and agent-selected site; fragment_id, membership_row_id and "
+        "fragment_row_id are different identifiers, and application requires the exact fragment_row_id returned or "
+        "inspected for this operation; production requires event_key, reused only for an idempotent retry of the "
+        "identical request; it does not create a candidate token; scope is IN_RUN or POSTHOC, while CReM constraints "
+        "belong in parameters"
     ),
     "apply_multistep_path": (
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
-        "agent product choices; requires event_key and primary_parent_id unless extending candidate_token; "
-        "persisted link steps must use second_source_id for an authoritative molecule listed in source_mol_ids, "
-        "not second_smiles; returns a server token for one automatically stereo-assigned candidate"
+        "agent product choices; requires event_key (reused only for an idempotent retry of the identical request) "
+        "and primary_parent_id unless extending candidate_token; each step operates on the exact selected product "
+        "of its preceding step, so choose atom IDs and compatible rows for that intermediate rather than for the "
+        "original parent; persisted link steps must use second_source_id for an authoritative molecule listed in "
+        "source_mol_ids, not second_smiles, and both molecules' attachment sites are inspected and chosen "
+        "independently on their exact SMILES; returns a server token for one automatically stereo-assigned candidate"
     ),
     "record_hypothesis": "references is a JSON value/list describing evidence; returns hypothesis_id",
     "record_rejection": (
@@ -157,7 +169,15 @@ _TOOL_NOTES = {
     "dock_pending": (
         "requires at least one pending row before the first transition to DOCKING and docks pending rows with the "
         "frozen protocol; an empty pre-docking call is rejected without changing phase, while an empty retry of "
-        "an already-DOCKING iteration is idempotent; submit the complete intended batch before calling it"
+        "an already-DOCKING iteration is idempotent; submit the complete intended batch before calling it; "
+        "a DockingBackendError with retryable false must not be repeated identically: stop the run with ERROR "
+        "and include its incident ID so an operator can find the exact service-side failure"
+    ),
+    "list_best_molecules": (
+        "authoritative score ordering; docking_score, best_raw_docking_score, best_score_before and "
+        "best_score_after are raw backend values, smaller better for minimize and larger better for maximize, "
+        "while optimization_score is always larger-is-better and score_change is a candidate's optimization-score "
+        "change against its recorded parent, so positive is improvement"
     ),
     "finish_iteration": (
         "requires no pending rows; observation/conclusion are strings, ranking_method and state are structured JSON; "
@@ -196,7 +216,10 @@ _TOOL_NOTES = {
     ),
     "inspect_pose": (
         "returns the exact stored CReM SMILES with a compact pose summary, CReM atom-mapping status, closest "
-        "protein contact, and associated ProLIF analysis IDs without atom coordinates"
+        "protein contact, and associated ProLIF analysis IDs without atom coordinates; a symmetry_equivalent "
+        "mapping is one complete deterministically selected graph isomorphism whose IDs are chemically equivalent "
+        "and safe for CReM; mapped atom elements/charges describe the parent molecule, raw pose and ProLIF indices "
+        "are separate index spaces, and a null crem_atom_id marks an unmapped atom such as an added hydrogen"
     ),
     "get_pose_atoms": (
         "returns a deterministic bounded page of pose atoms, CReM atom IDs, coordinates, and closest protein "
