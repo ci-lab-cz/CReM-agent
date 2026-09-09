@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import gzip
 import hmac
+import io
 import json
 import os
 import random
@@ -19,7 +20,8 @@ from rdkit import Chem
 
 from .chemistry import (canonical_smiles, filter_reasons, mol_from_smiles, properties,
                         sample_stereoisomer, validate_final)
-from .analysis import analyze_interactions as calculate_interactions
+from .analysis import (analyze_interactions as calculate_interactions,
+                       compact_interaction_result)
 from .config import RunConfig
 from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
@@ -52,6 +54,12 @@ _HISTORY_RESPONSE_MAX_BYTES = 60 * 1024
 _HISTORY_PAGE_CONTENT_MAX_BYTES = 28 * 1024
 _HISTORY_SEARCH_SCAN_EVENTS = 2000
 _HISTORY_SEARCH_SCAN_BYTES = 32 * 1024 * 1024
+_PROLIF_ARTIFACT_MAX_BYTES = 64 * 1024 * 1024
+_PROLIF_COMPRESSED_MAX_BYTES = 16 * 1024 * 1024
+_PROLIF_METADATA_MAX_BYTES = 64 * 1024
+_INTERACTION_DETAIL_MAX_BYTES = 32 * 1024
+_INTERACTION_DETAIL_DEFAULT_LIMIT = 25
+_INTERACTION_DETAIL_MAX_LIMIT = 100
 _PROVIDER_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}\Z")
 _PROVIDER_EVENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}\Z")
 _HANDOFF_HOST_PATH = re.compile(r"(?<![A-Za-z0-9])/(?!workspace(?:/|\b))[^\s\"'<>]+")
@@ -130,6 +138,94 @@ def _decode_history_cursor(cursor: str | None, kind: str, default: Any) -> Any:
     if not isinstance(value, dict) or value.get("kind") != kind or "position" not in value:
         raise ConfigurationError("history cursor does not match this operation")
     return value["position"]
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _indexed_prolif_atoms(records: list, key: str, *, ligand: bool) -> dict[int, dict]:
+    indexed: dict[int, dict] = {}
+    for record in records:
+        atom_id = record.get(key) if isinstance(record, dict) else None
+        crem_atom_id = record.get("crem_atom_id") if ligand and isinstance(record, dict) else None
+        if (
+            not isinstance(record, dict)
+            or isinstance(atom_id, bool) or not isinstance(atom_id, int) or atom_id < 0
+            or atom_id in indexed
+            or not isinstance(record.get("element"), str) or not record["element"]
+            or (ligand and crem_atom_id is not None and (
+                isinstance(crem_atom_id, bool)
+                or not isinstance(crem_atom_id, int) or crem_atom_id < 0
+            ))
+        ):
+            raise StateError("ProLIF detail artifact contains an invalid atom table")
+        indexed[atom_id] = record
+    return indexed
+
+
+def _validate_prolif_occurrence(
+    occurrence: Any, ligand_atoms: dict[int, dict], protein_atoms: dict[int, dict],
+) -> None:
+    ligand_ids = occurrence.get("ligand_pose_atom_ids") if isinstance(occurrence, dict) else None
+    protein_ids = occurrence.get("protein_atom_ids") if isinstance(occurrence, dict) else None
+    crem_ids = occurrence.get("crem_atom_ids") if isinstance(occurrence, dict) else None
+    if (
+        not isinstance(occurrence, dict)
+        or not isinstance(occurrence.get("protein_residue"), str)
+        or not isinstance(occurrence.get("ligand_residue"), str)
+        or not isinstance(occurrence.get("interaction"), str)
+        or not isinstance(occurrence.get("metadata"), dict)
+        or not isinstance(ligand_ids, list)
+        or not isinstance(protein_ids, list)
+        or any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+               for value in [*ligand_ids, *protein_ids])
+        or any(value not in ligand_atoms for value in ligand_ids)
+        or any(value not in protein_atoms for value in protein_ids)
+        or (crem_ids is not None and (
+            not isinstance(crem_ids, list)
+            or len(crem_ids) != len(ligand_ids)
+            or any(value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ) for value in crem_ids)
+            or crem_ids != [ligand_atoms[value].get("crem_atom_id") for value in ligand_ids]
+        ))
+    ):
+        raise StateError("ProLIF detail artifact contains an invalid occurrence")
+
+
+def _validate_prolif_payload(payload: dict) -> None:
+    mapping = payload.get("crem_atom_mapping")
+    mapping_records = mapping.get("atoms") if isinstance(mapping, dict) else None
+    if (
+        not isinstance(mapping, dict)
+        or not isinstance(mapping.get("status"), str)
+        or not isinstance(mapping_records, list)
+        or not isinstance(payload.get("relevant_ligand_atoms"), list)
+        or not isinstance(payload.get("relevant_protein_atoms"), list)
+        or not isinstance(payload.get("occurrences"), list)
+    ):
+        raise StateError("ProLIF detail artifact contains invalid mapped evidence")
+    mapped_atoms = _indexed_prolif_atoms(mapping_records, "pose_atom_id", ligand=True)
+    if any(record.get("crem_atom_id") is None for record in mapped_atoms.values()):
+        raise StateError("ProLIF detail artifact contains an invalid CReM atom mapping")
+    ligand_atoms = _indexed_prolif_atoms(
+        payload["relevant_ligand_atoms"], "pose_atom_id", ligand=True,
+    )
+    for pose_atom_id, record in ligand_atoms.items():
+        crem_atom_id = record.get("crem_atom_id")
+        mapped = mapped_atoms.get(pose_atom_id)
+        if crem_atom_id is not None and (
+            mapped is None or mapped.get("crem_atom_id") != crem_atom_id
+        ):
+            raise StateError(
+                "ProLIF ligand atom table disagrees with its CReM mapping"
+            )
+    protein_atoms = _indexed_prolif_atoms(
+        payload["relevant_protein_atoms"], "protein_atom_id", ligand=False,
+    )
+    for occurrence in payload["occurrences"]:
+        _validate_prolif_occurrence(occurrence, ligand_atoms, protein_atoms)
 
 
 def _history_wire_size(value: Any) -> int:
@@ -2237,21 +2333,421 @@ class AgentService:
                 "evidence_class": "AGENT_GENERATED", "analysis_scope": analysis_scope,
                 "artifact_ids": artifacts}
 
-    def analyze_interactions(self, mol_id: str, receptor: Path, interactions="all", iteration: int | None = None) -> dict:
-        result = calculate_interactions(self.repo, mol_id, receptor, interactions)
-        with connect(self.db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            stopped = conn.execute("SELECT final_stop_reason FROM run_metadata WHERE id=1").fetchone()[0]
-            analysis_scope = "POSTHOC" if stopped is not None else "IN_RUN"
-            cur = conn.execute(
-                """INSERT INTO agent_analyses(iteration_id,mol_id,analysis_type,parameters_json,result_json,
-                   analysis_scope,created_at) VALUES (?,?,'PROLIF',?,?,?,?)""",
-                (iteration, mol_id, canonical_json({"receptor": str(receptor), "interactions": interactions}),
-                 canonical_json(result), analysis_scope, utcnow()),
+    def analyze_interactions(
+        self, mol_id: str, receptor: Path, interactions="all",
+        iteration: int | None = None, receptor_logical_name: str | None = None,
+    ) -> dict:
+        if iteration is not None:
+            with connect(self.db_path, readonly=True) as conn:
+                if conn.execute(
+                    "SELECT 1 FROM agent_iterations WHERE iteration_id=?", (iteration,)
+                ).fetchone() is None:
+                    raise StateError(f"unknown iteration: {iteration}")
+        molecule = self.repo.molecule(mol_id)["molecule"]
+        logical_receptor = receptor_logical_name or "configured_receptor"
+        try:
+            normalized_interactions = json.loads(canonical_json(interactions))
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError("interactions must be a JSON-compatible ProLIF selection") from exc
+
+        def text_sha256(value: str | None) -> str | None:
+            return None if value is None else hashlib.sha256(value.encode()).hexdigest()
+
+        cache_descriptor = {
+            "schema_version": 1,
+            "mol_id": mol_id,
+            "mol_block_sha256": text_sha256(molecule["mol_block"]),
+            "raw_block_sha256": text_sha256(molecule["raw_block"]),
+            "receptor_logical_name": logical_receptor,
+            "receptor_sha256": file_sha256(receptor),
+            "interactions": normalized_interactions,
+            "runtime_versions": dependency_versions(("prolif", "rdkit")),
+            "runtime_provenance": dependency_provenance(("prolif", "rdkit")),
+            "tool_source_sha256": self.metadata.get("tool_source_sha256"),
+        }
+        cache_descriptor_bytes = canonical_json(cache_descriptor).encode()
+        if len(cache_descriptor_bytes) > _PROLIF_METADATA_MAX_BYTES:
+            raise StateError("ProLIF analysis input metadata exceeds the 64 KiB limit")
+        cache_key = hashlib.sha256(cache_descriptor_bytes).hexdigest()
+        cached = self._cached_interaction_analysis(mol_id, cache_key)
+        if cached is not None:
+            return {**cached, "cache_hit": True}
+
+        calculated = calculate_interactions(
+            self.repo, mol_id, receptor, normalized_interactions,
+        )
+        if calculated.get("mol_id") != mol_id:
+            raise StateError("ProLIF calculation returned the wrong molecule identity")
+        if file_sha256(receptor) != cache_descriptor["receptor_sha256"]:
+            raise StateError("analysis receptor changed during ProLIF calculation")
+        summary, archive = compact_interaction_result(calculated)
+        archive.update({
+            "pose_hashes": {
+                "mol_block_sha256": cache_descriptor["mol_block_sha256"],
+                "raw_block_sha256": cache_descriptor["raw_block_sha256"],
+            },
+            "receptor": {
+                "logical_name": logical_receptor,
+                "sha256": cache_descriptor["receptor_sha256"],
+            },
+            "runtime": {
+                "versions": cache_descriptor["runtime_versions"],
+                "provenance": cache_descriptor["runtime_provenance"],
+                "tool_source_sha256": cache_descriptor["tool_source_sha256"],
+            },
+        })
+        artifact_id = uuid.uuid4().hex
+        artifact_path = None
+        temporary_path = None
+        try:
+            with connect(self.db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                stopped = conn.execute(
+                    "SELECT final_stop_reason FROM run_metadata WHERE id=1"
+                ).fetchone()[0]
+                analysis_scope = "POSTHOC" if stopped is not None else "IN_RUN"
+                if iteration is not None and conn.execute(
+                    "SELECT 1 FROM agent_iterations WHERE iteration_id=?", (iteration,)
+                ).fetchone() is None:
+                    raise StateError(f"unknown iteration: {iteration}")
+                cur = conn.execute(
+                    """INSERT INTO agent_analyses(
+                           iteration_id,mol_id,analysis_type,parameters_json,result_json,
+                           provenance_json,artifact_ids_json,analysis_scope,created_at
+                       ) VALUES (?,?,'PROLIF',?,?,?,?,?,?)""",
+                    (
+                        iteration, mol_id, canonical_json({
+                            "receptor": logical_receptor,
+                            "receptor_sha256": cache_descriptor["receptor_sha256"],
+                            "interactions": normalized_interactions,
+                            "cache_key": cache_key,
+                            "cache_descriptor": cache_descriptor,
+                        }), "{}",
+                        canonical_json(calculated["prolif_provenance"]),
+                        "[]", analysis_scope, utcnow(),
+                    ),
+                )
+                analysis_id = int(cur.lastrowid)
+                archive["analysis_id"] = analysis_id
+                _validate_prolif_payload(archive)
+                try:
+                    archive_bytes = json.dumps(
+                        archive, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=False, allow_nan=False,
+                    ).encode("utf-8")
+                except (TypeError, ValueError) as exc:
+                    raise StateError("ProLIF interaction archive is not valid finite JSON") from exc
+                if len(archive_bytes) > _PROLIF_ARTIFACT_MAX_BYTES:
+                    raise StateError("ProLIF interaction archive exceeds the 64 MiB safety limit")
+                compressed = gzip.compress(archive_bytes, compresslevel=6, mtime=0)
+                if len(compressed) > _PROLIF_COMPRESSED_MAX_BYTES:
+                    raise StateError("compressed ProLIF interaction archive exceeds the 16 MiB limit")
+                relative_path = (
+                    Path("artifacts") / "analyses" / "prolif" / f"{analysis_id}.json.gz"
+                )
+                artifact_path = self.db_path.parent / relative_path
+                artifact_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                temporary_path = artifact_path.parent / f".{analysis_id}.{uuid.uuid4().hex}.tmp"
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(temporary_path, flags, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(compressed)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary_path, artifact_path)
+                temporary_path = None
+                fsync_directory(artifact_path.parent)
+
+                artifact_sha256 = hashlib.sha256(compressed).hexdigest()
+                content_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+                artifact = {
+                    "artifact_id": artifact_id,
+                    "sha256": artifact_sha256,
+                    "content_sha256": content_sha256,
+                    "size_bytes": len(compressed),
+                    "uncompressed_size_bytes": len(archive_bytes),
+                    "format": "application/json+gzip",
+                }
+                summary.update({
+                    "detail_available": True,
+                    "detail_retrieval": {
+                        "tool": "get_interaction_details",
+                        "parameters": {"analysis_id": analysis_id},
+                        "views": [
+                            "residues", "occurrences", "ligand_atoms", "protein_atoms",
+                        ],
+                    },
+                    "artifact": artifact,
+                })
+                conn.execute(
+                    """INSERT INTO agent_artifacts(
+                           artifact_id,logical_name,artifact_type,sha256,size_bytes,
+                           relative_path,metadata_json,created_at
+                       ) VALUES (?,?,?,?,?,?,?,?)""",
+                    (
+                        artifact_id, f"prolif-{analysis_id}.json.gz",
+                        "PROLIF_INTERACTIONS", artifact_sha256, len(compressed),
+                        relative_path.as_posix(), canonical_json({
+                            "analysis_id": analysis_id,
+                            "content_sha256": content_sha256,
+                            "uncompressed_size_bytes": len(archive_bytes),
+                            "format": "application/json+gzip",
+                            "schema_version": 2,
+                        }), utcnow(),
+                    ),
+                )
+                conn.execute(
+                    """UPDATE agent_analyses
+                       SET result_json=?,artifact_ids_json=? WHERE analysis_id=?""",
+                    (canonical_json(summary), canonical_json([artifact_id]), analysis_id),
+                )
+        except Exception:
+            for path in (temporary_path, artifact_path):
+                if path is not None:
+                    path.unlink(missing_ok=True)
+            raise
+        return {
+            **summary,
+            "analysis_id": analysis_id,
+            "analysis_scope": analysis_scope,
+            "cache_hit": False,
+        }
+
+    def _cached_interaction_analysis(self, mol_id: str, cache_key: str) -> dict | None:
+        with connect(self.db_path, readonly=True) as conn:
+            rows = conn.execute(
+                """SELECT analysis_id,result_json,parameters_json,analysis_scope
+                   FROM agent_analyses
+                   WHERE mol_id=? AND analysis_type='PROLIF'
+                   ORDER BY analysis_id""",
+                (mol_id,),
+            ).fetchall()
+        for row in rows:
+            try:
+                parameters = json.loads(row["parameters_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise StateError("stored ProLIF analysis contains invalid JSON") from exc
+            if not isinstance(parameters, dict) or parameters.get("cache_key") != cache_key:
+                continue
+            try:
+                summary = json.loads(row["result_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise StateError("stored ProLIF analysis contains invalid JSON") from exc
+            if not isinstance(summary, dict):
+                raise StateError("stored ProLIF analysis summary is invalid")
+            # Validate the retained detail before declaring a cache hit. Missing or
+            # corrupt evidence must not be hidden by silently recalculating it.
+            self._interaction_archive(int(row["analysis_id"]))
+            return {
+                **summary,
+                "analysis_id": int(row["analysis_id"]),
+                "analysis_scope": row["analysis_scope"],
+            }
+        return None
+
+    def _interaction_archive(self, analysis_id: int) -> dict:
+        if isinstance(analysis_id, bool) or not isinstance(analysis_id, int) or analysis_id < 1:
+            raise ConfigurationError("analysis_id must be a positive integer")
+        with connect(self.db_path, readonly=True) as conn:
+            analysis = conn.execute(
+                """SELECT a.mol_id,a.artifact_ids_json,m.smi
+                   FROM agent_analyses AS a JOIN mols AS m ON m.id=a.mol_id
+                   WHERE a.analysis_id=? AND a.analysis_type='PROLIF'""",
+                (analysis_id,),
+            ).fetchone()
+            if analysis is None:
+                raise StateError("unknown ProLIF analysis")
+            try:
+                artifact_ids = json.loads(analysis["artifact_ids_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise StateError("ProLIF analysis artifact reference is invalid") from exc
+            if not isinstance(artifact_ids, list) or len(artifact_ids) != 1:
+                raise StateError("ProLIF analysis has no unique detail artifact")
+            artifact = conn.execute(
+                """SELECT * FROM agent_artifacts
+                   WHERE artifact_id=? AND artifact_type='PROLIF_INTERACTIONS'""",
+                (artifact_ids[0],),
+            ).fetchone()
+        if artifact is None:
+            raise StateError("ProLIF detail artifact is unavailable")
+        relative = Path(artifact["relative_path"])
+        expected_relative = (
+            Path("artifacts") / "analyses" / "prolif" / f"{analysis_id}.json.gz"
+        )
+        if relative != expected_relative:
+            raise StateError("ProLIF detail artifact path is invalid")
+        try:
+            path = resolve_run_path(self.db_path.parent, relative)
+        except FileNotFoundError as exc:
+            raise StateError("ProLIF detail artifact cannot be read") from exc
+        stored_size = artifact["size_bytes"]
+        if (
+            isinstance(stored_size, bool) or not isinstance(stored_size, int)
+            or not 0 <= stored_size <= _PROLIF_COMPRESSED_MAX_BYTES
+        ):
+            raise StateError("ProLIF detail artifact has an invalid stored size")
+        try:
+            with path.open("rb") as stream:
+                compressed = stream.read(_PROLIF_COMPRESSED_MAX_BYTES + 1)
+        except OSError as exc:
+            raise StateError("ProLIF detail artifact cannot be read") from exc
+        if len(compressed) != stored_size or hashlib.sha256(compressed).hexdigest() != artifact["sha256"]:
+            raise StateError("ProLIF detail artifact differs from its authoritative record")
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as stream:
+                content = stream.read(_PROLIF_ARTIFACT_MAX_BYTES + 1)
+        except (OSError, EOFError) as exc:
+            raise StateError("ProLIF detail artifact is not valid gzip data") from exc
+        if len(content) > _PROLIF_ARTIFACT_MAX_BYTES:
+            raise StateError("ProLIF detail artifact exceeds the decompression safety limit")
+        try:
+            payload = json.loads(
+                content, parse_constant=_reject_json_constant,
             )
-            result["analysis_id"] = int(cur.lastrowid)
-            result["analysis_scope"] = analysis_scope
-        return result
+            metadata = json.loads(artifact["metadata_json"])
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise StateError("ProLIF detail artifact contains invalid JSON") from exc
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {
+                "analysis_id", "schema_version", "mol_id", "smiles", "pose_hashes",
+                "prolif_version", "prolif_provenance", "crem_atom_mapping",
+                "mapping_sha256", "relevant_ligand_atoms", "relevant_protein_atoms",
+                "receptor", "runtime", "occurrences",
+            }
+            or payload["schema_version"] != 2
+            or payload["analysis_id"] != analysis_id
+            or payload["mol_id"] != analysis["mol_id"]
+            or payload["smiles"] != analysis["smi"]
+            or payload["mapping_sha256"] != hashlib.sha256(
+                canonical_json(payload["crem_atom_mapping"]).encode()
+            ).hexdigest()
+            or not isinstance(payload["occurrences"], list)
+            or not isinstance(payload["relevant_ligand_atoms"], list)
+            or not isinstance(payload["relevant_protein_atoms"], list)
+            or not isinstance(metadata, dict)
+            or metadata.get("analysis_id") != analysis_id
+            or metadata.get("schema_version") != 2
+            or metadata.get("format") != "application/json+gzip"
+            or metadata.get("content_sha256") != hashlib.sha256(content).hexdigest()
+            or metadata.get("uncompressed_size_bytes") != len(content)
+        ):
+            raise StateError("ProLIF detail artifact failed integrity validation")
+        _validate_prolif_payload(payload)
+        return payload
+
+    def get_interaction_details(
+        self, analysis_id: int, *, view: str = "residues",
+        protein_residue: str | None = None, interaction: str | None = None,
+        cursor: str | None = None, limit: int = _INTERACTION_DETAIL_DEFAULT_LIMIT,
+    ) -> dict:
+        if view not in {"residues", "occurrences", "ligand_atoms", "protein_atoms"}:
+            raise ConfigurationError(
+                "view must be residues, occurrences, ligand_atoms, or protein_atoms"
+            )
+        for name, value in (("protein_residue", protein_residue), ("interaction", interaction)):
+            if value is not None and (
+                not isinstance(value, str) or not value or len(value) > 128
+            ):
+                raise ConfigurationError(f"{name} must contain 1 to 128 characters")
+        if view in {"ligand_atoms", "protein_atoms"} and (
+            protein_residue is not None or interaction is not None
+        ):
+            raise ConfigurationError("residue and interaction filters apply only to interaction views")
+        if (
+            isinstance(limit, bool) or not isinstance(limit, int)
+            or not 1 <= limit <= _INTERACTION_DETAIL_MAX_LIMIT
+        ):
+            raise ConfigurationError(
+                f"limit must be an integer from 1 to {_INTERACTION_DETAIL_MAX_LIMIT}"
+            )
+        binding = {
+            "analysis_id": analysis_id,
+            "view": view,
+            "protein_residue": protein_residue,
+            "interaction": interaction,
+        }
+        position = _decode_history_cursor(
+            cursor, "prolif-interaction-details", {**binding, "offset": 0}
+        )
+        if (
+            not isinstance(position, dict)
+            or position != {**binding, "offset": position.get("offset")}
+            or isinstance(position.get("offset"), bool)
+            or not isinstance(position.get("offset"), int)
+            or position["offset"] < 0
+        ):
+            raise ConfigurationError("interaction-detail cursor does not match this request")
+        payload = self._interaction_archive(analysis_id)
+        occurrences = [
+            item for item in payload["occurrences"]
+            if (protein_residue is None or item.get("protein_residue") == protein_residue)
+            and (interaction is None or item.get("interaction") == interaction)
+        ]
+        if view == "ligand_atoms":
+            records = payload["relevant_ligand_atoms"]
+        elif view == "protein_atoms":
+            records = payload["relevant_protein_atoms"]
+        elif view == "residues":
+            grouped: dict[str, dict] = {}
+            for item in occurrences:
+                residue = item.get("protein_residue")
+                kind = item.get("interaction")
+                if not isinstance(residue, str) or not isinstance(kind, str):
+                    raise StateError("ProLIF detail artifact contains an invalid occurrence")
+                record = grouped.setdefault(
+                    residue,
+                    {"protein_residue": residue, "occurrence_count": 0, "counts_by_interaction": {}},
+                )
+                record["occurrence_count"] += 1
+                counts = record["counts_by_interaction"]
+                counts[kind] = counts.get(kind, 0) + 1
+            records = [
+                {**grouped[key], "counts_by_interaction": dict(sorted(
+                    grouped[key]["counts_by_interaction"].items()
+                ))}
+                for key in sorted(grouped)
+            ]
+        else:
+            records = occurrences
+        offset = position["offset"]
+        response = {
+            "analysis_id": analysis_id,
+            "mol_id": payload["mol_id"],
+            "view": view,
+            "filters": {
+                "protein_residue": protein_residue,
+                "interaction": interaction,
+            },
+            "total_records": len(records),
+            "offset": offset,
+            "returned": 0,
+            "has_more": False,
+            "next_cursor": None,
+            "records": [],
+        }
+        for record in records[offset:offset + limit]:
+            candidate = {
+                **response,
+                "records": [*response["records"], record],
+                "returned": len(response["records"]) + 1,
+            }
+            if len(canonical_json(candidate).encode("utf-8")) > _INTERACTION_DETAIL_MAX_BYTES - 1024:
+                break
+            response = candidate
+        if records[offset:offset + limit] and not response["records"]:
+            raise StateError("one ProLIF detail record exceeds the bounded response size")
+        next_offset = offset + len(response["records"])
+        response["has_more"] = next_offset < len(records)
+        if response["has_more"]:
+            response["next_cursor"] = _history_cursor(
+                "prolif-interaction-details", {**binding, "offset": next_offset}
+            )
+        if len(canonical_json(response).encode("utf-8")) > _INTERACTION_DETAIL_MAX_BYTES:
+            raise StateError("bounded ProLIF detail response exceeded 32 KiB")
+        return response
 
     def finish_iteration(self, iteration: int, *, observation: str, conclusion: str, ranking_method: dict | None, state: dict) -> dict:
         self.require_active_run()

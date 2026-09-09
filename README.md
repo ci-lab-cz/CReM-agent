@@ -305,13 +305,30 @@ The interface includes:
 - seeds/CReM: `query_seed_fragments`, `select_crem_seeds`, `inspect_crem_db`, `inspect_atoms`, `query_compatible_fragments`, `inspect_fragment`, `apply_crem_operation`, `apply_multistep_path`;
 - candidates: `get_candidate_properties`, `filter_candidates`, `deduplicate_candidates`, `record_hypothesis`, `record_rejection`, `reject_candidate_token`, `record_shortlist`, `submit_for_docking`;
 - docking/results: `dock_seeds`, `dock_pending`, `get_docking_results`, `list_best_molecules`, `inspect_molecule`, `inspect_pose`, `get_pose_atoms`, `get_budget_status`, `get_top100_status`;
-- optional analysis: `inspect_target`, `analyze_interactions`, `record_custom_analysis`, `import_artifact`, `export_readonly_snapshot`;
+- optional analysis: `inspect_target`, `analyze_interactions`, `get_interaction_details`, `record_custom_analysis`, `import_artifact`, `export_readonly_snapshot`;
 - environment audit: `record_service_environment_snapshot` records the pinned deterministic service;
   the compatibility alias `record_environment_snapshot` has the same service-only meaning.
   `record_analysis_environment` records agent-submitted package/provenance data for the writable
   analysis environment. Dependency provenance is sanitized before output or persistence: URL
   user information, queries/fragments, credential fields, and identifying local paths are removed
   while package versions, remote repository paths, requested revisions, and commit IDs are retained.
+
+`analyze_interactions` calculates ProLIF once and returns a compact summary with exact
+interaction-type counts and the number of distinct interacting residues. Complete mapped
+interaction occurrences are retained in a compressed, integrity-checked run artifact rather
+than returned in provider context. `get_interaction_details` reads that artifact without
+recalculation and provides bounded pages either by residue (stable alphabetical grouping, not
+a scientific ranking), as full occurrences, or as the relevant ligand/protein atom tables.
+Residue and interaction filters apply to the interaction views.
+An identical request reuses the existing analysis only when the stored pose, raw pose mapping
+data, receptor contents, interaction selection, and ProLIF/RDKit runtime versions match.
+The complete evidence is atomically published under service-owned run storage as
+`artifacts/analyses/prolif/<analysis-id>.json.gz`. It includes the exact SMILES, pose and
+mapping hashes, sanitized package provenance, complete pose-to-CReM correspondence, relevant
+ligand/protein atom descriptors, and every occurrence with all native ProLIF metadata fields
+converted to JSON-safe representations.
+Tool responses expose only its opaque ID, hashes, sizes, and paginated contents—not its
+service-side filesystem path.
 
 `select_crem_seeds` inserts the complete requested seed batch atomically. A selection
 must include the `fragment_id` and `membership_row_id` from a radius-3

@@ -21,6 +21,7 @@ ALLOWED_TOOLS = frozenset({
     "record_custom_analysis", "submit_for_docking", "dock_pending",
     "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
     "inspect_molecule", "inspect_pose", "get_pose_atoms", "inspect_target", "analyze_interactions",
+    "get_interaction_details",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
     "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
@@ -86,6 +87,9 @@ TOOL_PARAM_SCHEMAS = {
     "get_pose_atoms": _schema("mol_id", "limit offset"),
     "inspect_target": _schema(optional="receptor"),
     "analyze_interactions": _schema("mol_id", "interactions iteration receptor"),
+    "get_interaction_details": _schema(
+        "analysis_id", "view protein_residue interaction cursor limit"
+    ),
     "finish_iteration": _schema("iteration observation conclusion ranking_method state"),
     "record_agent_state": _schema("iteration observation conclusion ranking_method state"),
     "register_provider_session": _schema("session_id provider model", "session_token"),
@@ -411,16 +415,20 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         config = json.loads(service.metadata["config_json"])
         receptor_value = p.pop("receptor", None) or config.get("receptor") or ""
         if isolated:
-            receptor = (
-                _owned_analysis_input(service, "protein_h.pdb")
-                or _owned_input(service, "receptor")
-            )
+            protein_h = _owned_analysis_input(service, "protein_h.pdb")
+            receptor = protein_h or _owned_input(service, "receptor")
+            receptor_logical_name = "protein_h.pdb" if protein_h is not None else "receptor"
         else:
             receptor = (
                 Path(receptor_value) if Path(receptor_value).is_absolute()
                 else resolve_run_path(service.db_path.parent, receptor_value)
             )
-        return service.analyze_interactions(receptor=receptor, **p)
+            receptor_logical_name = None
+        return service.analyze_interactions(
+            receptor=receptor, receptor_logical_name=receptor_logical_name, **p
+        )
+    if tool == "get_interaction_details":
+        return service.get_interaction_details(**p)
     if tool == "get_budget_status":
         return service.repo.budget_status()
     if tool == "get_top100_status":

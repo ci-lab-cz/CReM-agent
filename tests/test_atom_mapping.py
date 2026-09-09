@@ -1,3 +1,5 @@
+import gzip
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -6,14 +8,16 @@ from rdkit import Chem
 
 from crem_agent.analysis import (
     analyze_interactions,
+    compact_interaction_result,
     get_pose_atoms,
     inspect_pose,
     ligand_atom_mapping,
     ligand_atom_mapping_with_preparation,
 )
 from crem_agent.crem_adapter import CReMDatabase
-from crem_agent.errors import ConfigurationError
+from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.schema import connect
+from crem_agent.service import AgentService
 from crem_agent.util import canonical_json, utcnow
 
 
@@ -253,6 +257,11 @@ def test_inspect_pose_is_summary_first_with_closest_contact(repo, tmp_path):
     assert result["crem_atom_mapping"]["status"] == "exact"
     assert "atoms" not in result["crem_atom_mapping"]
     assert "atoms" not in result
+    assert "mol_block" not in result
+    assert "raw_block" not in result
+    assert "coordinates_angstrom" not in result
+    assert result["closest_protein_contact"]["protein_atom_id"] == 17
+    assert result["closest_protein_contact"]["protein_atom_name"] == "NZ"
     assert result["closest_protein_contact"]["protein_residue"] == {
         "name": "LYS", "number": 42, "chain": "A", "insertion_code": None,
     }
@@ -278,7 +287,12 @@ def test_get_pose_atoms_is_mapped_and_paginated(repo, tmp_path):
         repo, "pose-01", protein=protein, protein_logical_name="protein_h.pdb",
         offset=first["next_offset"], limit=100,
     )
+    repeated_first = get_pose_atoms(
+        repo, "pose-01", protein=protein, protein_logical_name="protein_h.pdb",
+        limit=2,
+    )
 
+    assert repeated_first == first
     assert first["returned"] == 2
     assert first["has_more"] is True
     assert first["next_offset"] == 2
@@ -291,6 +305,21 @@ def test_get_pose_atoms_is_mapped_and_paginated(repo, tmp_path):
     assert second["atoms"][-1]["crem_atom_id"] is None
     assert second["atoms"][-1]["parent"] is None
     assert first["atoms"][1]["closest_protein_contact"]["protein_residue"]["name"] == "ASP"
+    assert first["atoms"][1]["closest_protein_contact"]["protein_atom_id"] == 5
+    assert len(canonical_json(first).encode()) <= 32 * 1024
+    assert len(canonical_json(second).encode()) <= 32 * 1024
+
+
+def test_get_pose_atoms_enforces_response_byte_ceiling(repo, monkeypatch):
+    mol = _stored_pose(repo)
+    monkeypatch.setattr("crem_agent.analysis._POSE_RESPONSE_MAX_BYTES", 1024)
+
+    page = get_pose_atoms(repo, "pose-01", limit=100)
+
+    assert 0 < page["returned"] < mol.GetNumAtoms()
+    assert page["has_more"] is True
+    assert page["next_offset"] == page["returned"]
+    assert len(canonical_json(page).encode()) <= 1024
 
 
 def test_inspect_pose_bounds_associated_prolif_ids(repo):
@@ -337,10 +366,335 @@ def test_prolif_translates_parent_indices_not_residue_indices(monkeypatch, tmp_p
         "smi": smiles, "mol_block": block, "raw_block": None,
     }})
     monkeypatch.setattr(Chem, "MolFromPDBFile", lambda *a, **kw: Chem.MolFromSmiles("N"))
-    occurrence = {"indices": {"ligand": (2,)}, "parent_indices": {"ligand": (0, 8)}}
+    occurrence = {
+        "indices": {"ligand": (2,)},
+        "parent_indices": {"ligand": (0, 8), "protein": (0,)},
+    }
     monkeypatch.setattr(prolif, "Fingerprint", lambda **kw: SimpleNamespace(
         generate=lambda *a, **kw: {("LIG1", "RES1"): {"HBAcceptor": (occurrence,)}}))
     result = analyze_interactions(repo, "1", tmp_path / "protein.pdb")
     assert result["interactions"][0]["crem_atom_ids"] == [2, None]
+    assert result["interactions"][0]["ligand_pose_atom_ids"] == [0, 8]
     assert result["interactions"][0]["metadata"]["indices"]["ligand"] == [2]
     assert len(result["crem_atom_mapping"]["atoms"]) == 3
+    assert [(atom["pose_atom_id"], atom["element"], atom["crem_atom_id"])
+            for atom in result["relevant_ligand_atoms"]] == [(0, "O", 2), (8, "H", None)]
+    assert result["relevant_protein_atoms"] == [{
+        "protein_atom_id": 0, "element": "N", "atomic_number": 7,
+        "formal_charge": 0, "aromatic": False, "hybridization": "SP3",
+    }]
+
+
+def test_compact_prolif_result_handles_no_interactions():
+    summary, archive = compact_interaction_result({
+        "mol_id": "empty-01", "smiles": "CCO",
+        "prolif_version": "test", "prolif_provenance": None,
+        "crem_atom_mapping": {"status": "unavailable", "atoms": []},
+        "relevant_ligand_atoms": [], "relevant_protein_atoms": [],
+        "interactions": [],
+    })
+    assert summary["total_occurrence_count"] == 0
+    assert summary["unique_interacting_residue_count"] == 0
+    assert summary["counts_by_interaction_type"] == {}
+    assert archive["occurrences"] == []
+
+
+def test_service_compacts_and_pages_one_persisted_prolif_result(monkeypatch, repo, tmp_path):
+    _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text("MODEL\nENDMDL\n")
+    calculated = {
+        "mol_id": "pose-01",
+        "smiles": "CCO",
+        "prolif_version": "test-version",
+        "prolif_provenance": {"version": "test-version", "source": "fixture"},
+        "crem_atom_mapping": {
+            "status": "exact",
+            "atoms": [
+                {"pose_atom_id": 0, "crem_atom_id": 0, "element": "C"},
+                {"pose_atom_id": 1, "crem_atom_id": 1, "element": "C"},
+                {"pose_atom_id": 2, "crem_atom_id": 2, "element": "O"},
+            ],
+        },
+        "relevant_ligand_atoms": [
+            {"pose_atom_id": 1, "crem_atom_id": 1, "element": "C"},
+            {"pose_atom_id": 2, "crem_atom_id": 2, "element": "O"},
+        ],
+        "relevant_protein_atoms": [
+            {"protein_atom_id": 10, "element": "N", "pdb": {"atom_name": "ND1"}},
+        ],
+        "interactions": [
+            {"ligand_residue": "LIG1", "protein_residue": "TYR20.A",
+             "interaction": "Hydrophobic", "metadata": {"distance": 3.7},
+             "ligand_pose_atom_ids": [1], "protein_atom_ids": [10],
+             "crem_atom_ids": [1]},
+            {"ligand_residue": "LIG1", "protein_residue": "ASP10.A",
+             "interaction": "HBAcceptor", "metadata": {"distance": 2.8},
+             "ligand_pose_atom_ids": [2], "protein_atom_ids": [10],
+             "crem_atom_ids": [2]},
+            {"ligand_residue": "LIG1", "protein_residue": "ASP10.A",
+             "interaction": "HBAcceptor", "metadata": {"distance": 3.0},
+             "ligand_pose_atom_ids": [2], "protein_atom_ids": [10],
+             "crem_atom_ids": [2]},
+        ],
+    }
+    calculation_calls = []
+    monkeypatch.setattr("crem_agent.service.calculate_interactions", lambda *args, **kwargs: (
+        calculation_calls.append((args, kwargs)) or calculated
+    ))
+    service = AgentService(repo.path)
+    result = service.analyze_interactions(
+        "pose-01", protein, receptor_logical_name="protein_h.pdb",
+    )
+
+    assert result["mapping_status"] == "exact"
+    assert result["mapped_heavy_atom_count"] == 3
+    assert result["total_occurrence_count"] == 3
+    assert result["unique_interacting_residue_count"] == 2
+    assert result["counts_by_interaction_type"] == {"HBAcceptor": 2, "Hydrophobic": 1}
+    assert "interactions" not in result
+    assert "crem_atom_mapping" not in result
+    assert "top_residues" not in result
+    assert result["detail_retrieval"]["parameters"]["analysis_id"] == result["analysis_id"]
+    assert result["detail_retrieval"]["views"] == [
+        "residues", "occurrences", "ligand_atoms", "protein_atoms",
+    ]
+    assert result["cache_hit"] is False
+    assert len(calculation_calls) == 1
+
+    cached = service.analyze_interactions(
+        "pose-01", protein, receptor_logical_name="protein_h.pdb",
+    )
+    assert cached["analysis_id"] == result["analysis_id"]
+    assert cached["cache_hit"] is True
+    assert len(calculation_calls) == 1
+
+    protein.write_text("MODEL changed\nENDMDL\n")
+    changed_input = service.analyze_interactions(
+        "pose-01", protein, receptor_logical_name="protein_h.pdb",
+    )
+    assert changed_input["analysis_id"] != result["analysis_id"]
+    assert changed_input["cache_hit"] is False
+    assert len(calculation_calls) == 2
+    protein.write_text("MODEL\nENDMDL\n")
+    assert service.analyze_interactions(
+        "pose-01", protein, receptor_logical_name="protein_h.pdb",
+    )["analysis_id"] == result["analysis_id"]
+    assert len(calculation_calls) == 2
+
+    with connect(repo.path, readonly=True) as conn:
+        analysis = conn.execute(
+            "SELECT * FROM agent_analyses WHERE analysis_id=?", (result["analysis_id"],)
+        ).fetchone()
+        artifact_id = json.loads(analysis["artifact_ids_json"])[0]
+        artifact = conn.execute(
+            "SELECT * FROM agent_artifacts WHERE artifact_id=?", (artifact_id,)
+        ).fetchone()
+    persisted_summary = json.loads(analysis["result_json"])
+    assert persisted_summary["detail_retrieval"]["parameters"]["analysis_id"] == result["analysis_id"]
+    parameters = json.loads(analysis["parameters_json"])
+    assert parameters["receptor"] == "protein_h.pdb"
+    assert parameters["receptor_sha256"] == hashlib.sha256(protein.read_bytes()).hexdigest()
+    artifact_path = repo.path.parent / artifact["relative_path"]
+    compressed = artifact_path.read_bytes()
+    assert hashlib.sha256(compressed).hexdigest() == artifact["sha256"]
+    archived = json.loads(gzip.decompress(compressed))
+    assert archived["analysis_id"] == result["analysis_id"]
+    assert archived["smiles"] == "CCO"
+    assert archived["pose_hashes"]["mol_block_sha256"] == parameters[
+        "cache_descriptor"
+    ]["mol_block_sha256"]
+    assert archived["prolif_provenance"] == calculated["prolif_provenance"]
+    assert len(archived["occurrences"]) == 3
+    assert archived["crem_atom_mapping"]["atoms"][2]["crem_atom_id"] == 2
+    assert archived["relevant_ligand_atoms"] == calculated["relevant_ligand_atoms"]
+    assert archived["relevant_protein_atoms"] == calculated["relevant_protein_atoms"]
+    assert "relative_path" not in result["artifact"]
+    assert "occurrences" not in persisted_summary
+    assert "crem_atom_mapping" not in persisted_summary
+    assert "relative_path" not in json.dumps(persisted_summary)
+    assert artifact["relative_path"] == (
+        f"artifacts/analyses/prolif/{result['analysis_id']}.json.gz"
+    )
+    archived_type_counts = {}
+    for item in archived["occurrences"]:
+        kind = item["interaction"]
+        archived_type_counts[kind] = archived_type_counts.get(kind, 0) + 1
+    assert result["total_occurrence_count"] == len(archived["occurrences"])
+    assert result["unique_interacting_residue_count"] == len({
+        item["protein_residue"] for item in archived["occurrences"]
+    })
+    assert result["counts_by_interaction_type"] == dict(sorted(archived_type_counts.items()))
+    assert sorted(canonical_json(item) for item in archived["occurrences"]) == sorted(
+        canonical_json(item) for item in calculated["interactions"]
+    )
+
+    first = service.get_interaction_details(result["analysis_id"], limit=1)
+    assert first["view"] == "residues"
+    assert first["total_records"] == 2
+    assert first["records"] == [{
+        "protein_residue": "ASP10.A", "occurrence_count": 2,
+        "counts_by_interaction": {"HBAcceptor": 2},
+    }]
+    assert first["has_more"] is True
+    second = service.get_interaction_details(
+        result["analysis_id"], limit=1, cursor=first["next_cursor"],
+    )
+    assert service.get_interaction_details(result["analysis_id"], limit=1) == first
+    assert second["records"][0]["protein_residue"] == "TYR20.A"
+    assert second["has_more"] is False
+
+    occurrences = service.get_interaction_details(
+        result["analysis_id"], view="occurrences",
+        protein_residue="ASP10.A", interaction="HBAcceptor",
+    )
+    assert occurrences["total_records"] == 2
+    assert [item["metadata"]["distance"] for item in occurrences["records"]] == [2.8, 3.0]
+    assert len(canonical_json(first).encode()) <= 32 * 1024
+    assert len(canonical_json(occurrences).encode()) <= 32 * 1024
+    ligand_atoms = service.get_interaction_details(
+        result["analysis_id"], view="ligand_atoms",
+    )
+    assert [item["crem_atom_id"] for item in ligand_atoms["records"]] == [1, 2]
+    protein_atoms = service.get_interaction_details(
+        result["analysis_id"], view="protein_atoms",
+    )
+    assert protein_atoms["records"] == calculated["relevant_protein_atoms"]
+    with pytest.raises(ConfigurationError, match="filters apply only"):
+        service.get_interaction_details(
+            result["analysis_id"], view="ligand_atoms", interaction="Hydrophobic",
+        )
+    with pytest.raises(ConfigurationError, match="cursor does not match"):
+        service.get_interaction_details(
+            result["analysis_id"], view="occurrences", cursor=first["next_cursor"],
+        )
+    occurrence_page = service.get_interaction_details(
+        result["analysis_id"], view="occurrences", limit=1,
+    )
+    with pytest.raises(ConfigurationError, match="cursor does not match"):
+        service.get_interaction_details(
+            result["analysis_id"], view="occurrences", protein_residue="ASP10.A",
+            cursor=occurrence_page["next_cursor"],
+        )
+    with pytest.raises(ConfigurationError, match="cursor does not match"):
+        service.get_interaction_details(
+            changed_input["analysis_id"], cursor=first["next_cursor"],
+        )
+    with pytest.raises(ConfigurationError, match="limit must be"):
+        service.get_interaction_details(result["analysis_id"], limit=0)
+    with pytest.raises(ConfigurationError, match="limit must be"):
+        service.get_interaction_details(result["analysis_id"], limit=101)
+    assert len(calculation_calls) == 2
+
+    artifact_path.unlink()
+    with pytest.raises(StateError, match="cannot be read"):
+        service.get_interaction_details(result["analysis_id"])
+    artifact_path.write_bytes(compressed + b"tampered")
+    with pytest.raises(StateError, match="differs from its authoritative record"):
+        service.get_interaction_details(result["analysis_id"])
+    with pytest.raises(StateError, match="differs from its authoritative record"):
+        service.analyze_interactions(
+            "pose-01", protein, receptor_logical_name="protein_h.pdb",
+        )
+    assert len(calculation_calls) == 2
+
+
+def test_interaction_details_never_silently_truncates_one_occurrence(monkeypatch, repo, tmp_path):
+    _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text("MODEL\nENDMDL\n")
+    calculated = {
+        "mol_id": "pose-01", "smiles": "CCO",
+        "prolif_version": "test", "prolif_provenance": None,
+        "crem_atom_mapping": {"status": "exact", "atoms": []},
+        "relevant_ligand_atoms": [], "relevant_protein_atoms": [],
+        "interactions": [{
+            "ligand_residue": "LIG1", "protein_residue": "RES1.A",
+            "interaction": "Hydrophobic", "metadata": {"payload": "x" * (33 * 1024)},
+            "ligand_pose_atom_ids": [], "protein_atom_ids": [],
+            "crem_atom_ids": [],
+        }],
+    }
+    monkeypatch.setattr(
+        "crem_agent.service.calculate_interactions", lambda *args, **kwargs: calculated,
+    )
+    service = AgentService(repo.path)
+    result = service.analyze_interactions("pose-01", protein)
+
+    with pytest.raises(StateError, match="one ProLIF detail record exceeds"):
+        service.get_interaction_details(result["analysis_id"], view="occurrences")
+
+
+def test_prolif_artifact_publication_failure_rolls_back(monkeypatch, repo, tmp_path):
+    _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text("MODEL\nENDMDL\n")
+    monkeypatch.setattr("crem_agent.service.calculate_interactions", lambda *args, **kwargs: {
+        "mol_id": "pose-01", "smiles": "CCO", "prolif_version": "test",
+        "prolif_provenance": None,
+        "crem_atom_mapping": {"status": "exact", "atoms": []},
+        "relevant_ligand_atoms": [], "relevant_protein_atoms": [], "interactions": [],
+    })
+    monkeypatch.setattr(
+        "crem_agent.service.os.replace",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("publication failed")),
+    )
+
+    with pytest.raises(OSError, match="publication failed"):
+        AgentService(repo.path).analyze_interactions("pose-01", protein)
+
+    with connect(repo.path, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_analyses").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_artifacts").fetchone()[0] == 0
+    artifact_root = repo.path.parent / "artifacts" / "analyses" / "prolif"
+    assert not artifact_root.exists() or list(artifact_root.iterdir()) == []
+
+
+def test_prolif_inconsistent_atom_mapping_is_not_persisted(monkeypatch, repo, tmp_path):
+    _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text("MODEL\nENDMDL\n")
+    monkeypatch.setattr("crem_agent.service.calculate_interactions", lambda *args, **kwargs: {
+        "mol_id": "pose-01", "smiles": "CCO", "prolif_version": "test",
+        "prolif_provenance": None,
+        "crem_atom_mapping": {
+            "status": "exact",
+            "atoms": [{"pose_atom_id": 2, "crem_atom_id": 2, "element": "O"}],
+        },
+        "relevant_ligand_atoms": [
+            {"pose_atom_id": 2, "crem_atom_id": 1, "element": "O"},
+        ],
+        "relevant_protein_atoms": [],
+        "interactions": [],
+    })
+
+    with pytest.raises(StateError, match="disagrees with its CReM mapping"):
+        AgentService(repo.path).analyze_interactions("pose-01", protein)
+
+    with connect(repo.path, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_analyses").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_artifacts").fetchone()[0] == 0
+
+
+def test_prolif_nonfinite_native_metadata_is_not_persisted(monkeypatch, repo, tmp_path):
+    _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text("MODEL\nENDMDL\n")
+    monkeypatch.setattr("crem_agent.service.calculate_interactions", lambda *args, **kwargs: {
+        "mol_id": "pose-01", "smiles": "CCO", "prolif_version": "test",
+        "prolif_provenance": None,
+        "crem_atom_mapping": {"status": "exact", "atoms": []},
+        "relevant_ligand_atoms": [], "relevant_protein_atoms": [],
+        "interactions": [{
+            "ligand_residue": "LIG1", "protein_residue": "RES1.A",
+            "interaction": "Hydrophobic", "metadata": {"distance": float("nan")},
+            "ligand_pose_atom_ids": [], "protein_atom_ids": [], "crem_atom_ids": [],
+        }],
+    })
+
+    with pytest.raises(StateError, match="not valid finite JSON"):
+        AgentService(repo.path).analyze_interactions("pose-01", protein)
+
+    with connect(repo.path, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_analyses").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_artifacts").fetchone()[0] == 0

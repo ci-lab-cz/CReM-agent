@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import operator
+from collections import Counter
 from pathlib import Path
 
 from rdkit import Chem
@@ -208,6 +210,65 @@ def _jsonable(value):
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _interaction_atom_record(mol: Chem.Mol, atom_id: int, *, ligand: bool,
+                             crem_atom_id: int | None = None) -> dict:
+    if atom_id < 0 or atom_id >= mol.GetNumAtoms():
+        raise StateError("ProLIF returned an atom index outside its parent molecule")
+    atom = mol.GetAtomWithIdx(atom_id)
+    record = {
+        "pose_atom_id" if ligand else "protein_atom_id": atom_id,
+        "element": atom.GetSymbol(),
+        "atomic_number": atom.GetAtomicNum(),
+        "formal_charge": atom.GetFormalCharge(),
+        "aromatic": atom.GetIsAromatic(),
+        "hybridization": str(atom.GetHybridization()),
+    }
+    if ligand:
+        record["crem_atom_id"] = crem_atom_id
+    conformer = mol.GetConformer() if mol.GetNumConformers() else None
+    if conformer is not None:
+        point = conformer.GetAtomPosition(atom_id)
+        coordinates = [float(point.x), float(point.y), float(point.z)]
+        if not all(math.isfinite(value) for value in coordinates):
+            raise StateError("ProLIF parent molecule contains non-finite coordinates")
+        record["coordinates_angstrom"] = coordinates
+    info = atom.GetPDBResidueInfo()
+    if info is not None:
+        record["pdb"] = {
+            "atom_name": info.GetName().strip() or None,
+            "atom_serial": info.GetSerialNumber(),
+            "residue_name": info.GetResidueName().strip() or None,
+            "residue_number": info.GetResidueNumber(),
+            "chain": info.GetChainId().strip() or None,
+            "insertion_code": info.GetInsertionCode().strip() or None,
+            "hetero_atom": info.GetIsHeteroAtom(),
+        }
+    return record
+
+
+def _interaction_parent_indices(occurrence: dict, side: str) -> list[int]:
+    if not isinstance(occurrence, dict):
+        raise StateError("ProLIF interaction metadata are invalid")
+    parent_indices = occurrence.get("parent_indices", {})
+    if not isinstance(parent_indices, dict):
+        raise StateError("ProLIF interaction parent_indices are invalid")
+    raw = parent_indices.get(side, [])
+    if not isinstance(raw, (list, tuple)):
+        raise StateError("ProLIF interaction parent_indices are invalid")
+    result = []
+    try:
+        for value in raw:
+            if isinstance(value, bool):
+                raise TypeError
+            atom_id = operator.index(value)
+            if atom_id < 0:
+                raise ValueError
+            result.append(atom_id)
+    except (TypeError, ValueError) as exc:
+        raise StateError("ProLIF interaction parent_indices are invalid") from exc
+    return result
 
 
 def _load_pose(repo: RunRepository, mol_id: str):
@@ -541,18 +602,86 @@ def analyze_interactions(repo: RunRepository, mol_id: str, receptor: Path, inter
     fingerprint = plf.Fingerprint(interactions=interactions, count=True)
     result = fingerprint.generate(ligand, protein, metadata=True)
     records = []
+    relevant_ligand_atoms: dict[int, dict] = {}
+    relevant_protein_atoms: dict[int, dict] = {}
     for pair, kinds in result.items():
         ligand_residue, protein_residue = pair
         for interaction, occurrences in kinds.items():
             for occurrence in occurrences:
+                ligand_atom_ids = _interaction_parent_indices(occurrence, "ligand")
+                protein_atom_ids = _interaction_parent_indices(occurrence, "protein")
+                crem_atom_ids = (
+                    [mapped_atoms.get(atom_id) for atom_id in ligand_atom_ids]
+                    if mapping["status"] in {"exact", "symmetry_equivalent"} else None
+                )
+                for position, atom_id in enumerate(ligand_atom_ids):
+                    if atom_id not in relevant_ligand_atoms:
+                        relevant_ligand_atoms[atom_id] = _interaction_atom_record(
+                            ligand_mol, atom_id, ligand=True,
+                            crem_atom_id=None if crem_atom_ids is None else crem_atom_ids[position],
+                        )
+                for atom_id in protein_atom_ids:
+                    if atom_id not in relevant_protein_atoms:
+                        relevant_protein_atoms[atom_id] = _interaction_atom_record(
+                            protein_mol, atom_id, ligand=False,
+                        )
                 records.append({
                     "ligand_residue": str(ligand_residue), "protein_residue": str(protein_residue),
                     "interaction": interaction, "metadata": _jsonable(occurrence),
-                    "crem_atom_ids": [mapped_atoms.get(int(i)) for i in
-                                      occurrence.get("parent_indices", {}).get("ligand", [])]
-                                     if mapping["status"] in {"exact", "symmetry_equivalent"} and
-                                     "ligand" in occurrence.get("parent_indices", {}) else None,
+                    "ligand_pose_atom_ids": ligand_atom_ids,
+                    "protein_atom_ids": protein_atom_ids,
+                    "crem_atom_ids": crem_atom_ids,
                 })
     provenance = dependency_provenance(("prolif",))["prolif"]
-    return {"mol_id": mol_id, "prolif_version": importlib.metadata.version("prolif"),
-            "prolif_provenance": provenance, "crem_atom_mapping": mapping, "interactions": records}
+    return {
+        "mol_id": mol_id, "smiles": row["smi"],
+        "prolif_version": importlib.metadata.version("prolif"),
+        "prolif_provenance": provenance, "crem_atom_mapping": mapping,
+        "relevant_ligand_atoms": [relevant_ligand_atoms[key]
+                                  for key in sorted(relevant_ligand_atoms)],
+        "relevant_protein_atoms": [relevant_protein_atoms[key]
+                                   for key in sorted(relevant_protein_atoms)],
+        "interactions": records,
+    }
+
+
+def compact_interaction_result(result: dict) -> tuple[dict, dict]:
+    """Split a ProLIF calculation into a compact summary and stable raw archive."""
+    occurrences = sorted(
+        result["interactions"],
+        key=lambda item: (
+            item["protein_residue"], item["interaction"], item["ligand_residue"],
+            json.dumps(item, sort_keys=True, separators=(",", ":")),
+        ),
+    )
+    type_counts = Counter(item["interaction"] for item in occurrences)
+    residues = {item["protein_residue"] for item in occurrences}
+    mapping = result["crem_atom_mapping"]
+    summary = {
+        "mol_id": result["mol_id"],
+        "mapping_status": mapping["status"],
+        "mapped_heavy_atom_count": len(mapping["atoms"]),
+        "total_occurrence_count": len(occurrences),
+        "unique_interacting_residue_count": len(residues),
+        "counts_by_interaction_type": {
+            name: type_counts[name] for name in sorted(type_counts)
+        },
+        "prolif_version": result["prolif_version"],
+        "prolif_provenance": result["prolif_provenance"],
+    }
+    archive = {
+        "schema_version": 2,
+        "mol_id": result["mol_id"],
+        "smiles": result["smiles"],
+        "prolif_version": result["prolif_version"],
+        "prolif_provenance": result["prolif_provenance"],
+        "crem_atom_mapping": mapping,
+        "mapping_sha256": hashlib.sha256(json.dumps(
+            mapping, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode()).hexdigest(),
+        "relevant_ligand_atoms": result["relevant_ligand_atoms"],
+        "relevant_protein_atoms": result["relevant_protein_atoms"],
+        "occurrences": occurrences,
+    }
+    return summary, archive

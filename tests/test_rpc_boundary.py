@@ -323,6 +323,7 @@ def test_isolated_interactions_prefer_hash_validated_archived_protein_h(tmp_path
         service, "analyze_interactions", {"mol_id": "mol-1"}, isolated=True
     ) == {"ok": True}
     assert captured["receptor"] == protein_h
+    assert captured["receptor_logical_name"] == "protein_h.pdb"
 
     protein_h.write_text("ATOM changed\n")
     with pytest.raises(ConfigurationError, match="differs from initialization"):
@@ -359,6 +360,22 @@ def test_isolated_interactions_fall_back_to_archived_receptor(tmp_path, run_db):
 
     dispatch_tool(service, "analyze_interactions", {"mol_id": "mol-1"}, isolated=True)
     assert captured["receptor"] == receptor
+    assert captured["receptor_logical_name"] == "receptor"
+
+
+def test_interaction_details_dispatches_as_read_only():
+    captured = {}
+    service = SimpleNamespace(
+        get_interaction_details=lambda **kwargs: captured.update(kwargs) or {"records": []},
+    )
+    params = {
+        "analysis_id": 7, "view": "occurrences", "protein_residue": "HIS295.A",
+        "interaction": "HBAcceptor", "limit": 10,
+    }
+    assert dispatch_tool(service, "get_interaction_details", params, isolated=True) == {
+        "records": [],
+    }
+    assert captured == params
 
 
 def test_isolated_pose_tools_use_archived_protein_h(tmp_path, run_db, monkeypatch):

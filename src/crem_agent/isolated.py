@@ -54,6 +54,7 @@ _PROGRESS_TASKS = {
     "reject_candidate_token": "reject candidate",
     "dock_pending": "dock candidate batch",
     "analyze_interactions": "analyze interactions",
+    "get_interaction_details": "inspect interaction details",
     "record_custom_analysis": "record analysis",
     "finish_iteration": "finish iteration",
     "record_agent_state": "finish iteration",
