@@ -134,13 +134,17 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "hypothesis-driven set of `link` or\n  ordered multi-step CReM paths" in contract
     assert "This is optional rather than a default" in contract
     assert "short multi-step CReM path when a promising intermediate needs\n  successive" in contract
-    assert "do not add steps merely to\n  increase molecular complexity" in contract
+    assert "intermediate must remain a chemically valid single-component molecule" in contract
+    assert "only the concrete endpoint\n  selected for docking must pass" in contract
+    assert "do not add steps merely to increase molecular complexity" in contract
     assert "may optionally build a QSAR, pharmacophore, similarity, clustering" in contract
     assert "features, parameters, validation, applicability limits, uncertainty" in contract
     assert "early, sparse, or highly correlated data may be inadequate" in contract
     assert "Keep evidence gathering bounded and decision-directed" in contract
     assert "do not routinely print complete fragment tables" in contract
-    assert "Do not repeat an identical\nrequest, including its offset or cursor" in contract
+    assert "Do not repeat an identical potentially\nlarge read request" in contract
+    assert "against unchanged authoritative state" in contract
+    assert "Required `inspect_run_state` and\n`get_budget_status` checks" in contract
     assert "Retrieving a\ndifferent bounded page is allowed" in contract
     assert "Run custom scripts only in the writable workspace or analysis environment" in contract
     assert "Never use scripts to bypass typed service mutations" in contract
@@ -153,6 +157,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "provide useful matched-parent comparisons" in contract
     assert "session_rollover_required: true" in contract
     assert "call `get_current_handoff`, verify its reported hash" in contract
+    assert "Except when `finish_iteration` requires the provider-session rollover" in contract
+    assert "do not end this Codex turn while the run remains active" in contract
     assert "Docking scores are model outputs, not measured binding affinities" in contract
     assert "`best_score_before`, and `best_score_after` are raw backend" in contract
     assert "smaller is better for `minimize`" in contract

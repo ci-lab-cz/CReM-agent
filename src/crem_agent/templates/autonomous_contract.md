@@ -103,8 +103,10 @@ query or analysis, identify the decision it will inform. Use targeted filters an
 bounded limits; do not routinely print complete fragment tables, SQLite tables, pose
 files, provider histories, or large JSON results into the conversation. Analyze large
 data with scripts and artifacts in the writable workspace, then retain only the
-relevant ranked subset and concise conclusions. Do not repeat an identical
-request, including its offset or cursor, except for an idempotent retry. Retrieving a
+relevant ranked subset and concise conclusions. Do not repeat an identical potentially
+large read request against unchanged authoritative state, including its offset or
+cursor, except for an idempotent retry. Required `inspect_run_state` and
+`get_budget_status` checks after authoritative changes are allowed. Retrieving a
 different bounded page is allowed when it informs a stated decision.
 
 Run custom scripts only in the writable workspace or analysis environment and write
@@ -196,8 +198,10 @@ Target-informed seed and fragment selection:
   successive, evidence-backed modifications to test a coherent binding hypothesis.
   Each step operates on the exact selected product of its preceding step: choose atom
   IDs and compatible rows for that intermediate, not for the original parent. Each
-  step must be chemically and scientifically justified; do not add steps merely to
-  increase molecular complexity.
+  intermediate must remain a chemically valid single-component molecule, but it may
+  exceed the configured final physicochemical limits; only the concrete endpoint
+  selected for docking must pass those hard limits. Each step must be chemically and
+  scientifically justified; do not add steps merely to increase molecular complexity.
 - When sufficient target, pose, and docking evidence makes an additional analysis
   useful, you may optionally build a QSAR, pharmacophore, similarity, clustering, or
   other specialised analysis/model in the writable analysis environment. Use it to
@@ -257,7 +261,8 @@ If `get_top100_status` is not evaluable because fewer than `top_n` generated mol
 exist, treat its diversity fields as interim diagnostics, not as evidence that the
 search is impossible.
 
-Do not end this {{AGENT_NAME}} turn while the run remains active. Treat the configured
+Except when `finish_iteration` requires the provider-session rollover described above,
+do not end this {{AGENT_NAME}} turn while the run remains active. Treat the configured
 `max_successful_dockings` as the requested completion target, not merely a ceiling:
 ordinary diminishing returns, a current best score, or a well-characterized local
 series do not justify `AGENT_STOP` while `remaining` is positive. Continue exploring
