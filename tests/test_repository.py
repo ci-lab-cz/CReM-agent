@@ -10,6 +10,8 @@ from crem_agent.errors import (
 )
 from crem_agent.repository import optimization_score, score_direction
 from crem_agent.schema import connect
+from crem_agent.service import AgentService
+from crem_agent.tool_api import dispatch_tool
 from conftest import add_candidate, add_seed, issue_candidate_token
 
 
@@ -256,6 +258,33 @@ def test_raw_score_is_never_normalized_in_db(repo):
     add_seed(repo); repo.start_iteration(); mid = add_candidate(repo, 1, "CCCO")
     repo.set_docking_result(mid, {"docking_score": -7.25, "mol_block": "pose"})
     assert repo.molecule(mid)["molecule"]["docking_score"] == -7.25
+
+
+def test_typed_molecule_summaries_exclude_structure_blocks(repo):
+    add_seed(repo)
+    repo.start_iteration()
+    mid = add_candidate(repo, 1, "CCCO")
+    repo.set_docking_result(mid, {
+        "docking_score": -7.25,
+        "mol_block": "MOL\n" * 1000,
+        "raw_block": "PDBQT\n" * 1000,
+    })
+
+    full = repo.molecule(mid)["molecule"]
+    inspected = repo.molecule_summary(mid)["molecule"]
+    listed = repo.best_molecules(1, generated_only=True)[0]
+    response = dispatch_tool(AgentService(repo.path), "inspect_molecule", {"mol_id": mid})
+    dispatched = response["molecule"]
+
+    assert full["mol_block"] and full["raw_block"]
+    for item in (inspected, listed, dispatched):
+        assert item["raw_pose_available"] is True
+        assert item["mol_block_available"] is True
+        assert not {"raw_block", "mol_block", "source_mol_block", "source_mol_block_input",
+                    "source_mol_block_protonated", "smi_protonated"}.intersection(item)
+    assert response["action"]["operation_summary"] == "grow"
+    assert "transformation_path_json" not in response["action"]
+    assert "transient_smiles_json" not in response["action"]
 
 
 def test_persisted_direction_controls_ranking(repo):

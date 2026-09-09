@@ -414,7 +414,7 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
     if tool in {"list_successful_molecules", "list_best_molecules"}:
         return service.repo.best_molecules(**p)
     if tool == "inspect_molecule":
-        return service.repo.molecule(**p)
+        return service.repo.molecule_summary(**p)
     if tool == "inspect_pose":
         protein, logical_name = _pose_analysis_protein(service, isolated=isolated)
         return inspect_pose(

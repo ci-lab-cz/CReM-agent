@@ -35,6 +35,20 @@ REJECTION_REASONS = (
 )
 
 
+_MOLECULE_SUMMARY_COLUMNS = """
+    id, stereo_id, smi, iteration, parent_id, parent_original_id,
+    docking_score, dock_time, time, mw, rtb, logp, tpsa, qed, scaffold,
+    fcsp3_bm, docking_status, docking_error, pose_available, pose_error,
+    CASE WHEN raw_block IS NOT NULL AND raw_block != '' THEN 1 ELSE 0 END AS raw_pose_available,
+    CASE WHEN mol_block IS NOT NULL AND mol_block != '' THEN 1 ELSE 0 END AS mol_block_available
+"""
+
+_ACTION_SUMMARY_COLUMNS = """
+    action_id, iteration_id, hypothesis_id, primary_parent_mol_id, source_mol_ids_json,
+    operation_summary, final_candidate_smiles, expected_effect, docking_outcome, score_change
+"""
+
+
 def validate_rejection_reason(reason: object) -> str:
     if not isinstance(reason, str) or reason not in REJECTION_REASONS:
         raise InvalidArgumentsError(
@@ -653,6 +667,50 @@ class RunRepository:
         ).fetchone()
         return float(row[0]) if row is not None and row[0] is not None else None
 
+    @staticmethod
+    def _molecule_summary(row: sqlite3.Row, direction: str) -> dict:
+        """Return the bounded molecule fields suitable for typed agent responses.
+
+        Full structure/pose blocks deliberately remain available to service internals and
+        explicit SQLite analysis, but must not enter ordinary provider tool context.
+        """
+        item = {
+            key: row[key]
+            for key in (
+                "id", "stereo_id", "smi", "iteration", "parent_id", "parent_original_id",
+                "docking_score", "dock_time", "time", "mw", "rtb", "logp", "tpsa", "qed",
+                "scaffold", "fcsp3_bm", "docking_status", "docking_error", "pose_available",
+                "pose_error",
+            )
+        }
+        item["optimization_score"] = (
+            None if item["docking_score"] is None
+            else optimization_score(item["docking_score"], direction)
+        )
+        item["raw_pose_available"] = bool(row["raw_pose_available"])
+        item["mol_block_available"] = bool(row["mol_block_available"])
+        return item
+
+    @staticmethod
+    def _action_summary(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        source_mol_ids = json.loads(row["source_mol_ids_json"])
+        operations = row["operation_summary"].split(" -> ")
+        return {
+            "action_id": row["action_id"],
+            "iteration_id": row["iteration_id"],
+            "hypothesis_id": row["hypothesis_id"],
+            "primary_parent_mol_id": row["primary_parent_mol_id"],
+            "source_mol_ids": source_mol_ids,
+            "operation_summary": row["operation_summary"],
+            "transformation_step_count": len(operations),
+            "final_candidate_smiles": row["final_candidate_smiles"],
+            "expected_effect": row["expected_effect"],
+            "docking_outcome": row["docking_outcome"],
+            "score_change": row["score_change"],
+        }
+
     def best_molecules(self, limit: int = 20, generated_only: bool = False, offset: int = 0) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
             raise ConfigurationError("limit must be an integer from 1 to 500")
@@ -665,9 +723,11 @@ class RunRepository:
             where += " AND parent_id IS NOT NULL"
         with connect(self.path, readonly=True) as conn:
             rows = conn.execute(
-                f"SELECT * FROM mols WHERE {where} ORDER BY docking_score {direction},smi ASC LIMIT ? OFFSET ?", (limit, offset)
+                f"SELECT {_MOLECULE_SUMMARY_COLUMNS} FROM mols WHERE {where} "
+                f"ORDER BY docking_score {direction},smi ASC LIMIT ? OFFSET ?",
+                (limit, offset),
             )
-            return [{**dict(r), "optimization_score": optimization_score(r["docking_score"], md["docking_score_direction"])} for r in rows]
+            return [self._molecule_summary(row, md["docking_score_direction"]) for row in rows]
 
     def molecule(self, mol_id: str) -> dict:
         with connect(self.path, readonly=True) as conn:
@@ -676,6 +736,23 @@ class RunRepository:
                 raise StateError(f"unknown molecule: {mol_id}")
             action = conn.execute("SELECT * FROM agent_actions WHERE final_mol_id=?", (mol_id,)).fetchone()
             return {"molecule": dict(row), "action": _dict(action)}
+
+    def molecule_summary(self, mol_id: str) -> dict:
+        """Return a compact molecule and action view for the typed RPC surface."""
+        with connect(self.path, readonly=True) as conn:
+            row = conn.execute(
+                f"SELECT {_MOLECULE_SUMMARY_COLUMNS} FROM mols WHERE id=?", (mol_id,)
+            ).fetchone()
+            if row is None:
+                raise StateError(f"unknown molecule: {mol_id}")
+            action = conn.execute(
+                f"SELECT {_ACTION_SUMMARY_COLUMNS} FROM agent_actions WHERE final_mol_id=?", (mol_id,)
+            ).fetchone()
+            direction = self.metadata()["docking_score_direction"]
+            return {
+                "molecule": self._molecule_summary(row, direction),
+                "action": self._action_summary(action),
+            }
 
 
 def score_direction(backend: str) -> str:
