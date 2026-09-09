@@ -87,6 +87,11 @@ class IsolatedRunConfig:
         AutonomousConfig(
             run_id=self.run_id, agent=self.agent, model=self.model, effort=self.effort,
             analysis_prefix=Path(sys.prefix),
+            max_agent_turns=self.max_agent_turns,
+            max_stalled_turns=self.max_stalled_turns,
+            rollover_context_tokens=self.rollover_context_tokens,
+            rollover_provider_requests=self.rollover_provider_requests,
+            claude_tools=self.claude_tools,
         ).validate()
         if not self.model.strip():
             raise ConfigurationError("isolated-run requires an explicit model")
@@ -1130,6 +1135,17 @@ def _run_sandbox_preflight_command(command: list[str], purpose: str) -> subproce
     return completed
 
 
+def _validate_claude_cli_capabilities(help_output: str, tool_surface: str) -> None:
+    required = {"--disable-slash-commands"}
+    if tool_surface != "default":
+        required.add("--tools")
+    missing = sorted(option for option in required if option not in help_output)
+    if missing:
+        raise ConfigurationError(
+            f"isolated Claude CLI lacks required options: {', '.join(missing)}"
+        )
+
+
 def preflight_isolated_provider(config: IsolatedRunConfig, sandbox: Path,
                                 provider_home: Path, provider_runtime: ProviderRuntime,
                                 bwrap: Path) -> None:
@@ -1190,6 +1206,14 @@ for path in sys.argv[1:]:
             build_bwrap_command(*base, child=[provider_command, "--version"]),
             f"{config.agent}-runtime",
         )
+        if config.agent == "claude":
+            help_result = _run_sandbox_preflight_command(
+                build_bwrap_command(*base, child=[provider_command, "--help"]),
+                "claude-capabilities",
+            )
+            _validate_claude_cli_capabilities(
+                help_result.stdout or "", config.claude_tools
+            )
         auth = _run_sandbox_preflight_command(
             build_bwrap_command(
                 *base, child=subscription_status_command(config.agent, provider_command)

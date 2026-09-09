@@ -24,6 +24,7 @@ from crem_agent.isolated import (
     _report_service_progress,
     _run_child,
     _terminate_process_group,
+    _validate_claude_cli_capabilities,
     discover_provider_runtime,
     preflight_isolated_provider,
     _verify_analysis_inputs,
@@ -337,6 +338,57 @@ def test_provider_preflight_uses_production_mount_builder(tmp_path, monkeypatch)
     assert all(call[0][6] is runtime for call in calls)
 
 
+def test_claude_preflight_checks_required_cli_options(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="claude")
+    sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
+    for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    provider_home = sandbox / "provider-home" / "claude"
+    provider_home.mkdir(parents=True)
+    runtime = ProviderRuntime(
+        tmp_path / "claude", "/workspace/tool/provider/claude",
+        "/workspace/tool/provider/claude", "native-executable",
+    )
+
+    monkeypatch.setattr(
+        "crem_agent.isolated.build_bwrap_command",
+        lambda *_args, child=None, **_kwargs: child or ["production"],
+    )
+
+    def fake_run(command, **_kwargs):
+        if "--help" in command:
+            output = "--tools <tools>\n--disable-slash-commands\n"
+        elif "status" in command:
+            output = json.dumps({
+                "loggedIn": True, "authMethod": "claude.ai",
+                "apiProvider": "firstParty", "subscriptionType": "pro",
+            })
+        else:
+            output = ""
+        return SimpleNamespace(returncode=0, stdout=output)
+
+    monkeypatch.setattr("crem_agent.isolated.subprocess.run", fake_run)
+    preflight_isolated_provider(
+        config, sandbox, provider_home, runtime, Path("/usr/bin/bwrap")
+    )
+
+
+def test_claude_capability_preflight_fails_closed_on_older_cli():
+    with pytest.raises(ConfigurationError, match="--disable-slash-commands, --tools"):
+        _validate_claude_cli_capabilities("unrelated help", "Bash,Read,Write")
+
+
+@pytest.mark.parametrize("changes", [
+    {"claude_tools": "lóls"},
+    {"rollover_context_tokens": -1},
+    {"rollover_provider_requests": -1},
+])
+def test_isolated_config_validates_child_runner_controls(tmp_path, changes):
+    config = replace(_isolated_config(tmp_path, agent="claude"), **changes)
+    with pytest.raises(ConfigurationError):
+        config.validate()
+
+
 def test_child_streams_events_and_extracts_pretty_cli_envelope(tmp_path, capsys):
     command = [
         "/bin/sh", "-c",
@@ -624,7 +676,9 @@ def test_runner_managed_tools_require_management_capability(tmp_path, monkeypatc
         },
     })
     assert mutation["tool"] == "record_custom_analysis"
-    assert authorized == [("s" * 43, {"allow_latest_retired": False})]
+    assert authorized == [("s" * 43, {
+        "allow_latest_retired": False, "allow_checkpointed": False,
+    })]
 
 
 def test_human_progress_reports_task_and_authoritative_counts(capsys):
@@ -917,3 +971,36 @@ def test_real_bwrap_keeps_exact_inputs_readonly_and_hides_parent(tmp_path):
     assert completed.returncode == 0, completed.stderr
     assert (work / "copy").read_text().endswith("x\n")
     assert source.read_text() == "scientific input"
+
+
+def test_sandbox_child_receives_the_trimmed_claude_tool_surface(tmp_path):
+    """The in-sandbox `crem-agent run` must carry the pinned built-in tool surface."""
+    config = replace(_isolated_config(tmp_path, agent="claude"), claude_tools="Bash,Read")
+    sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
+    for name in ("work", "tmp", "analysis-env", "tool-bin"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    snapshot = sandbox / "state" / "run.sqlite3"
+    snapshot.parent.mkdir()
+    snapshot.touch()
+    inputs = tmp_path / "persistent" / "service-runs" / "target-r0" / "inputs"
+    inputs.mkdir(parents=True)
+    socket_dir = sandbox / "service-host"
+    socket_dir.mkdir()
+    provider_home = sandbox / "provider-home" / "claude"
+    provider_home.mkdir(parents=True)
+    provider = tmp_path / "claude"
+    provider.write_bytes(b"\x7fELFbinary")
+    provider_runtime = discover_provider_runtime("claude", provider)
+
+    command = build_bwrap_command(
+        config, sandbox, socket_dir / "agent.sock", snapshot, inputs,
+        provider_home, provider_runtime, Path("/usr/bin/bwrap"),
+    )
+    assert command[command.index("--claude-tools") + 1] == "Bash,Read"
+    # It is an argument to the sandboxed crem-agent run child, not to bwrap itself.
+    assert command.index("--claude-tools") > command.index("--")
+
+
+def test_sandbox_child_defaults_to_the_trimmed_tool_surface(tmp_path):
+    config = _isolated_config(tmp_path, agent="claude")
+    assert config.claude_tools == "Bash,Read,Write"

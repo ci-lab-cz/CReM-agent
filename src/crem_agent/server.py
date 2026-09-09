@@ -208,7 +208,11 @@ class AgentRPCServer:
             if (self.management_token is not None and mutates
                     and tool not in RUNNER_MANAGED_TOOLS):
                 service.authorize_agent_session(
-                    supplied_session_token, allow_latest_retired=(tool == "stop_run")
+                    supplied_session_token,
+                    allow_latest_retired=(tool == "stop_run"),
+                    allow_checkpointed=(tool in {
+                        "record_open_iteration_checkpoint", "stop_run",
+                    }),
                 )
             self._notify_progress("started", run_id, tool, params, service)
             try:

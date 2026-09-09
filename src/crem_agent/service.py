@@ -817,12 +817,22 @@ class AgentService:
                                        component="docking_protocol")
 
     def register_provider_session(self, session_id: str, provider: str, model: str,
-                                  session_token: str | None = None) -> dict:
+                                  session_token: str | None = None,
+                                  tool_surface: str | None = None) -> dict:
         """Persist the provider session before it can perform authoritative work."""
         if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
             raise ConfigurationError("provider session ID is invalid")
         if (provider, model) != (self.metadata["agent_provider"], self.metadata["agent_model"]):
             raise ConfigurationError("provider session does not match immutable run metadata")
+        if provider == "claude" and tool_surface is None:
+            # Compatibility for direct callers predating explicit surface pinning.
+            tool_surface = "default"
+        if provider == "claude":
+            if (not isinstance(tool_surface, str) or not tool_surface
+                    or len(tool_surface) > 1024):
+                raise ConfigurationError("Claude provider session tool surface is invalid")
+        elif tool_surface is not None:
+            raise ConfigurationError("tool_surface is only valid for Claude provider sessions")
         if session_token is not None and (
             not isinstance(session_token, str) or len(session_token) < 32
         ):
@@ -840,6 +850,8 @@ class AgentService:
             if existing is not None:
                 if existing["provider"] != provider or existing["model"] != model:
                     raise StateError("provider session identity conflicts with persistent history")
+                if existing["tool_surface"] != tool_surface:
+                    raise StateError("provider session tool surface conflicts with persistent history")
                 if existing["status"] != "ACTIVE":
                     raise SessionRolloverRequiredError("provider session is already retired")
                 if token_sha256 is not None:
@@ -899,19 +911,22 @@ class AgentService:
             now = utcnow()
             conn.execute(
                 """INSERT INTO agent_provider_sessions(
-                   session_id,provider,model,session_token_sha256,status,started_at,start_iteration)
-                   VALUES (?,?,?,?,'ACTIVE',?,?)""",
-                (session_id, provider, model, token_sha256, now, start_iteration),
+                   session_id,provider,model,tool_surface,session_token_sha256,status,
+                   started_at,start_iteration)
+                   VALUES (?,?,?,?,?,'ACTIVE',?,?)""",
+                (session_id, provider, model, tool_surface, token_sha256, now, start_iteration),
             )
             conn.commit()
         return {
             "session_id": session_id, "provider": provider, "model": model,
+            "tool_surface": tool_surface,
             "status": "ACTIVE", "started_at": now, "start_iteration": start_iteration,
             "already_registered": False,
         }
 
     def authorize_agent_session(self, session_token: str | None, *,
-                                allow_latest_retired: bool = False) -> str:
+                                allow_latest_retired: bool = False,
+                                allow_checkpointed: bool = False) -> str:
         """Authorize one scientific mutation against the active provider generation."""
         if not isinstance(session_token, str) or len(session_token) < 32:
             raise AgentSessionAuthenticationError("agent session authentication is required")
@@ -923,12 +938,24 @@ class AgentService:
             if active is not None:
                 if (active["session_token_sha256"] is not None
                         and hmac.compare_digest(active["session_token_sha256"], digest)):
+                    if not allow_checkpointed and conn.execute(
+                        """SELECT 1 FROM agent_session_checkpoints c
+                           JOIN agent_iterations i ON i.iteration_id=c.iteration_id
+                           WHERE c.session_id=?
+                             AND i.status NOT IN ('COMPLETE','FAILED','ABORTED')
+                           LIMIT 1""",
+                        (active["session_id"],),
+                    ).fetchone() is not None:
+                        raise SessionRolloverRequiredError(
+                            "the active session has checkpointed and may no longer mutate"
+                        )
                     return active["session_id"]
                 raise AgentSessionAuthenticationError("agent session authentication is invalid")
             if allow_latest_retired:
                 retired = conn.execute(
                     """SELECT session_id,session_token_sha256 FROM agent_provider_sessions
-                       WHERE status='RETIRED' ORDER BY retired_at DESC LIMIT 1"""
+                       WHERE status='RETIRED'
+                       ORDER BY retired_at DESC, rowid DESC LIMIT 1"""
                 ).fetchone()
                 if (retired is not None and retired["session_token_sha256"] is not None
                         and hmac.compare_digest(retired["session_token_sha256"], digest)):
@@ -1475,7 +1502,8 @@ class AgentService:
         args.append(limit + 1)
         with connect(self.db_path, readonly=True) as conn:
             rows = [dict(row) for row in conn.execute(
-                f"""SELECT s.session_id,s.provider,s.model,s.status,s.started_at,s.retired_at,
+                f"""SELECT s.session_id,s.provider,s.model,s.tool_surface,s.status,
+                           s.started_at,s.retired_at,
                            s.retirement_reason,s.start_iteration,s.end_iteration,
                            COUNT(h.history_event_id) AS archived_events,
                            COALESCE(SUM(h.uncompressed_size),0) AS uncompressed_bytes,
@@ -1783,7 +1811,7 @@ class AgentService:
                 "SELECT manifest_sha256 FROM run_docking_protocol WHERE id=1"
             ).fetchone()
             active_session = conn.execute(
-                """SELECT session_id,provider,model,status,started_at,start_iteration
+                """SELECT session_id,provider,model,tool_surface,status,started_at,start_iteration
                    FROM agent_provider_sessions WHERE status='ACTIVE'"""
             ).fetchone()
             rollover = conn.execute(
@@ -1794,7 +1822,7 @@ class AgentService:
             last_retired = conn.execute(
                 """SELECT session_id,retired_at,retirement_reason,end_iteration
                    FROM agent_provider_sessions WHERE status='RETIRED'
-                   ORDER BY retired_at DESC LIMIT 1"""
+                   ORDER BY retired_at DESC, rowid DESC LIMIT 1"""
             ).fetchone()
             generation_metrics = self._generation_metrics(conn)
             candidate_metrics = conn.execute(

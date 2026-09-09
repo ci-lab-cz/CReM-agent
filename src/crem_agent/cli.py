@@ -150,8 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="fail resumably after this many no-progress Codex turns")
     run.add_argument("--rollover-context-size", dest="rollover_context_tokens",
                      type=int, default=64_000,
-                     help="checkpoint and roll over once a provider request reaches this "
-                          "context size; 0 disables the context trigger")
+                     help="checkpoint and roll over after a provider invocation reports a "
+                          "request at this context size; 0 disables the context trigger")
     run.add_argument("--rollover-provider-requests", type=int, default=20,
                      help="deterministic fallback trigger when provider usage is "
                           "unreported; 0 disables the request cap")

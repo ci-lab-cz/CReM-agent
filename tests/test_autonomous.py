@@ -1151,3 +1151,189 @@ def test_manifest_hides_the_finish_iteration_alias(tmp_path, monkeypatch):
     assert "finish_iteration" in manifest["tools"]
     # The service still accepts the alias for compatibility.
     assert "record_agent_state" in ALLOWED_TOOLS
+
+
+# --- built-in Claude tool-surface trimming (#3) ---------------------------
+
+def test_claude_command_defaults_to_a_trimmed_tool_surface(tmp_path, monkeypatch):
+    prefix, claude, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", agent="claude", model="sonnet", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, claude_executable=claude,
+    ))
+    command = runner._command({"model": "sonnet", "session_id": None})
+    assert command[command.index("--tools") + 1] == "Bash,Read,Write"
+    assert "--disable-slash-commands" in command
+
+
+def test_claude_tools_default_value_restores_the_full_built_in_set(tmp_path, monkeypatch):
+    prefix, claude, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", agent="claude", model="sonnet", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, claude_executable=claude, claude_tools="default",
+    ))
+    command = runner._command({"model": "sonnet", "session_id": None})
+    assert "--tools" not in command
+    # --disable-slash-commands is unconditional: it only removes Skill/plugin
+    # orchestration, which this contract never asks the agent to use.
+    assert "--disable-slash-commands" in command
+
+
+def test_codex_command_is_unaffected_by_claude_tools(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", agent="codex", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+    command = runner._command({"model": "gpt-test", "session_id": None})
+    assert "--tools" not in command
+    assert "--disable-slash-commands" not in command
+
+
+@pytest.mark.parametrize("value,match", [
+    ("", "comma-separated list of tool names"),
+    ("Read,Write", "must include Bash"),
+    ("Bash, Read", "comma-separated list of tool names"),
+    ("Bash,Read!", "comma-separated list of tool names"),
+])
+def test_claude_tools_validation_rejects_unusable_or_malformed_values(tmp_path, value, match):
+    prefix, _codex, _client = _environment(tmp_path)
+    with pytest.raises(ConfigurationError, match=match):
+        AutonomousConfig(run_id="run-1", agent="claude", claude_tools=value,
+                         analysis_prefix=prefix).validate()
+
+
+def test_claude_tools_default_sentinel_and_valid_lists_pass_validation(tmp_path):
+    prefix, _codex, _client = _environment(tmp_path)
+    AutonomousConfig(run_id="run-1", agent="claude", claude_tools="default",
+                     analysis_prefix=prefix).validate()
+    AutonomousConfig(run_id="run-1", agent="claude", claude_tools="Bash,Read,Write,Edit",
+                     analysis_prefix=prefix).validate()
+
+
+def test_claude_tools_is_pinned_across_resumes_like_effort(tmp_path):
+    """The built-in tool surface must stay fixed for one session, like the model."""
+    state_path = tmp_path / "orchestrator.json"
+    state_path.write_text(json.dumps({
+        "run_id": "run-1", "agent": "claude", "model": "sonnet", "effort": None,
+        "claude_tools": "Bash,Read,Write", "session_id": None,
+    }))
+    inherited = _load_state(state_path, AutonomousConfig(run_id="run-1", agent="claude"))
+    assert inherited["claude_tools"] == "Bash,Read,Write"
+    with pytest.raises(ConfigurationError, match="requested claude_tools differs"):
+        _load_state(state_path, AutonomousConfig(
+            run_id="run-1", agent="claude", claude_tools="Bash,Read,Write,Edit"))
+    # Requesting the exact persisted value is always an idempotent no-op.
+    _load_state(state_path, AutonomousConfig(
+        run_id="run-1", agent="claude", claude_tools="Bash,Read,Write"))
+
+
+def test_fresh_state_adopts_the_requested_claude_tools(tmp_path):
+    state_path = tmp_path / "orchestrator.json"
+    value = _load_state(state_path, AutonomousConfig(
+        run_id="run-1", agent="claude", claude_tools="Bash,Read"))
+    assert value["claude_tools"] == "Bash,Read"
+
+
+def test_claude_tools_cli_flag_reaches_isolated_run_config(tmp_path, monkeypatch):
+    """--claude-tools must thread from the CLI through to the sandboxed child argv."""
+    import crem_agent.cli as cli_module
+
+    captured = {}
+
+    def fake_run_isolated(config):
+        captured["config"] = config
+        return {"status": "terminal"}
+
+    monkeypatch.setattr(cli_module, "_run_isolated", fake_run_isolated)
+    crem_db = tmp_path / "v2.db"; crem_db.touch()
+    exit_code = cli_main([
+        "isolated-run", "--run", "run-1", "--workspace-root", str(tmp_path / "ws"),
+        "--state-root", str(tmp_path / "state"), "--crem-db", str(crem_db),
+        "--backend", "qvina", "--agent", "claude", "--model", "sonnet",
+        "--claude-tools", "Bash,Read",
+    ])
+    assert exit_code == 0
+    assert captured["config"].claude_tools == "Bash,Read"
+
+
+def test_codex_state_is_not_gated_by_the_claude_only_tool_surface(tmp_path):
+    """A Claude-only knob must never block a Codex resume."""
+    state_path = tmp_path / "orchestrator.json"
+    state_path.write_text(json.dumps({
+        "run_id": "run-1", "agent": "codex", "model": "gpt-test", "effort": None,
+        "claude_tools": "Bash,Read,Write", "session_id": None,
+    }))
+    # Changing it under Codex is irrelevant, so it must not raise.
+    _load_state(state_path, AutonomousConfig(
+        run_id="run-1", agent="codex", claude_tools="default"))
+    # Fresh Codex state does not carry the field at all.
+    fresh = _load_state(tmp_path / "absent.json", AutonomousConfig(run_id="run-1", agent="codex"))
+    assert "claude_tools" not in fresh
+
+
+def test_codex_validation_ignores_the_claude_only_tool_surface(tmp_path):
+    prefix, _codex, _client = _environment(tmp_path)
+    AutonomousConfig(
+        run_id="run-1", agent="codex", claude_tools="not a Claude tool list",
+        analysis_prefix=prefix,
+    ).validate()
+
+
+def test_legacy_active_claude_session_cannot_silently_adopt_trimmed_tools(tmp_path):
+    state_path = tmp_path / "orchestrator.json"
+    state_path.write_text(json.dumps({
+        "run_id": "run-1", "agent": "claude", "model": "sonnet", "effort": None,
+        "session_id": "0199aabb-1234-5678-9abc-0123456789ab",
+    }))
+    with pytest.raises(ConfigurationError, match="requested claude_tools differs"):
+        _load_state(state_path, AutonomousConfig(run_id="run-1", agent="claude"))
+    resumed = _load_state(state_path, AutonomousConfig(
+        run_id="run-1", agent="claude", claude_tools="default"))
+    assert resumed["claude_tools"] == "default"
+
+
+def test_authoritative_claude_tool_surface_is_checked_before_session_recovery(
+    tmp_path, monkeypatch,
+):
+    prefix, claude, client = _environment(tmp_path)
+    monkeypatch.setattr(
+        "crem_agent.autonomous.shutil.which",
+        lambda name: str(client) if name == "crem-agent" else None,
+    )
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", agent="claude", model="sonnet",
+        workspace=tmp_path / "workspace", analysis_prefix=prefix,
+        claude_executable=claude, claude_tools="Bash,Read,Write",
+    ))
+    session_id = "0199aabb-1234-5678-9abc-0123456789ab"
+    state = {"session_id": None}
+
+    with pytest.raises(ConfigurationError, match="authoritative provider session"):
+        runner._synchronize_provider_session(state, {
+            "active_provider_session": {
+                "session_id": session_id, "tool_surface": "default",
+            },
+        }, "sonnet")
+
+    assert runner._synchronize_provider_session(state, {
+        "active_provider_session": {
+            "session_id": session_id, "tool_surface": "Bash,Read,Write",
+        },
+    }, "sonnet") is True
+    assert state["session_id"] == session_id
+    assert state["claude_tools"] == "Bash,Read,Write"
+
+
+def test_contract_tells_the_agent_how_to_recover_backgrounded_output(tmp_path):
+    """The trimmed tool surface has no Monitor/TaskOutput, so redirection is required."""
+    contract = _flat(_contract("run-1", "crem-agent call --run run-1", tmp_path))
+    assert "Redirect any command that may outlast one tool call to a workspace file" in contract
+    assert "re-invoked automatically when it exits" in contract
+    assert "instead of polling" in contract

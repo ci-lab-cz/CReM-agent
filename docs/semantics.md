@@ -105,6 +105,20 @@ the agent cannot relax them, and they hold identically in isolated and same-user
 - Read-only inspection remains available after stopping. Custom analysis is stored with
   `analysis_scope='POSTHOC'` and cannot change the final run record.
 
+## Immutable-input drift
+
+A frozen run input, docking protocol, or archived dependency that changes under a live
+run is reported as `IMMUTABLE_PROTOCOL_DRIFT`, with `retryable: false`, the affected
+`component`, and a logged `incident_id`. It is an operator-side integrity failure the
+agent is forbidden to repair, so it is deliberately distinguishable from an ordinary
+recoverable `ConfigurationError`: the contract tells the agent to stop the run with
+`ERROR` and quote the incident ID rather than investigate or retry. The category
+survives the RPC envelope with its incident ID intact.
+
+The docking protocol reuses the `tool_source_sha256` recorded in its own frozen
+manifest rather than re-reading the source tree, so editing the development checkout
+during a run cannot invalidate an in-flight docking batch.
+
 ## Migrations and restart
 
 `schema_migrations` records the schema created during initialization. Ordinary resume

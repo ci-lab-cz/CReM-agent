@@ -19,7 +19,9 @@ notes, and unknown fields are rejected. Do not print the complete manifest: extr
 the entries the current decision needs with a bounded Python or JSON query.
 
 Execute independent tool calls separately; do not join them with `&&`, because one failed
-proposal must not block the rest. Treat `ChemistryError`, an incompatible fragment/site,
+proposal must not block the rest. Redirect any command that may outlast one tool call to a
+workspace file and run it in the background: you are re-invoked automatically when it
+exits, so read that file then instead of polling for completion. Treat `ChemistryError`, an incompatible fragment/site,
 an empty query page, and `QUERY_TOO_BROAD` as normal search feedback: refine the request
 or choose another parent/site/operation. None consume docking budget and none are
 terminal.

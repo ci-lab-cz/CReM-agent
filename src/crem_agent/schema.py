@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -347,6 +347,7 @@ def _create_base(conn: sqlite3.Connection) -> None:
             session_id TEXT PRIMARY KEY,
             provider TEXT NOT NULL CHECK (provider IN ('codex','claude')),
             model TEXT NOT NULL,
+            tool_surface TEXT,
             session_token_sha256 TEXT,
             status TEXT NOT NULL CHECK (status IN ('ACTIVE','RETIRED','TERMINAL')),
             started_at TEXT NOT NULL,
@@ -542,6 +543,8 @@ def migrate(path: Path | str, now: str) -> None:
         provider_session_columns = _columns(conn, "agent_provider_sessions")
         if "session_token_sha256" not in provider_session_columns:
             conn.execute("ALTER TABLE agent_provider_sessions ADD COLUMN session_token_sha256 TEXT")
+        if "tool_surface" not in provider_session_columns:
+            conn.execute("ALTER TABLE agent_provider_sessions ADD COLUMN tool_surface TEXT")
         iteration_columns = _columns(conn, "agent_iterations")
         if "number_transformation_steps" not in iteration_columns:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_transformation_steps INTEGER NOT NULL DEFAULT 0")

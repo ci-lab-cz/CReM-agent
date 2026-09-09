@@ -78,6 +78,28 @@ def test_provider_session_capability_rotates_and_invalidates_retired_process(
     assert token_b not in json.dumps(service.inspect_run_state())
 
 
+def test_claude_tool_surface_is_authoritative_for_an_active_session(run_db):
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE run_metadata SET agent_provider='claude',agent_model='sonnet'"
+        )
+    service = AgentService(run_db)
+    registered = service.register_provider_session(
+        SESSION_1, "claude", "sonnet", "a" * 43, "Bash,Read,Write"
+    )
+    assert registered["tool_surface"] == "Bash,Read,Write"
+    assert service.inspect_run_state()["active_provider_session"]["tool_surface"] == (
+        "Bash,Read,Write"
+    )
+    assert service.list_provider_sessions()["sessions"][0]["tool_surface"] == (
+        "Bash,Read,Write"
+    )
+    with pytest.raises(StateError, match="tool surface conflicts"):
+        service.register_provider_session(
+            SESSION_1, "claude", "sonnet", "b" * 43, "default"
+        )
+
+
 def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, repo):
     iteration = repo.start_iteration()["iteration_id"]
     service = AgentService(run_db)

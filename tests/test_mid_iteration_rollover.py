@@ -1,4 +1,5 @@
 """Mid-iteration context rollover and terminal immutable-protocol drift."""
+import hashlib
 import json
 
 import pytest
@@ -177,6 +178,46 @@ def test_checkpoint_then_retire_then_fresh_session_continues_same_iteration(run_
             "SELECT status FROM agent_iterations WHERE iteration_id=?", (iteration,)
         ).fetchone()[0] in ("STARTED", "GENERATING")
     assert service.get_current_handoff()["open_iteration"] == iteration
+
+
+def test_checkpoint_seals_session_mutations_until_runner_retires_it(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    token = "a" * 43
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE agent_provider_sessions SET session_token_sha256=? WHERE session_id=?",
+            (hashlib.sha256(token.encode()).hexdigest(), SESSION),
+        )
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+
+    with pytest.raises(StateError, match="checkpointed"):
+        service.authorize_agent_session(token)
+    # The runner may repeat the checkpoint or stop the run before retirement.
+    assert service.authorize_agent_session(token, allow_checkpointed=True) == SESSION
+
+
+def test_latest_retired_checkpoint_session_is_deterministic_with_equal_timestamps(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    token_a, token_b = "a" * 43, "b" * 43
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE agent_provider_sessions SET session_token_sha256=? WHERE session_id=?",
+            (hashlib.sha256(token_a.encode()).hexdigest(), SESSION),
+        )
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+    service.retire_provider_session(SESSION, reason="CONTEXT_THRESHOLD")
+    second = "session-checkpoint-0002"
+    service.register_provider_session(second, "codex", "gpt-test", token_b)
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="TURN_THRESHOLD", state=_state())
+    service.retire_provider_session(second, reason="TURN_THRESHOLD")
+
+    assert service.inspect_run_state()["last_retired_session"]["session_id"] == second
+    assert service.authorize_agent_session(
+        token_b, allow_latest_retired=True, allow_checkpointed=True,
+    ) == second
 
 
 def test_corrupt_checkpoint_blocks_fresh_session_registration(run_db, repo):

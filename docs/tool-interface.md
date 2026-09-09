@@ -39,6 +39,11 @@ required and optional fields plus operational notes. Unknown fields are rejected
   `get_budget_status`, `get_top100_status`
 - **optional analysis**: `inspect_target`, `analyze_interactions`,
   `get_interaction_details`, `record_custom_analysis`
+- **session continuity**: `record_open_iteration_checkpoint` persists a bounded
+  continuation for an iteration that is still open, when the runner asks for one because
+  a context or request threshold was reached. The retiring session keeps its authority
+  until the checkpoint is stored. `get_current_handoff` returns the newest continuation
+  of either kind and reports its `kind`.
 - **environment audit**: `record_service_environment_snapshot` records the pinned
   deterministic service; the compatibility alias `record_environment_snapshot` has the
   same service-only meaning. `record_analysis_environment` records agent-submitted
@@ -47,6 +52,9 @@ required and optional fields plus operational notes. Unknown fields are rejected
 `record_agent_state` remains accepted as a compatibility alias of `finish_iteration`, but
 is deliberately absent from the generated manifest so that only one tool is offered for
 finalizing an iteration.
+
+`retire_provider_session` is runner-managed and never advertised to the model: only the
+runner may end a session's mutation authority, and only after its checkpoint is stored.
 
 `import_artifact` and `export_readonly_snapshot` are RPC-boundary operations owned by the
 service process. They appear in the manifest only for socket-based runs, and

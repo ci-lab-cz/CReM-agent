@@ -165,7 +165,8 @@ On the first invocation the launcher:
 7. allows the agent to use only typed RPC calls for authoritative mutations;
 8. checks authoritative state when the agent completes a turn;
 9. atomically creates a bounded authoritative handoff and retires the provider session
-   at configured completed-iteration boundaries;
+   at configured completed-iteration boundaries, or checkpoints and retires it
+   mid-iteration once a context/request threshold is reached;
 10. starts a fresh session from that handoff, or resumes the same active thread when no
     rollover is due;
 11. returns the deterministic final summary only after `stop_run` is recorded.
@@ -214,6 +215,73 @@ session. The new session receives a short instruction to read the contract, insp
 run, retrieve the current handoff, and verify its hash. Use
 `--session-rollover-every N` for a wider boundary or `--no-session-rollover` to disable
 rollover. No rollover is created once the successful-docking budget is exhausted.
+
+### Mid-iteration rollover
+
+Completed-iteration rollover only helps if iterations complete. The runner therefore
+also checks context and request counts whenever a provider invocation returns while an
+iteration remains open.
+
+Two additional triggers therefore apply while an iteration is open:
+
+```text
+observed_context_tokens   >= --rollover-context-size        (default 64000)
+provider_requests         >= --rollover-provider-requests   (default 20)
+```
+
+The context trigger is primary because it measures the actual cost; it reads the
+**current request's** effective size (`input` + cache read + cache creation), never a
+cumulative total, so many small requests do not trip it. The request cap is the
+deterministic fallback for a provider that stops reporting usable usage, so it is
+counted from provider turns independently of usage reporting. Either may be disabled
+with `0`. Both understand Claude's and Codex's differing usage field names. These are
+post-invocation boundaries: one autonomous CLI invocation can overshoot either threshold
+before it returns, because terminating it mid-turn would lose conversation-only state.
+
+Retirement is never allowed to lose an open iteration:
+
+```text
+threshold reached
+  -> runner asks the session for a checkpoint   (session A keeps its authority)
+  -> record_open_iteration_checkpoint persists it
+  -> runner verifies the row, then retires A
+  -> fresh session B -> get_current_handoff -> continues the same open iteration
+```
+
+If the checkpoint turn fails or persists nothing, the runner logs and does not retire;
+independently, `retire_provider_session` refuses to retire a session whose open
+iteration has no checkpoint. The checkpoint rebuilds the open iteration's status,
+hypotheses, candidate tokens, iteration molecules, shortlist, diversity and budget from
+SQLite, and takes only `current_strategy`, `next_step_priorities`, `important_evidence`
+and `in_flight` from the retiring session, under the same 64 KiB ceiling. Checkpoints
+are append-only, so a retried attempt is distinguishable from a missing one.
+
+`get_current_handoff` returns whichever continuation is newer and reports its `kind`,
+so one prompt serves both rollover paths. A checkpoint is only offered while its
+iteration is still open; a completed iteration always supersedes its own checkpoint.
+
+### Trimmed built-in tool surface
+
+Claude's harness ships ~27 built-in tools (`Task`, `Cron*`, `DesignSync`, `Workflow`,
+`WebSearch`, …) whose definitions are a fixed per-request context cost whether or not
+they are used. `--claude-tools` selects the built-in set actually loaded; measured cold,
+the floor drops from ~27,200 to ~10,500 tokens per request.
+
+```text
+--claude-tools Bash,Read,Write   (default)
+--claude-tools default            restore Claude's full built-in set
+```
+
+Only `Bash` reaches the typed CLI, so a list omitting it is rejected. `Read` and `Write`
+back the contract's `--json-file` workspace convention. Note that `--allowed-tools` is
+**not** an alternative: it gates permission while the harness still sends every
+definition, so it saves nothing.
+
+Because the polling tools (`Monitor`, `ScheduleWakeup`, `TaskOutput`) are not loaded, a
+backgrounded command's output must be redirected to a workspace file; the harness
+re-invokes the agent when the command exits, so no polling is required. The contract
+states this. The value is pinned in `orchestrator.json` for the life of a session, like
+the model. It has no effect on Codex, whose CLI has no comparable flag.
 
 ### On-demand full provider history
 

@@ -296,9 +296,9 @@ class AutonomousConfig:
             raise ConfigurationError("rollover_context_tokens must be non-negative (0 disables)")
         if self.rollover_provider_requests < 0:
             raise ConfigurationError("rollover_provider_requests must be non-negative (0 disables)")
-        if self.claude_tools != "default":
+        if self.agent == "claude" and self.claude_tools != "default":
             names = self.claude_tools.split(",")
-            if not self.claude_tools or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", n) for n in names):
+            if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", n) for n in names):
                 raise ConfigurationError(
                     'claude_tools must be "default" or a comma-separated list of tool names'
                 )
@@ -520,9 +520,12 @@ def _authoritative_target(config: AutonomousConfig) -> dict[str, str]:
 def _load_state(path: Path, config: AutonomousConfig) -> dict:
     target = _authoritative_target(config)
     if not path.exists():
-        return {"run_id": config.run_id, "agent": config.agent, "model": config.model, "effort": config.effort,
-                "session_id": None,
-                **target, "turn_count": 0, "created_at": utcnow()}
+        fresh = {"run_id": config.run_id, "agent": config.agent, "model": config.model,
+                 "effort": config.effort, "session_id": None,
+                 **target, "turn_count": 0, "created_at": utcnow()}
+        if config.agent == "claude":
+            fresh["claude_tools"] = config.claude_tools
+        return fresh
     try:
         value = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError, TypeError) as exc:
@@ -554,13 +557,18 @@ def _load_state(path: Path, config: AutonomousConfig) -> dict:
         value["effort"] = stored_effort
     else:
         value["effort"] = config.effort
-    stored_tools = value.get("claude_tools")
-    if stored_tools is not None and stored_tools != config.claude_tools:
-        raise ConfigurationError(
-            "requested claude_tools differs from the persisted agent session; the "
-            "built-in tool surface must stay fixed for one session, like the model"
-        )
-    value["claude_tools"] = config.claude_tools
+    if config.agent == "claude":
+        stored_tools = value.get("claude_tools")
+        if stored_tools is None and session_id is not None:
+            # Sessions created before tool-surface pinning used Claude's full set.
+            # Never silently resume one with the new trimmed default.
+            stored_tools = "default"
+        if stored_tools is not None and stored_tools != config.claude_tools:
+            raise ConfigurationError(
+                "requested claude_tools differs from the persisted agent session; the "
+                "built-in tool surface must stay fixed for one session, like the model"
+            )
+        value["claude_tools"] = config.claude_tools
     return value
 
 
@@ -707,6 +715,8 @@ class AutonomousRunner:
         }
         if session_token is not None:
             params["session_token"] = session_token
+        if self.config.agent == "claude":
+            params["tool_surface"] = self.config.claude_tools
         self._tool_call("register_provider_session", params)
 
     def _archive_provider_event(
@@ -727,7 +737,13 @@ class AutonomousRunner:
         rollover = run_state.get("current_session_rollover")
         last_retired = run_state.get("last_retired_session")
         active_id = active.get("session_id") if isinstance(active, dict) else None
+        active_tools = active.get("tool_surface") if isinstance(active, dict) else None
         retired_id = rollover.get("retired_session_id") if isinstance(rollover, dict) else None
+        if (self.config.agent == "claude" and active_id is not None
+                and active_tools != self.config.claude_tools):
+            raise ConfigurationError(
+                "requested claude_tools differs from the authoritative provider session"
+            )
         # Either rollover kind retires the session; the checkpoint kind records no
         # completed-iteration rollover row, so fall back to the authoritative status.
         if retired_id is None and isinstance(last_retired, dict):
@@ -740,6 +756,8 @@ class AutonomousRunner:
             return True
         if local is None and active_id is not None:
             state["session_id"] = active_id
+            if self.config.agent == "claude":
+                state["claude_tools"] = active_tools
             state["updated_at"] = utcnow()
             return True
         if local is not None and active_id is None:

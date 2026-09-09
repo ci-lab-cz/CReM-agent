@@ -131,6 +131,26 @@ replacement, permission changes, protocol changes, and deterministic-code modifi
 > Same-user direct-library/`--local-dev` mode does not enforce the experimental trust
 > boundary and must not be used for production autonomous-agent runs.
 
+## Context cost
+
+Provider cost is dominated by context re-read per turn, not by output. Two launcher
+controls bound it, both measured against a real pilot run:
+
+```text
+--rollover-context-size 64000        checkpoint and roll the session over after an
+--rollover-provider-requests 20      invocation reaches this size, or after this many
+                                     provider requests (0 disables either trigger)
+--claude-tools Bash,Read,Write       built-in Claude tools actually loaded
+                                     ("default" restores Claude's full set)
+```
+
+Rollover applies mid-iteration as well as at completed-iteration boundaries: after a
+provider invocation returns, an open iteration can be checkpointed and handed to a fresh
+session. This bounds growth across invocations, but one autonomous provider invocation
+may exceed the threshold before returning. In the measured pilot configuration, tool
+trimming reduced the fixed per-request floor from ~27,200 to ~10,500 tokens. See
+[autonomous runner](docs/autonomous-runner.md).
+
 ## Budget and stopping
 
 `--max-successful-dockings` is a completion target as well as a hard upper bound. By
