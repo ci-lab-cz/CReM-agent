@@ -142,3 +142,15 @@ def test_migrated_legacy_run_without_protocol_fails_closed(run_db):
     service._verify_current_inputs = lambda: None
     with pytest.raises(ConfigurationError, match="predates frozen docking protocols"):
         service._verify_docking_protocol()
+
+
+def test_live_docking_does_not_rehash_the_editable_source_tree(tmp_path, monkeypatch):
+    """A running server uses its startup-verified implementation, not live files."""
+    run_db = tmp_path / "run.db"
+    initialize_run(RunConfig(
+        output_db=run_db,
+        crem_db=Path(__file__).parents[1] / "v2.db",
+    ))
+    service = AgentService(run_db)
+    monkeypatch.setattr("crem_agent.service._tool_source_hash", lambda: "0" * 64)
+    service._verify_docking_protocol()

@@ -746,6 +746,13 @@ class AgentService:
                 raise ConfigurationError("protonation container is missing or changed since initialization")
 
     def _verify_docking_protocol(self) -> None:
+        """Verify mutable docking inputs against the frozen protocol.
+
+        The RPC server validates its cached service-source fingerprint when it
+        starts serving a run.  Do not re-read the editable source tree here:
+        the running Python process has already loaded its implementation, and
+        unrelated checkout edits must not invalidate a live docking batch.
+        """
         self._verify_current_inputs()
         with connect(self.db_path, readonly=True) as conn:
             protocol = conn.execute("SELECT * FROM run_docking_protocol WHERE id=1").fetchone()
@@ -765,9 +772,16 @@ class AgentService:
         stored_hash = hashlib.sha256(stored_json.encode()).hexdigest()
         if stored_hash != protocol["manifest_sha256"]:
             raise ConfigurationError("stored docking protocol manifest hash is invalid")
+        try:
+            stored_manifest = json.loads(stored_json)
+            source_hash = stored_manifest["service"]["tool_source_sha256"]
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise ConfigurationError("stored docking protocol manifest is invalid") from exc
+        if not isinstance(source_hash, str) or not source_hash:
+            raise ConfigurationError("stored docking protocol source fingerprint is invalid")
         current = _docking_protocol_manifest(
             metadata, inputs, external, dependency_versions(_DOCKING_DEPENDENCIES),
-            _tool_source_hash(),
+            source_hash,
         )
         if canonical_json(current) != stored_json:
             raise ConfigurationError("frozen docking protocol differs from run initialization")
