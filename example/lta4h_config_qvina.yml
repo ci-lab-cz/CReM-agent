@@ -1,0 +1,9 @@
+# Run-owned LTA4H smoke-test configuration.  The launcher archives these
+# inputs into the persistent run; reference_ligand.smi is intentionally absent.
+protein: /home/sany/Workspace/Projects/articles/crem-opt/crem-pharm_targets/prepare_targets/targets_crem-pharm/LTA4H-P09960/3FUK/A/3fuk_protein.pdbqt
+protein_setup: /home/sany/Workspace/Projects/articles/crem-opt/crem-pharm_targets/prepare_targets/targets_crem-pharm/LTA4H-P09960/grid.txt
+exhaustiveness: 8
+seed: 0
+n_poses: 1
+ncpu: 10
+script_file: /home/sany/Workspace/backup/Ivanova/genmol_compare/genmol-main/scripts/exps/lead/docking/qvina02

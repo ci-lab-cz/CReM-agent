@@ -1,5 +1,19 @@
 # Claude Sonnet 70-molecule test
 
+For the supplied LTA4H target, run the self-contained launcher directly:
+
+```bash
+bash ./example/run_lta4h_claude_sonnet_70.sh
+```
+
+It creates a timestamped fresh run ID. Override `RUN_ID` to resume an existing run.
+
+Run this from a regular login shell or PBS job. The launcher deliberately uses
+`/usr/bin/bwrap` (override with `BWRAP=/path/to/bwrap`) and `isolated-run` performs
+its own user-namespace preflight. Do not run it from an embedded command environment
+that itself forbids unprivileged user namespaces; the test will fail closed before
+creating an authoritative run.
+
 This is a local (non-PBS) example using the same test budget as the recent runs:
 10 initial seeds, at most 10 dockings per iteration, and 70 successful dockings.
 The provider is Claude subscription mode with Sonnet and low effort.
@@ -8,9 +22,9 @@ The launcher creates the disposable Bubblewrap workspace and persistent service
 state itself. It does not use `sudo`, change permissions, or copy the 44 GB CReM
 database. The database is exposed to the isolated agent as a read-only bind.
 
-The supplied LTA4H target tree contains the receptor, hydrogenated protein, grid,
-and reference ligand. It does not contain the frozen QVina YAML, so provide that
-path explicitly:
+The supplied LTA4H target tree contains the receptor, hydrogenated protein, and grid.
+The reference ligand is intentionally not copied or mounted. The target tree does not
+contain the frozen QVina YAML, so provide that path explicitly:
 
 ```bash
 export DOCKING_CONFIG=/path/to/LTA4H-P09960/config_qvina.yml
