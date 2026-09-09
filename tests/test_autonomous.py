@@ -164,6 +164,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "requested completion target, not merely a ceiling" in contract
     assert "at least five chemically distinct successfully docked parents" in contract
     assert "context usage, elapsed time" in contract
+    assert "Do not print the complete manifest" in contract
+    assert "bounded Python or JSON query" in contract
 
 
 def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
@@ -196,6 +198,9 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "exactly one SMILES string" in manifest["tools"]["get_candidate_properties"]["notes"]
     assert "scope is IN_RUN or POSTHOC" in manifest["tools"]["apply_crem_operation"]["notes"]
     assert "automatically uses" in manifest["tools"]["analyze_interactions"]["notes"]
+    assert "rather than raw occurrences" in manifest["tools"]["analyze_interactions"]["notes"]
+    assert "without recalculation" in manifest["tools"]["get_interaction_details"]["notes"]
+    assert "without ranking" in manifest["tools"]["get_interaction_details"]["notes"]
     assert "without atom coordinates" in manifest["tools"]["inspect_pose"]["notes"]
     assert "capped at 100" in manifest["tools"]["get_pose_atoms"]["notes"]
     assert (

@@ -104,6 +104,8 @@ def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, 
         "completed_iteration": iteration,
         "handoff_sha256": handoff["handoff_sha256"],
     }
+    assert "handoff" not in inspected["current_handoff"]
+    assert "current_strategy" not in json.dumps(inspected)
     assert "test focused growth" not in json.dumps(inspected)
     with connect(run_db, readonly=True) as conn:
         session = conn.execute(

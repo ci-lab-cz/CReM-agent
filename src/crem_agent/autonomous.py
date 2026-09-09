@@ -182,8 +182,16 @@ _TOOL_NOTES = {
         "refer to separately imported artifacts"
     ),
     "analyze_interactions": (
-        "calculates and records a ProLIF fingerprint for mol_id; in isolated mode the service automatically uses "
-        "the immutable archived protein_h.pdb when supplied, so do not pass receptor"
+        "calculates and records a ProLIF fingerprint once, reusing an existing analysis only when its pose, raw "
+        "mapping data, receptor contents, interaction selection, and analysis runtime match; returns compact exact "
+        "interaction-type and residue counts rather than raw occurrences; in isolated mode the service automatically "
+        "uses the immutable archived protein_h.pdb when supplied, so do not pass receptor"
+    ),
+    "get_interaction_details": (
+        "retrieves stable bounded pages from a stored ProLIF analysis without recalculation; residues view groups "
+        "all residues alphabetically without ranking them, occurrences returns full raw records, and ligand_atoms "
+        "or protein_atoms returns the corresponding relevant atom table; "
+        "optional limit defaults to 25 and is capped at 100"
     ),
     "inspect_pose": (
         "returns the exact stored CReM SMILES with a compact pose summary, CReM atom-mapping status, closest "
@@ -304,7 +312,9 @@ Append a tool name and a JSON object. Use `--json` only for small, simple payloa
 nontrivial, multiline, long, or quote-sensitive payloads, write JSON under the writable
 workspace and pass `--json-file FILE`, or pipe it with `--json-file -`; do not embed
 such payloads in nested shell quoting. The exact required/optional fields are in
-`tool-manifest.json`. Unknown fields are rejected. Use unique stable `event_key` values
+`tool-manifest.json`. Do not print the complete manifest. Extract only the entries
+required for the current decision using a bounded Python or JSON query. Unknown fields
+are rejected. Use unique stable `event_key` values
 for production CReM generation attempts and reuse an event key only for an idempotent
 retry of the identical request.
 
