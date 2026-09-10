@@ -14,6 +14,34 @@ its own user-namespace preflight. Do not run it from an embedded command environ
 that itself forbids unprivileged user namespaces; the test will fail closed before
 creating an authoritative run.
 
+Successful isolated runs in this workspace used `/usr/bin/bwrap` with the same launcher
+and mount policy. The launcher does not need `sudo` or different Bubblewrap flags, but
+the invoking execution context must allow an unprivileged user namespace. A quick
+preflight check is:
+
+```bash
+unshare --user --map-root-user true
+```
+
+If this reports `Operation not permitted`, use an execution context where that check
+succeeds. Do not disable isolation or fall back to `--local-dev`; `isolated-run`
+intentionally exits before initialization in that situation. An enclosing command
+sandbox can deny namespaces even when the host itself permits them.
+
+### Running through Codex automation
+
+When Codex launches this example, use its host execution path
+(`sandbox_permissions=require_escalated`) for the launcher itself:
+
+```text
+bash ./example/run_lta4h_claude_sonnet_70.sh
+```
+
+The ordinary managed command sandbox denies `CLONE_NEWUSER`, so Bubblewrap fails before
+the run starts. Host execution is only for the outer `crem-agent isolated-run` process;
+the launched Claude process is still confined by the same Bubblewrap mount policy. This
+does not use `sudo`, alter host permissions, or weaken the agent filesystem boundary.
+
 This is a local (non-PBS) example using the same test budget as the recent runs:
 10 initial seeds, at most 10 dockings per iteration, and 70 successful dockings.
 The provider is Claude subscription mode with Sonnet and low effort.
