@@ -1,16 +1,15 @@
 # CReM Agent Tools
 
-A subscription-authenticated autonomous Codex/Claude launcher around an isolated
-deterministic scientific tool layer. **The agent is the molecular-search policy.**
+An autonomous Claude, Codex, or local-LLM launcher around an isolated deterministic
+scientific tool layer. **The agent is the molecular-search policy.**
 Deterministic code never chooses parents, sites, operations, fragments, ranking methods,
 or exploration/exploitation strategy; it owns validation, chemistry, docking, provenance,
 and data integrity.
 
-The agent runs through the user's interactive Codex/Claude subscription session. This
-repository does not call hosted LLM APIs, use OpenAI/Anthropic SDKs, accept API-key
-options, or require an API billing account. Subscription authentication is never stored in
-run databases; isolated execution copies only the selected client's required subscription
-state into its private sandbox home.
+Claude and Codex run through the user's interactive subscription session; no hosted-API
+credential or billing account is used. The optional local provider calls an operator-run
+OpenAI-compatible loopback server and never downloads model weights or manages inference
+resources. Provider credentials are never stored in run databases.
 
 ## Documentation
 
@@ -89,6 +88,49 @@ outside the namespace and are reachable only through typed socket calls.
 
 See [autonomous runner](docs/autonomous-runner.md) for the mount policy, rollover, history
 retrieval, and log locations.
+
+### Local LLM through an OpenAI-compatible endpoint
+
+Start a compatible server separately. CPU threads, NUMA placement, GPU layers, model
+download, and server lifetime remain operator-managed. `llama-server` is the lightweight
+CPU/GGUF option:
+
+```bash
+llama-server \
+  -m /models/qwen3-coder-30b-a3b-instruct.gguf \
+  -c 32768 --jinja --host 127.0.0.1 --port 8080
+```
+
+Then select the local provider in the same isolated lifecycle command:
+
+```bash
+crem-agent isolated-run \
+  --run lta4h-local-r0 \
+  --workspace-root /path/to/disposable-work \
+  --state-root /path/to/LTA4H-P09960/service-runs \
+  --crem-db /path/to/v2.db \
+  --backend qvina --docking-config /path/to/config_qvina.yml \
+  --receptor /path/to/receptor.pdbqt --protein-h /path/to/protein_h.pdb \
+  --agent local --model qwen3-coder-30b-a3b-instruct \
+  --local-base-url http://127.0.0.1:8080/v1
+```
+
+The endpoint is loopback-only in this first implementation. If authentication is enabled,
+set `CREM_AGENT_LOCAL_API_KEY` or pass `--local-api-key-file`; the value is privately
+injected into Bubblewrap and is not persisted. Defaults are a 32K model context, 4096
+output tokens, temperature 0.2, top-p 0.9, seed 0, and rollover at 24,576 prompt tokens.
+GLM-4.7-Flash and Qwen3-Coder-30B-A3B-Instruct are benchmark targets, not hard-coded
+requirements.
+
+Local mode requires the OpenAI-compatible `/v1/models` and `/v1/chat/completions` APIs,
+JSON-schema response formatting, and usage reporting. llama.cpp, vLLM, and SGLang are
+usable only when the selected server version/configuration provides those capabilities;
+the preflight is decisive. `--local-backend` is immutable run provenance only; it does
+not select an inference implementation. JSON-schema actions
+request bounded Bash commands inside the same filesystem sandbox, rather than model-native
+function calls. The model has the same typed `crem-agent call` surface and writable
+analysis workspace as Claude/Codex; authoritative validation remains service-side.
+Reasoning fields are ignored and private chain-of-thought is neither requested nor archived.
 
 ### Two-Unix-identity service (strongest boundary)
 

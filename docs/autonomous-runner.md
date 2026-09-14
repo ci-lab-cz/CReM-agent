@@ -1,4 +1,4 @@
-# Autonomous Codex/Claude runner
+# Autonomous Claude, Codex, and local-LLM runner
 
 ## Automatic Bubblewrap mode
 
@@ -13,10 +13,10 @@ rejects an agent's early `AGENT_STOP` unless the run was initialized with the ex
 errors retain their separate terminal reasons.
 
 The order is deliberate: validate arguments, run a Bubblewrap/user-namespace preflight,
-discover a narrowly mountable provider runtime, and exercise that provider's version
-and subscription status inside the production mount policy first. Only then does the
+discover the selected provider interface, and exercise its runtime/authentication or
+local HTTP model endpoint inside the production mount policy first. Only then does the
 tool initialize/resume authoritative state, create a SQLite backup, start a job-local
-service outside Bubblewrap, and launch Codex or Claude. The provider preflight uses
+service outside Bubblewrap, and launch the provider. The provider preflight uses
 disposable placeholder inputs, snapshot, and socket resources with the same mount
 builder as the real launch. A failed preflight therefore cannot leave a new run behind.
 Service and socket cleanup runs even after interruption or an abnormal agent exit.
@@ -69,7 +69,7 @@ Add other intended target resources with the repeatable
 `--state-root` is omitted while a docking config is supplied, it defaults to
 `service-runs/` beside that config.
 
-Both providers accept `--effort`, which is stored with the autonomous session and cannot
+Both subscription providers accept `--effort`, which is stored with the autonomous session and cannot
 be changed when that session is resumed. Codex accepts `minimal|low|medium|high|xhigh`;
 Claude accepts `low|medium|high|xhigh|max`.
 
@@ -117,6 +117,22 @@ Node package wrapper is mounted at its package root, preserving its relative lay
 Unknown script/wrapper layouts are rejected rather than exposing a broad package,
 environment, project, or home directory. The in-namespace runtime and authentication
 checks are decisive and fail closed without a local-development fallback.
+
+The `local` provider mounts no provider executable and no Claude/Codex authentication
+state. It connects to an independently managed OpenAI-compatible endpoint, such as
+llama.cpp, vLLM, or SGLang, over the shared loopback network. The preflight verifies
+`/v1/models` and a schema-constrained chat response before run initialization. Local mode
+is intentionally available only via `isolated-run` in this first implementation because
+model-selected commands require the technical filesystem boundary. An optional API key is read from
+`CREM_AGENT_LOCAL_API_KEY` or `--local-api-key-file`, passed through an anonymous
+Bubblewrap argument file, removed from the runner environment, and never persisted.
+
+Each local context receives a generated `local-<UUID>` provider-session ID. Provider-
+visible prompts, structured actions, usage, and bounded command results are archived for
+audit and recovery. A resumed active session reconstructs its context from that archive;
+normal rollover starts a fresh context from the authoritative handoff. The implementation
+does not request, depend on, or archive private chain-of-thought. Native function calling
+is not required in this first version: JSON-schema actions drive the existing typed CLI.
 
 The authoritative boundary manifest distinguishes this mode as
 `same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported
@@ -181,7 +197,9 @@ Provider transcripts grow with every tool result. Resuming one session for a who
 therefore makes later turns repeatedly reread an increasingly large context. A compact
 file alone cannot prevent that growth while the same provider session remains active.
 
-The default immutable run policy is `--session-rollover-every 1`. When
+The default immutable run policy is `--session-rollover-every 1` for Claude and
+Codex. Local models instead default to no completed-iteration rollover: their
+context is reset only by the configured context/request safeguards. When
 `finish_iteration` successfully completes an eligible iteration, one SQLite transaction
 reconciles its counters, stores its state snapshot, builds a canonical handoff, records
 the rollover, and marks the active provider session `RETIRED`. Eligibility requires no
