@@ -4,20 +4,28 @@ import ctypes
 import fcntl
 import hashlib
 from importlib import resources
+import itertools
 import json
 import logging
 import os
 import re
+import selectors
+import signal
 import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import ConfigurationError, StateError
+from .errors import ConfigurationError, LocalProviderError, StateError
+from .local_provider import (LOCAL_API_KEY_ENV, LOCAL_PREFLIGHT_METADATA_ENV,
+                             LOCAL_SYSTEM_PROMPT,
+                             LocalHTTPProvider, LocalProviderConfig)
 from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
                              summarize_provider_usage, usage_value)
 from .rpc import DEFAULT_SOCKET, call as rpc_call
@@ -256,7 +264,7 @@ class AutonomousConfig:
     max_stalled_turns: int = 3
     # Context size is the real driver of provider cost, so it is the primary rollover
     # trigger; the request cap is a deterministic fallback if usage stops being reported.
-    rollover_context_tokens: int = 64_000
+    rollover_context_tokens: int | None = None
     rollover_provider_requests: int = 20
     agent: str = "codex"
     claude_executable: Path | None = None
@@ -269,17 +277,34 @@ class AutonomousConfig:
     # Write cover the workspace-file conventions the contract already describes. This
     # has no effect on Codex, whose harness has no comparable built-in-tool surface.
     claude_tools: str = "Bash,Read,Write"
+    local_base_url: str | None = None
+    local_timeout_seconds: float = 900.0
+    local_max_context_tokens: int = 32_768
+    local_max_output_tokens: int = 4_096
+    local_temperature: float = 0.2
+    local_top_p: float = 0.9
+    local_seed: int = 0
+    local_backend: str = "openai-compatible"
+    local_model_sha256: str | None = None
+    local_backend_version: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.rollover_context_tokens is None:
+            object.__setattr__(
+                self, "rollover_context_tokens", 24_576 if self.agent == "local" else 64_000,
+            )
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.run_id):
             raise ConfigurationError("run must be a simple 1..128 character run ID")
         if self.model is not None and (not self.model.strip() or len(self.model) > 128):
             raise ConfigurationError("model must be a non-empty string of at most 128 characters")
-        if self.agent not in ("codex", "claude"):
-            raise ConfigurationError("agent must be codex or claude")
+        if self.agent not in ("codex", "claude", "local"):
+            raise ConfigurationError("agent must be codex, claude, or local")
         valid_efforts = {
             "claude": ("low", "medium", "high", "xhigh", "max"),
             "codex": ("minimal", "low", "medium", "high", "xhigh"),
+            "local": (),
         }
         if self.effort is not None and self.effort not in valid_efforts[self.agent]:
             allowed = ", ".join(valid_efforts[self.agent])
@@ -292,7 +317,7 @@ class AutonomousConfig:
             raise ConfigurationError("max_agent_turns must be non-negative (0 means until terminal)")
         if self.max_stalled_turns <= 0:
             raise ConfigurationError("max_stalled_turns must be positive")
-        if self.rollover_context_tokens < 0:
+        if self.rollover_context_tokens is None or self.rollover_context_tokens < 0:
             raise ConfigurationError("rollover_context_tokens must be non-negative (0 disables)")
         if self.rollover_provider_requests < 0:
             raise ConfigurationError("rollover_provider_requests must be non-negative (0 disables)")
@@ -306,6 +331,27 @@ class AutonomousConfig:
                 raise ConfigurationError(
                     "claude_tools must include Bash; it is the only way the agent can "
                     "reach the typed crem-agent CLI"
+                )
+        if self.agent == "local":
+            if self.effort is not None:
+                raise ConfigurationError("reasoning effort is not supported by the local provider")
+            if self.local_base_url is None or self.model is None:
+                raise ConfigurationError("local provider requires local_base_url and model")
+            LocalProviderConfig(
+                base_url=self.local_base_url, model=self.model,
+                timeout_seconds=self.local_timeout_seconds,
+                max_context_tokens=self.local_max_context_tokens,
+                max_output_tokens=self.local_max_output_tokens,
+                temperature=self.local_temperature, top_p=self.local_top_p,
+                seed=self.local_seed, backend=self.local_backend,
+                model_sha256=self.local_model_sha256,
+                backend_version=self.local_backend_version,
+            ).validate()
+            if (self.rollover_context_tokens
+                    and self.rollover_context_tokens + self.local_max_output_tokens
+                    > self.local_max_context_tokens):
+                raise ConfigurationError(
+                    "local rollover threshold must leave room for local_max_output_tokens"
                 )
         if not self.analysis_prefix.is_dir() or not (self.analysis_prefix / "bin" / "python").is_file():
             raise ConfigurationError("analysis_prefix must be an existing Python environment")
@@ -629,11 +675,35 @@ class AutonomousRunner:
             raise ConfigurationError("autonomous workspace must be a real directory")
         self.state_path = self.workspace / "orchestrator.json"
         self.event_log = self.workspace / f"{config.agent}-events.jsonl"
-        configured = config.codex_executable if config.agent == "codex" else config.claude_executable
-        executable = configured or (Path(found) if (found := shutil.which(config.agent)) else None)
-        if executable is None or not executable.is_file():
-            raise ConfigurationError(f"{config.agent.title()} CLI executable was not found")
-        self.agent_executable = executable.resolve()
+        self.local_provider = None
+        if config.agent == "local":
+            if os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") != "1":
+                raise ConfigurationError("the local provider is initially supported only by isolated-run")
+            api_key = os.environ.pop(LOCAL_API_KEY_ENV, None)
+            self.local_provider = LocalHTTPProvider(LocalProviderConfig(
+                base_url=config.local_base_url or "", model=config.model or "",
+                timeout_seconds=config.local_timeout_seconds,
+                max_context_tokens=config.local_max_context_tokens,
+                max_output_tokens=config.local_max_output_tokens,
+                temperature=config.local_temperature, top_p=config.local_top_p,
+                seed=config.local_seed, backend=config.local_backend,
+                model_sha256=config.local_model_sha256,
+                backend_version=config.local_backend_version,
+            ), api_key=api_key)
+            try:
+                metadata = json.loads(os.environ.pop(LOCAL_PREFLIGHT_METADATA_ENV, "{}"))
+            except json.JSONDecodeError as exc:
+                raise ConfigurationError("local provider preflight metadata is invalid") from exc
+            if not isinstance(metadata, dict):
+                raise ConfigurationError("local provider preflight metadata is invalid")
+            self.local_provider.server_metadata = metadata
+            self.agent_executable = None
+        else:
+            configured = config.codex_executable if config.agent == "codex" else config.claude_executable
+            executable = configured or (Path(found) if (found := shutil.which(config.agent)) else None)
+            if executable is None or not executable.is_file():
+                raise ConfigurationError(f"{config.agent.title()} CLI executable was not found")
+            self.agent_executable = executable.resolve()
         # Compatibility for direct callers/tests of the original Codex runner.
         self.codex_executable = self.agent_executable if config.agent == "codex" else None
         client = shutil.which("crem-agent")
@@ -717,6 +787,11 @@ class AutonomousRunner:
             params["session_token"] = session_token
         if self.config.agent == "claude":
             params["tool_surface"] = self.config.claude_tools
+        if self.config.agent == "local" and self.local_provider is not None:
+            params["provider_metadata"] = {
+                **self.local_provider.config.provenance(),
+                **self.local_provider.server_metadata,
+            }
         self._tool_call("register_provider_session", params)
 
     def _archive_provider_event(
@@ -751,6 +826,7 @@ class AutonomousRunner:
         if local is not None and local == retired_id:
             self._retire_local_event_log(state)
             state["session_id"] = None
+            state.pop("local_messages", None)
             state["last_retired_session_id"] = local
             state["updated_at"] = utcnow()
             return True
@@ -766,6 +842,31 @@ class AutonomousRunner:
         if local is not None and active_id != local:
             raise StateError("disposable provider session differs from authoritative session state")
         return False
+
+    def _restore_local_messages(self, state: dict) -> bool:
+        if self.config.agent != "local" or state.get("local_messages") is not None:
+            return False
+        session_id = state.get("session_id")
+        if session_id is None:
+            return False
+        replay = self._tool_call("get_local_session_replay", {"session_id": session_id})
+        messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}]
+        for event in replay.get("events", []):
+            if not isinstance(event, dict):
+                raise StateError("local provider replay contains an invalid event")
+            event_type = event.get("type")
+            if event_type == "local.prompt":
+                messages.append({"role": "user", "content": event["content"]})
+            elif event_type == "local.request.completed":
+                messages.append({"role": "assistant", "content": event["content"]})
+            elif event_type == "local.command.completed":
+                messages.append({
+                    "role": "user",
+                    "content": "Command result:\n" + canonical_json(event["result"]),
+                })
+        state["local_messages"] = messages
+        state["updated_at"] = utcnow()
+        return True
 
     def _context_rollover_due(self, state: dict) -> bool:
         """Decide on the size of the next request, not on cumulative spend."""
@@ -827,6 +928,7 @@ class AutonomousRunner:
         })
         self._retire_local_event_log(state)
         state["session_id"] = None
+        state.pop("local_messages", None)
         state["last_retired_session_id"] = session_id
         state["provider_requests_since_rollover"] = 0
         state["observed_context_tokens"] = 0
@@ -845,6 +947,10 @@ class AutonomousRunner:
         return handoff.get("checkpoint_id")
 
     def _preflight_subscription(self) -> None:
+        if self.config.agent == "local":
+            # isolated-run performs the real HTTP/model/action preflight in the
+            # production Bubblewrap mount policy before authoritative initialization.
+            return
         try:
             completed = subprocess.run(
                 subscription_status_command(self.config.agent, self.agent_executable),
@@ -889,7 +995,7 @@ class AutonomousRunner:
             analysis_inputs = _isolated_analysis_inputs()
         contract = _contract(
             self.config.run_id, prefix, self.config.analysis_prefix.resolve(),
-            "Claude" if self.config.agent == "claude" else "Codex",
+            {"claude": "Claude", "codex": "Codex", "local": "Local model"}[self.config.agent],
             execution_boundary=execution_boundary,
             analysis_inputs=analysis_inputs,
         )
@@ -914,6 +1020,8 @@ class AutonomousRunner:
         return dispatch_tool(AgentService.resume(self.db_path), tool, params)
 
     def _command(self, state: dict) -> list[str]:
+        if self.config.agent == "local":
+            raise ConfigurationError("local provider requests do not use a subscription CLI command")
         if self.config.agent == "claude":
             return self._claude_command(state)
         common = ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
@@ -969,6 +1077,10 @@ class AutonomousRunner:
 
     def _run_turn(self, state: dict, prompt: str, session_callback=None, *,
                   session_token: str | None = None) -> tuple[int, str | None, dict]:
+        if self.config.agent == "local":
+            return self._run_local_turn(
+                state, prompt, session_callback, session_token=session_token,
+            )
         command = self._command(state)
         if self.management_token is not None and session_token is None:
             session_token = secrets.token_urlsafe(32)
@@ -1068,6 +1180,215 @@ class AutonomousRunner:
                 process.wait(timeout=10)
             raise
 
+    def _run_local_command(self, command: str, timeout: int,
+                           session_token: str | None) -> dict:
+        environment = dict(self.environment)
+        if session_token is not None:
+            environment[_AGENT_SESSION_TOKEN_ENV] = session_token
+        process = subprocess.Popen(
+            ["/bin/bash", "-lc", command], cwd=self.workspace, env=environment,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        assert process.stdout is not None
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout
+        retained = bytearray()
+        total_bytes = 0
+        timed_out = False
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    break
+                for key, _mask in selector.select(min(remaining, 0.25)):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    total_bytes += len(chunk)
+                    if len(retained) < 32 * 1024:
+                        retained.extend(chunk[:32 * 1024 - len(retained)])
+            if timed_out:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            returncode = process.wait()
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=10)
+            raise
+        finally:
+            selector.close()
+        output = retained.decode("utf-8", errors="replace")
+        if total_bytes > len(retained):
+            output += f"\n[output truncated: {total_bytes} bytes total]"
+        return {"exit_code": returncode, "timed_out": timed_out, "output": output}
+
+    def _run_local_turn(self, state: dict, prompt: str, session_callback=None, *,
+                        session_token: str | None = None) -> tuple[int, str | None, dict]:
+        assert self.local_provider is not None
+        session_id = state.get("session_id")
+        if session_id is None:
+            session_id = f"local-{uuid.uuid4()}"
+            if session_callback is not None:
+                session_callback(session_id, session_token)
+        messages = state.get("local_messages")
+        if messages is None:
+            messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}]
+        if not isinstance(messages, list):
+            raise StateError("persisted local provider messages are invalid")
+        messages.append({"role": "user", "content": prompt})
+        invocation_id = secrets.token_hex(16)
+        peak_context = 0
+        provider_requests = 0
+        max_requests = self.config.rollover_provider_requests
+        request_sequences = (
+            range(1, max_requests + 1) if max_requests else itertools.count(1)
+        )
+        with self.event_log.open("a", encoding="utf-8") as log:
+            prompt_event = {"type": "local.prompt", "content": prompt}
+            prompt_at = utcnow()
+            self._archive_provider_event(
+                session_id, prompt_event, prompt_at, event_key=f"{invocation_id}:prompt",
+                provider_invocation_id=invocation_id, provider_turn_index=None,
+            )
+            log.write(canonical_json({
+                "recorded_at": prompt_at, "provider_session_id": session_id,
+                "provider_event_key": f"{invocation_id}:prompt",
+                "provider_invocation_id": invocation_id,
+                "provider_turn_index": None, "event": prompt_event,
+            }) + "\n")
+            log.flush()
+            for sequence in request_sequences:
+                try:
+                    result = self.local_provider.complete(messages)
+                except LocalProviderError as exc:
+                    failure = {
+                        "type": "local.request.failed",
+                        "error": exc.error_code,
+                        "message": str(exc),
+                        "details": exc.details,
+                    }
+                    failed_at = utcnow()
+                    failure_key = f"{invocation_id}:{sequence}:failure"
+                    self._archive_provider_event(
+                        session_id, failure, failed_at, event_key=failure_key,
+                        provider_invocation_id=invocation_id,
+                        provider_turn_index=provider_requests + 1,
+                    )
+                    log.write(canonical_json({
+                        "recorded_at": failed_at, "provider_session_id": session_id,
+                        "provider_event_key": failure_key,
+                        "provider_invocation_id": invocation_id,
+                        "provider_turn_index": provider_requests + 1, "event": failure,
+                    }) + "\n")
+                    log.flush()
+                    state["local_messages"] = messages
+                    _atomic_json(self.state_path, state)
+                    raise
+                provider_requests += 1
+                usage = result["usage"]
+                peak_context = max(peak_context, usage.get("prompt_tokens", 0))
+                event = {
+                    "type": "local.request.completed",
+                    "request_id": result.get("id") or f"{invocation_id}:{sequence}",
+                    "model": result["model"], "usage": usage,
+                    "action": result["action"]["action"],
+                    "content": result["content"],
+                }
+                recorded_at = utcnow()
+                event_key = f"{invocation_id}:{sequence}:response"
+                self._archive_provider_event(
+                    session_id, event, recorded_at, event_key=event_key,
+                    provider_invocation_id=invocation_id,
+                    provider_turn_index=provider_requests,
+                )
+                log.write(canonical_json({
+                    "recorded_at": recorded_at, "provider_session_id": session_id,
+                    "provider_event_key": event_key,
+                    "provider_invocation_id": invocation_id,
+                    "provider_turn_index": provider_requests, "event": event,
+                }) + "\n")
+                log.flush()
+                messages.append({"role": "assistant", "content": result["content"]})
+                action = result["action"]
+                if action["action"] == "yield":
+                    if action["message"]:
+                        print(action["message"], flush=True)
+                    state["local_messages"] = messages
+                    _atomic_json(self.state_path, state)
+                    return 0, session_id, {
+                        "observed_context_tokens": peak_context,
+                        "provider_requests": provider_requests,
+                    }
+                command_result = sanitize_provider_event(self._run_local_command(
+                    action["command"], action["timeout_seconds"], session_token,
+                ))
+                tool_content = canonical_json(command_result)
+                messages.append({"role": "user", "content": "Command result:\n" + tool_content})
+                command_event = {
+                    "type": "local.command.completed",
+                    "request_id": event["request_id"],
+                    "command_sha256": hashlib.sha256(action["command"].encode()).hexdigest(),
+                    "result": command_result,
+                }
+                command_key = f"{invocation_id}:{sequence}:command"
+                command_at = utcnow()
+                self._archive_provider_event(
+                    session_id, command_event, command_at, event_key=command_key,
+                    provider_invocation_id=invocation_id,
+                    provider_turn_index=provider_requests,
+                )
+                log.write(canonical_json({
+                    "recorded_at": command_at, "provider_session_id": session_id,
+                    "provider_event_key": command_key,
+                    "provider_invocation_id": invocation_id,
+                    "provider_turn_index": provider_requests, "event": command_event,
+                }) + "\n")
+                log.flush()
+                state["local_messages"] = messages
+                _atomic_json(self.state_path, state)
+                try:
+                    command_envelope = json.loads(command_result["output"])
+                except (json.JSONDecodeError, TypeError):
+                    command_envelope = None
+                command_value = (
+                    command_envelope.get("result")
+                    if isinstance(command_envelope, dict) and command_envelope.get("ok") is True
+                    else None
+                )
+                if (isinstance(command_value, dict)
+                        and (command_value.get("session_rollover_required") is True
+                             or command_value.get("status") in {"terminal", "already_terminal"})):
+                    break
+                if (self.config.rollover_context_tokens
+                        and peak_context >= self.config.rollover_context_tokens):
+                    break
+        return 0, session_id, {
+            "observed_context_tokens": peak_context,
+            "provider_requests": provider_requests,
+        }
+
     def run(self) -> dict:
         self._preflight_subscription()
         initial = self._tool_call("inspect_run_state", {})
@@ -1104,6 +1425,8 @@ class AutonomousRunner:
                 raise ConfigurationError("persisted agent model differs from immutable run metadata")
             state["model"] = recorded_model
             if self._synchronize_provider_session(state, initial, recorded_model):
+                _atomic_json(self.state_path, state)
+            if self._restore_local_messages(state):
                 _atomic_json(self.state_path, state)
             contract = self._write_contract()
             rollover_prompt = _render_template(_load_template("rollover_prompt"), {})

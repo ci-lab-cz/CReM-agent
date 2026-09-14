@@ -1,0 +1,545 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import urllib.error
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from crem_agent.cli import _rollover_context_tokens, build_parser
+from crem_agent.autonomous import AutonomousConfig, AutonomousRunner
+from crem_agent.config import RunConfig
+from crem_agent.errors import ConfigurationError, LocalProviderError
+from crem_agent.local_provider import (LocalHTTPProvider, LocalProviderConfig,
+                                       validate_local_base_url)
+from crem_agent.provider_usage import summarize_provider_events
+from crem_agent.schema import connect
+from crem_agent.service import AgentService
+from crem_agent.util import utcnow
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+
+class _Opener:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.requests = []
+
+    def open(self, request, timeout):
+        self.requests.append((request, timeout))
+        response = next(self.responses)
+        if isinstance(response, Exception):
+            raise response
+        return _Response(json.dumps(response).encode())
+
+
+def _provider(*responses):
+    provider = LocalHTTPProvider(LocalProviderConfig(
+        base_url="http://127.0.0.1:8080/v1", model="qwen-test",
+    ))
+    provider._opener = _Opener(responses)
+    return provider
+
+
+@pytest.mark.parametrize("url", [
+    "https://127.0.0.1:8080/v1",
+    "http://example.org:8080/v1",
+    "http://user:secret@127.0.0.1:8080/v1",
+    "http://127.0.0.1:8080/v1?token=x",
+    "http://127.0.0.1:8080",
+    "http://127.0.0.1:808x/v1",
+])
+def test_local_base_url_rejects_non_loopback_or_credential_bearing_values(url):
+    with pytest.raises(ConfigurationError):
+        validate_local_base_url(url)
+
+
+def test_local_provider_rejects_header_injection_in_api_key():
+    with pytest.raises(ConfigurationError, match="API key is invalid"):
+        LocalHTTPProvider(LocalProviderConfig(
+            base_url="http://127.0.0.1:8080/v1", model="qwen-test",
+        ), api_key="secret\r\nInjected: value")
+
+
+@pytest.mark.parametrize("backend", ["llama.cpp", "vllm", "sglang", "other"])
+def test_local_provider_uses_one_transport_for_backend_provenance(backend):
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = LocalHTTPProvider(LocalProviderConfig(
+        base_url="http://127.0.0.1:8080/v1", model="qwen-test", backend=backend,
+    ))
+    provider._opener = _Opener([{
+        "id": "request-1", "model": "qwen-test",
+        "choices": [{"message": {"content": action}}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+    }])
+
+    result = provider.complete([{"role": "user", "content": "go"}])
+
+    assert result["action"]["action"] == "yield"
+    request = provider._opener.requests[0][0]
+    assert request.full_url == "http://127.0.0.1:8080/v1/chat/completions"
+    assert json.loads(request.data)["response_format"]["type"] == "json_schema"
+
+
+def test_local_provider_preflight_and_structured_completion():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _provider(
+        {"object": "list", "data": [{"id": "qwen-test"}]},
+        {"id": "req-1", "model": "qwen-test", "choices": [{"message": {"content": action}}],
+         "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}},
+    )
+
+    assert provider.preflight() == {"reported_model": "qwen-test", "models_object": "list"}
+    request = provider._opener.requests[1][0]
+    payload = json.loads(request.data)
+    assert payload["response_format"]["json_schema"]["strict"] is True
+    assert payload["max_tokens"] == 128
+
+
+def test_local_provider_canonicalizes_action_content():
+    provider = _provider({
+        "model": "qwen-test",
+        "choices": [{"message": {"content": "  {\n"
+            '"timeout_seconds":30,"message":"ok","command":"","action":"yield"}\n'}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+    })
+
+    result = provider.complete([{"role": "user", "content": "go"}])
+
+    assert result["content"] == (
+        '{"action":"yield","command":"","message":"ok","timeout_seconds":30}'
+    )
+
+
+def test_local_provider_rejects_malformed_action():
+    provider = _provider({
+        "choices": [{"message": {"content": '{"action":"command"}'}}],
+    })
+    with pytest.raises(LocalProviderError, match="invalid fields") as captured:
+        provider.complete([{"role": "user", "content": "go"}])
+    assert captured.value.details["category"] == "INVALID_ACTION"
+
+
+def test_local_provider_rejects_missing_usage():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _provider({
+        "model": "qwen-test", "choices": [{"message": {"content": action}}],
+    })
+    with pytest.raises(LocalProviderError, match="usage") as captured:
+        provider.complete([{"role": "user", "content": "go"}])
+    assert captured.value.details["category"] == "MALFORMED_RESPONSE"
+
+
+def test_local_provider_bounds_model_metadata_and_action_message():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "x" * 4097,
+        "timeout_seconds": 30,
+    })
+    provider = _provider({
+        "id": "r" * 257, "model": "qwen-test",
+        "choices": [{"message": {"content": action}}],
+    })
+    with pytest.raises(LocalProviderError, match="message exceeds"):
+        provider.complete([{"role": "user", "content": "go"}])
+
+
+def test_local_provider_rejects_control_characters_in_reported_model():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _provider({
+        "model": "qwen-test\nforged-log-entry",
+        "choices": [{"message": {"content": action}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+    })
+
+    with pytest.raises(LocalProviderError, match="model metadata"):
+        provider.complete([{"role": "user", "content": "go"}])
+
+
+def test_local_provider_classifies_unreachable_endpoint_without_leaking_url():
+    provider = _provider(urllib.error.URLError(ConnectionRefusedError("secret host detail")))
+    with pytest.raises(LocalProviderError, match="request failed") as captured:
+        provider.list_models()
+    assert captured.value.details == {"category": "UNAVAILABLE", "retryable": True}
+    assert "secret" not in str(captured.value)
+
+
+def test_local_provider_classifies_timeout():
+    provider = _provider(socket.timeout("private timeout detail"))
+    with pytest.raises(LocalProviderError) as captured:
+        provider.list_models()
+    assert captured.value.details == {"category": "TIMEOUT", "retryable": True}
+
+
+def test_local_provider_classifies_context_limit_response():
+    error = urllib.error.HTTPError(
+        "http://127.0.0.1:8080/v1/chat/completions", 413, "too large", {},
+        io.BytesIO(b'{"error":"context window token limit exceeded"}'),
+    )
+    provider = _provider(error)
+    with pytest.raises(LocalProviderError) as captured:
+        provider.complete([{"role": "user", "content": "go"}])
+    assert captured.value.details == {
+        "category": "CONTEXT_LENGTH_EXCEEDED", "retryable": False,
+    }
+
+
+def test_local_provider_classifies_authentication_failure():
+    error = urllib.error.HTTPError(
+        "http://127.0.0.1:8080/v1/models", 401, "unauthorized", {},
+        io.BytesIO(b'{"error":"invalid key"}'),
+    )
+    provider = _provider(error)
+    with pytest.raises(LocalProviderError) as captured:
+        provider.list_models()
+    assert captured.value.details == {
+        "category": "AUTHENTICATION_FAILED", "retryable": False,
+    }
+
+
+def test_local_provider_preflight_reports_unsupported_json_schema():
+    error = urllib.error.HTTPError(
+        "http://127.0.0.1:8080/v1/chat/completions", 400, "unsupported", {},
+        io.BytesIO(b'{"error":"response_format json_schema is unsupported"}'),
+    )
+    provider = _provider(
+        {"object": "list", "data": [{"id": "qwen-test"}]}, error,
+    )
+
+    with pytest.raises(LocalProviderError) as captured:
+        provider.preflight()
+
+    assert captured.value.details == {
+        "category": "STRUCTURED_OUTPUT_UNSUPPORTED", "retryable": False,
+    }
+
+
+def test_local_cli_selection_and_context_default():
+    args = build_parser().parse_args([
+        "isolated-run", "--run", "local-r0", "--workspace-root", "/tmp/work",
+        "--state-root", "/tmp/state", "--crem-db", "/tmp/v2.db",
+        "--agent", "local", "--model", "qwen-test",
+        "--local-base-url", "http://127.0.0.1:8080/v1",
+    ])
+    assert args.agent == "local"
+    assert _rollover_context_tokens(args) == 24_576
+
+
+def test_local_programmatic_config_uses_local_context_default():
+    assert AutonomousConfig(run_id="local-r0", agent="local").rollover_context_tokens == 24_576
+    assert AutonomousConfig(run_id="codex-r0").rollover_context_tokens == 64_000
+    assert RunConfig(output_db=Path("run.sqlite"), crem_db=Path("v2.db"),
+                     agent_provider="local").session_rollover_every == 0
+
+
+def test_local_rollover_threshold_reserves_output_context(tmp_path):
+    args = build_parser().parse_args([
+        "run", "--run", "local-r0", "--agent", "local", "--model", "qwen-test",
+        "--analysis-prefix", str(tmp_path),
+        "--local-base-url", "http://127.0.0.1:8080/v1",
+        "--local-max-context-tokens", "32768", "--local-max-output-tokens", "8192",
+        "--rollover-context-size", "30000",
+    ])
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "python").touch()
+    config = AutonomousConfig(
+        run_id=args.run_id, agent=args.agent, model=args.model,
+        analysis_prefix=args.analysis_prefix,
+        rollover_context_tokens=args.rollover_context_tokens,
+        local_base_url=args.local_base_url,
+        local_max_context_tokens=args.local_max_context_tokens,
+        local_max_output_tokens=args.local_max_output_tokens,
+    )
+    with pytest.raises(ConfigurationError, match="leave room"):
+        config.validate()
+
+
+def test_local_usage_deduplicates_request_ids_and_detects_conflicts():
+    base = {
+        "provider_session_id": "local-session",
+        "event": {"type": "local.request.completed", "request_id": "req-1",
+                  "usage": {"prompt_tokens": 10, "completion_tokens": 4}},
+    }
+    summary = summarize_provider_events([base, base], "local")
+    assert summary["records"] == 1
+    assert summary["input_tokens"] == 10
+    assert summary["output_tokens"] == 4
+    conflicting = json.loads(json.dumps(base))
+    conflicting["event"]["usage"]["completion_tokens"] = 5
+    assert summarize_provider_events([base, conflicting], "local")["status"] == "INCONSISTENT"
+    failed = {
+        "provider_session_id": "local-session",
+        "provider_event_key": "invocation:2:failure",
+        "event": {"type": "local.request.failed"},
+    }
+    incomplete = summarize_provider_events([base, failed], "local")
+    assert incomplete["status"] == "INCOMPLETE"
+    assert incomplete["missing_terminal_turns"] == 1
+
+
+def test_local_provider_session_and_metadata_are_authoritative(run_db):
+    with connect(run_db) as connection:
+        connection.execute(
+            "UPDATE run_metadata SET agent_provider='local',agent_model='qwen-test'"
+        )
+    service = AgentService(run_db)
+    result = service.register_provider_session(
+        "local-session-0001", "local", "qwen-test",
+        provider_metadata={"backend": "llama.cpp", "context": 32768},
+    )
+    assert result["provider_metadata"]["backend"] == "llama.cpp"
+    with connect(run_db, readonly=True) as connection:
+        stored = connection.execute(
+            "SELECT provider_metadata_json FROM agent_provider_sessions"
+        ).fetchone()[0]
+    assert json.loads(stored)["context"] == 32768
+
+
+def test_active_local_session_replay_is_runner_bounded(run_db):
+    with connect(run_db) as connection:
+        connection.execute(
+            "UPDATE run_metadata SET agent_provider='local',agent_model='qwen-test'"
+        )
+    service = AgentService(run_db)
+    session_id = "local-session-0001"
+    service.register_provider_session(session_id, "local", "qwen-test")
+    for sequence, event in enumerate((
+        {"type": "local.prompt", "content": "contract"},
+        {"type": "local.request.completed", "request_id": "r1", "content": "{}",
+         "usage": {"prompt_tokens": 1, "completion_tokens": 1}},
+        {"type": "local.command.completed", "request_id": "r1",
+         "result": {"exit_code": 0, "output": "ok", "timed_out": False}},
+    ), start=1):
+        service.archive_provider_event(
+            session_id, event, utcnow(), f"event-key-{sequence}", "invocation-1", sequence,
+        )
+    replay = service.get_local_session_replay(session_id)
+    assert [event["type"] for event in replay["events"]] == [
+        "local.prompt", "local.request.completed", "local.command.completed",
+    ]
+    with connect(run_db) as connection:
+        connection.execute(
+            "UPDATE agent_provider_sessions SET status='RETIRED',retired_at=? WHERE session_id=?",
+            (utcnow(), session_id),
+        )
+    with pytest.raises(Exception, match="active local"):
+        service.get_local_session_replay(session_id)
+
+
+def test_local_runner_registers_before_request_and_executes_bounded_commands(tmp_path):
+    registered = []
+    archived = []
+
+    class Provider:
+        calls = 0
+
+        def complete(self, messages):
+            assert registered
+            self.calls += 1
+            if self.calls == 1:
+                action = {"action": "command", "command": "printf ok",
+                          "message": "", "timeout_seconds": 10}
+            else:
+                action = {"action": "yield", "command": "",
+                          "message": "done", "timeout_seconds": 10}
+            return {
+                "id": f"request-{self.calls}", "model": "qwen-test",
+                "action": action, "content": json.dumps(action),
+                "usage": {"prompt_tokens": self.calls * 10, "completion_tokens": 3,
+                          "total_tokens": self.calls * 10 + 3},
+            }
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(rollover_provider_requests=20, rollover_context_tokens=24_576)
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._archive_provider_event = lambda session_id, event, *_args, **_kwargs: archived.append(
+        (session_id, event)
+    )
+    state = {}
+
+    status, session_id, telemetry = runner._run_local_turn(
+        state, "contract", lambda value, _token: registered.append(value),
+        session_token="s" * 43,
+    )
+
+    assert status == 0 and session_id == registered[0]
+    assert telemetry == {"observed_context_tokens": 20, "provider_requests": 2}
+    assert [event["type"] for _session, event in archived] == [
+        "local.prompt", "local.request.completed", "local.command.completed",
+        "local.request.completed",
+    ]
+    assert state["local_messages"][-1]["role"] == "assistant"
+
+
+def test_local_runner_zero_request_cap_waits_for_model_yield(tmp_path):
+    class Provider:
+        calls = 0
+
+        def complete(self, _messages):
+            self.calls += 1
+            action = (
+                {"action": "command", "command": "printf ok", "message": "",
+                 "timeout_seconds": 10}
+                if self.calls <= 20 else
+                {"action": "yield", "command": "", "message": "done",
+                 "timeout_seconds": 10}
+            )
+            return {
+                "id": f"request-{self.calls}", "model": "qwen-test",
+                "action": action, "content": json.dumps(action),
+                "usage": {"prompt_tokens": self.calls, "completion_tokens": 1,
+                          "total_tokens": self.calls + 1},
+            }
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(
+        rollover_provider_requests=0, rollover_context_tokens=0,
+    )
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._archive_provider_event = lambda *_args, **_kwargs: None
+
+    _status, _session_id, telemetry = runner._run_local_turn(
+        {}, "contract", lambda *_args: None,
+    )
+
+    assert telemetry["provider_requests"] == 21
+
+
+def test_local_runner_archives_structured_provider_failure(tmp_path):
+    archived = []
+
+    class Provider:
+        def complete(self, _messages):
+            raise LocalProviderError(
+                "local inference server request failed", category="TIMEOUT"
+            )
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(
+        rollover_provider_requests=20, rollover_context_tokens=24_576,
+    )
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._archive_provider_event = lambda session_id, event, *_args, **_kwargs: archived.append(
+        (session_id, event)
+    )
+
+    with pytest.raises(LocalProviderError):
+        runner._run_local_turn({}, "contract", lambda *_args: None)
+
+    assert archived[-1][1] == {
+        "type": "local.request.failed", "error": "LocalProviderError",
+        "message": "local inference server request failed",
+        "details": {"category": "TIMEOUT", "retryable": True},
+    }
+
+
+def test_local_runner_redacts_session_capability_from_command_result(tmp_path):
+    archived = []
+    observed_messages = []
+    secret = "active-session-capability-value"
+
+    class Provider:
+        calls = 0
+
+        def complete(self, messages):
+            observed_messages.append(json.loads(json.dumps(messages)))
+            self.calls += 1
+            action = (
+                {"action": "command", "command": "ignored", "message": "",
+                 "timeout_seconds": 10}
+                if self.calls == 1 else
+                {"action": "yield", "command": "", "message": "done",
+                 "timeout_seconds": 10}
+            )
+            return {
+                "id": f"request-{self.calls}", "model": "qwen-test",
+                "action": action, "content": json.dumps(action),
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            }
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(
+        rollover_provider_requests=20, rollover_context_tokens=24_576,
+    )
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._run_local_command = lambda *_args: {
+        "exit_code": 0, "timed_out": False,
+        "output": f"CREM_AGENT_SESSION_TOKEN={secret}",
+    }
+    runner._archive_provider_event = lambda session_id, event, *_args, **_kwargs: archived.append(
+        (session_id, event)
+    )
+
+    runner._run_local_turn({}, "contract", lambda *_args: None, session_token=secret)
+
+    persisted = runner.state_path.read_text(encoding="utf-8")
+    event_log = runner.event_log.read_text(encoding="utf-8")
+    assert secret not in persisted
+    assert secret not in event_log
+    assert secret not in json.dumps(archived)
+    assert secret not in json.dumps(observed_messages)
+    assert "CREM_AGENT_SESSION_TOKEN=REDACTED" in persisted
+
+
+def test_local_runner_reconstructs_active_messages_from_authoritative_replay():
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = SimpleNamespace(agent="local")
+    runner._tool_call = lambda *_args: {"events": [
+        {"type": "local.prompt", "content": "contract"},
+        {"type": "local.request.completed", "content": "{\"action\":\"command\"}"},
+        {"type": "local.command.completed",
+         "result": {"exit_code": 0, "timed_out": False, "output": "ok"}},
+    ]}
+    state = {"session_id": "local-session-0001"}
+
+    assert runner._restore_local_messages(state) is True
+    assert [message["role"] for message in state["local_messages"]] == [
+        "system", "user", "assistant", "user",
+    ]
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("LOCAL_LLM_BASE_URL") and os.environ.get("LOCAL_LLM_MODEL")),
+    reason="set LOCAL_LLM_BASE_URL and LOCAL_LLM_MODEL for local-server integration",
+)
+def test_configured_local_server_integration():
+    provider = LocalHTTPProvider(LocalProviderConfig(
+        base_url=os.environ["LOCAL_LLM_BASE_URL"],
+        model=os.environ["LOCAL_LLM_MODEL"],
+        timeout_seconds=60,
+    ))
+    metadata = provider.preflight()
+    assert metadata["reported_model"]

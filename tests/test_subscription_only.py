@@ -42,7 +42,7 @@ def test_no_llm_api_dependencies():
     assert not any(name in project for name in ("openai", "anthropic", "litellm", "langchain"))
 
 
-def test_cli_has_no_api_key_or_token_options():
+def test_cli_has_no_raw_api_key_or_token_options():
     option_strings = {
         option.lower()
         for action in build_parser()._actions
@@ -57,5 +57,13 @@ def test_cli_has_no_api_key_or_token_options():
             option_strings.update(
                 option.lower() for item in subparser._actions for option in item.option_strings
             )
-    assert not any(any(marker in option for marker in ("token", "api-key", "apikey", "api_key", "secret"))
-                   for option in option_strings)
+    # Local inference may read a key from a named file, but secret values must
+    # never be accepted directly on the command line. Hosted providers remain
+    # subscription-only.
+    assert "--local-api-key-file" in option_strings
+    assert not any(
+        any(marker in option for marker in ("apikey", "api_key", "secret"))
+        or option.endswith("-token")
+        or option.endswith("-api-key")
+        for option in option_strings
+    )

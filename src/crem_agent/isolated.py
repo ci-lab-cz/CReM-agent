@@ -27,7 +27,9 @@ from .autonomous import (
 )
 from .boundary import RunStore, validate_run_id
 from .config import RunConfig
-from .errors import ConfigurationError, StateError
+from .errors import ConfigurationError, LocalProviderError, StateError
+from .local_provider import (LOCAL_API_KEY_ENV, LOCAL_PREFLIGHT_METADATA_ENV,
+                             LocalProviderConfig)
 from .rpc import call as rpc_call
 from .server import AgentRPCServer
 from .service import AgentService
@@ -77,9 +79,26 @@ class IsolatedRunConfig:
     bwrap_executable: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
-    rollover_context_tokens: int = 64_000
+    rollover_context_tokens: int | None = None
     rollover_provider_requests: int = 20
     claude_tools: str = "Bash,Read,Write"
+    local_base_url: str | None = None
+    local_api_key_file: Path | None = None
+    local_timeout_seconds: float = 900.0
+    local_max_context_tokens: int = 32_768
+    local_max_output_tokens: int = 4_096
+    local_temperature: float = 0.2
+    local_top_p: float = 0.9
+    local_seed: int = 0
+    local_backend: str = "openai-compatible"
+    local_model_sha256: str | None = None
+    local_backend_version: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.rollover_context_tokens is None:
+            object.__setattr__(
+                self, "rollover_context_tokens", 24_576 if self.agent == "local" else 64_000,
+            )
 
     def validate(self) -> None:
         validate_run_id(self.run_id)
@@ -92,11 +111,43 @@ class IsolatedRunConfig:
             rollover_context_tokens=self.rollover_context_tokens,
             rollover_provider_requests=self.rollover_provider_requests,
             claude_tools=self.claude_tools,
+            local_base_url=self.local_base_url,
+            local_timeout_seconds=self.local_timeout_seconds,
+            local_max_context_tokens=self.local_max_context_tokens,
+            local_max_output_tokens=self.local_max_output_tokens,
+            local_temperature=self.local_temperature,
+            local_top_p=self.local_top_p,
+            local_seed=self.local_seed,
+            local_backend=self.local_backend,
+            local_model_sha256=self.local_model_sha256,
+            local_backend_version=self.local_backend_version,
         ).validate()
         if not self.model.strip():
             raise ConfigurationError("isolated-run requires an explicit model")
         if (self.run_config.agent_provider, self.run_config.agent_model) != (self.agent, self.model):
             raise ConfigurationError("isolated agent/model must match the immutable run configuration")
+        expected_provider_config = (
+            LocalProviderConfig(
+                base_url=self.local_base_url or "", model=self.model,
+                timeout_seconds=self.local_timeout_seconds,
+                max_context_tokens=self.local_max_context_tokens,
+                max_output_tokens=self.local_max_output_tokens,
+                temperature=self.local_temperature, top_p=self.local_top_p,
+                seed=self.local_seed, backend=self.local_backend,
+                model_sha256=self.local_model_sha256,
+                backend_version=self.local_backend_version,
+            ).provenance()
+            if self.agent == "local" else {}
+        )
+        if self.run_config.agent_provider_config != expected_provider_config:
+            raise ConfigurationError("isolated local-provider configuration differs from run configuration")
+        if self.agent != "local" and (
+                self.local_base_url is not None or self.local_api_key_file is not None):
+            raise ConfigurationError("local provider options require --agent local")
+        if self.local_api_key_file is not None:
+            key_file = self.local_api_key_file.expanduser()
+            if key_file.is_symlink() or not key_file.is_file():
+                raise ConfigurationError("local API key file must be an existing regular non-symlink file")
         protein_h = (self.scientific_inputs or {}).get("protein_h.pdb")
         if protein_h is not None and not protein_h.is_file():
             raise ConfigurationError(f"hydrogenated protein PDB does not exist: {protein_h}")
@@ -378,6 +429,40 @@ def prepare_provider_home(agent: str, destination: Path) -> None:
     root_state = host_home / ".claude.json"
     if root_state.is_file():
         _copy_auth_file(root_state, destination / ".claude.json")
+
+
+def _read_local_api_key(path: Path | None) -> str | None:
+    environment_value = os.environ.get(LOCAL_API_KEY_ENV)
+    if path is not None and environment_value:
+        raise ConfigurationError(
+            f"use either --local-api-key-file or {LOCAL_API_KEY_ENV}, not both"
+        )
+    if path is None:
+        value = environment_value
+        if value is not None and (
+                not value or len(value.encode()) > 16 * 1024
+                or "\0" in value or "\r" in value or "\n" in value):
+            raise ConfigurationError(f"{LOCAL_API_KEY_ENV} is invalid or exceeds 16 KiB")
+        return value
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(path.expanduser(), flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ConfigurationError("local API key path must be a regular file")
+        content = os.read(descriptor, 16 * 1024 + 1)
+    finally:
+        os.close(descriptor)
+    if len(content) > 16 * 1024:
+        raise ConfigurationError("local API key file exceeds 16 KiB")
+    try:
+        value = content.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError("local API key file must be UTF-8") from exc
+    if not value:
+        raise ConfigurationError("local API key file is empty")
+    if "\0" in value or "\r" in value or "\n" in value:
+        raise ConfigurationError("local API key contains a forbidden control character")
+    return value
 
 
 def _prepare_analysis_environment(destination: Path) -> None:
@@ -924,7 +1009,7 @@ def _write_runtime_identity(runtime: Path) -> None:
 
 def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: Path,
                         snapshot: Path, inputs: Path, provider_home: Path,
-                        provider_runtime: ProviderRuntime, bwrap: Path,
+                        provider_runtime: ProviderRuntime | None, bwrap: Path,
                         child: list[str] | None = None) -> list[str]:
     tool_prefix = Path(sys.prefix).resolve(strict=True)
     source_root = _source_import_root().resolve(strict=True)
@@ -936,10 +1021,10 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         "--dir", "/workspace", "--dir", "/workspace/tool", "--dir", "/workspace/tool/provider",
         "--dir", "/workspace/tool/provider-runtime", "--dir", "/workspace/crem-db",
     ]
-    provider_mounts = (
+    provider_mounts = (() if provider_runtime is None else (
         (provider_runtime.mount_source, provider_runtime.mount_target),
         *provider_runtime.additional_mounts,
-    )
+    ))
     provider_directories = set()
     provider_runtime_root = Path("/workspace/tool/provider-runtime")
     for _source, target in provider_mounts:
@@ -992,7 +1077,7 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         command.extend(("--ro-bind", str(source), target))
     if config.agent == "codex":
         command.extend(("--setenv", "CODEX_HOME", "/workspace/home/.codex"))
-    else:
+    elif config.agent == "claude":
         command.extend(("--setenv", "CLAUDE_CONFIG_DIR", "/workspace/home/.claude"))
     if (inputs / "analysis" / "protein_h.pdb").is_file():
         command.extend((
@@ -1004,7 +1089,8 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             "--setenv", "CREM_AGENT_ACTIVE_SITE_PATH",
             "/workspace/inputs/analysis/active_site.pdb",
         ))
-    if provider_runtime.sandbox_executable != f"/workspace/tool/provider/{config.agent}":
+    if (provider_runtime is not None
+            and provider_runtime.sandbox_executable != f"/workspace/tool/provider/{config.agent}"):
         command.extend((
             "--symlink", provider_runtime.sandbox_executable,
             f"/workspace/tool/provider/{config.agent}",
@@ -1024,6 +1110,21 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             "--rollover-provider-requests", str(config.rollover_provider_requests),
             "--claude-tools", config.claude_tools,
         ]
+        if config.agent == "local":
+            child.extend((
+                "--local-base-url", config.local_base_url or "",
+                "--local-timeout", str(config.local_timeout_seconds),
+                "--local-max-context-tokens", str(config.local_max_context_tokens),
+                "--local-max-output-tokens", str(config.local_max_output_tokens),
+                "--local-temperature", str(config.local_temperature),
+                "--local-top-p", str(config.local_top_p),
+                "--local-seed", str(config.local_seed),
+                "--local-backend", config.local_backend,
+            ))
+            if config.local_model_sha256:
+                child.extend(("--local-model-sha256", config.local_model_sha256))
+            if config.local_backend_version:
+                child.extend(("--local-backend-version", config.local_backend_version))
         if config.effort:
             child.extend(("--effort", config.effort))
     command.extend(("--chdir", "/workspace/work", "--", *child))
@@ -1045,36 +1146,48 @@ def _wait_for_service(socket_path: Path, run_id: str, process: multiprocessing.P
     raise StateError("job-local deterministic service did not become ready") from last_error
 
 
+def _private_bwrap_command(command: list[str], arguments: list[str]) -> tuple[list[str], int]:
+    try:
+        child_separator = command.index("--")
+    except ValueError as exc:
+        raise ConfigurationError(
+            "private Bubblewrap arguments require an explicit child separator"
+        ) from exc
+    if any(not isinstance(item, str) or "\0" in item for item in arguments):
+        raise ConfigurationError("private Bubblewrap arguments contain an invalid value")
+    if hasattr(os, "memfd_create"):
+        descriptor = os.memfd_create("crem-agent-bwrap-args", flags=0)
+    else:
+        descriptor, temporary = tempfile.mkstemp(prefix="crem-agent-bwrap-args-")
+        os.unlink(temporary)
+    payload = b"\0".join(item.encode() for item in arguments) + b"\0"
+    view = memoryview(payload)
+    try:
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError("private Bubblewrap argument file made no progress")
+            view = view[written:]
+        os.lseek(descriptor, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return [
+        *command[:child_separator], "--args", str(descriptor),
+        *command[child_separator:],
+    ], descriptor
+
+
 def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = None
                ) -> tuple[int, dict | None]:
     actual_command = command
     pass_fds: tuple[int, ...] = ()
     arguments_fd = None
     if private_bwrap_args:
-        try:
-            child_separator = command.index("--")
-        except ValueError as exc:
-            raise ConfigurationError(
-                "private Bubblewrap arguments require an explicit child separator"
-            ) from exc
-        arguments_fd, write_fd = os.pipe()
-        try:
-            payload = b"\0".join(item.encode() for item in private_bwrap_args) + b"\0"
-            view = memoryview(payload)
-            while view:
-                written = os.write(write_fd, view)
-                if written <= 0:
-                    raise OSError("private Bubblewrap argument pipe made no progress")
-                view = view[written:]
-        finally:
-            os.close(write_fd)
         # Apply private options after the shared builder's --clearenv and public
         # --setenv options, but before the child command. In particular, placing
         # these options at argv[1] would cause the later --clearenv to erase them.
-        actual_command = [
-            *command[:child_separator], "--args", str(arguments_fd),
-            *command[child_separator:],
-        ]
+        actual_command, arguments_fd = _private_bwrap_command(command, private_bwrap_args)
         pass_fds = (arguments_fd,)
     try:
         process = subprocess.Popen(
@@ -1122,16 +1235,31 @@ def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = Non
     return status, result
 
 
-def _run_sandbox_preflight_command(command: list[str], purpose: str) -> subprocess.CompletedProcess:
+def _run_sandbox_preflight_command(command: list[str], purpose: str, *,
+                                   private_bwrap_args: list[str] | None = None,
+                                   timeout: float = 30,
+                                   check: bool = True) -> subprocess.CompletedProcess:
+    actual_command = command
+    pass_fds: tuple[int, ...] = ()
+    arguments_fd = None
+    if private_bwrap_args:
+        actual_command, arguments_fd = _private_bwrap_command(command, private_bwrap_args)
+        pass_fds = (arguments_fd,)
     try:
         completed = subprocess.run(
-            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=30, check=False,
+            actual_command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=timeout, check=False, pass_fds=pass_fds,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ConfigurationError(f"isolated {purpose} preflight could not run") from exc
-    if completed.returncode != 0:
-        raise ConfigurationError(f"isolated {purpose} preflight failed")
+    finally:
+        if arguments_fd is not None:
+            os.close(arguments_fd)
+    if check and completed.returncode != 0:
+        detail = " ".join((completed.stdout or "").split())[:500]
+        raise ConfigurationError(
+            f"isolated {purpose} preflight failed" + (f": {detail}" if detail else "")
+        )
     return completed
 
 
@@ -1147,8 +1275,8 @@ def _validate_claude_cli_capabilities(help_output: str, tool_surface: str) -> No
 
 
 def preflight_isolated_provider(config: IsolatedRunConfig, sandbox: Path,
-                                provider_home: Path, provider_runtime: ProviderRuntime,
-                                bwrap: Path) -> None:
+                                provider_home: Path, provider_runtime: ProviderRuntime | None,
+                                bwrap: Path, *, local_api_key: str | None = None) -> dict:
     """Exercise the production mount policy before any authoritative run exists."""
     temporary = _reset_private_directory(sandbox / "preflight")
     try:
@@ -1201,6 +1329,63 @@ for path in sys.argv[1:]:
             ),
             "filesystem-isolation",
         )
+        if config.agent == "local":
+            provider_config = LocalProviderConfig(
+                base_url=config.local_base_url or "", model=config.model,
+                timeout_seconds=config.local_timeout_seconds,
+                max_context_tokens=config.local_max_context_tokens,
+                max_output_tokens=config.local_max_output_tokens,
+                temperature=config.local_temperature, top_p=config.local_top_p,
+                seed=config.local_seed, backend=config.local_backend,
+                model_sha256=config.local_model_sha256,
+                backend_version=config.local_backend_version,
+            )
+            script = """\
+import json
+import sys
+from crem_agent.errors import LocalProviderError
+from crem_agent.local_provider import LocalHTTPProvider, LocalProviderConfig
+
+try:
+    result = LocalHTTPProvider(LocalProviderConfig(**json.loads(sys.argv[1]))).preflight()
+except LocalProviderError as exc:
+    print(json.dumps({
+        "ok": False, "error": exc.error_code, "message": str(exc),
+        "details": exc.details,
+    }, sort_keys=True))
+    raise SystemExit(2)
+print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+"""
+            private = (["--setenv", LOCAL_API_KEY_ENV, local_api_key]
+                       if local_api_key else None)
+            result = _run_sandbox_preflight_command(
+                build_bwrap_command(
+                    *base, child=["/workspace/tool/env/bin/python", "-c", script,
+                                  json.dumps(provider_config.__dict__, sort_keys=True)],
+                ),
+                "local-provider", private_bwrap_args=private,
+                timeout=config.local_timeout_seconds + 30,
+                check=False,
+            )
+            try:
+                envelope = json.loads(result.stdout)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ConfigurationError("local provider preflight metadata is malformed") from exc
+            if not isinstance(envelope, dict):
+                raise ConfigurationError("local provider preflight metadata is malformed")
+            if result.returncode != 0:
+                details = envelope.get("details")
+                category = details.get("category") if isinstance(details, dict) else None
+                if envelope.get("error") == "LocalProviderError" and isinstance(category, str):
+                    raise LocalProviderError(
+                        str(envelope.get("message") or "local provider preflight failed"),
+                        category=category,
+                    )
+                raise ConfigurationError("isolated local-provider preflight failed")
+            metadata = envelope.get("result") if envelope.get("ok") is True else None
+            if not isinstance(metadata, dict):
+                raise ConfigurationError("local provider preflight metadata is malformed")
+            return metadata
         provider_command = f"/workspace/tool/provider/{config.agent}"
         _run_sandbox_preflight_command(
             build_bwrap_command(*base, child=[provider_command, "--version"]),
@@ -1221,6 +1406,7 @@ for path in sys.argv[1:]:
             f"{config.agent}-authentication",
         )
         validate_subscription_status(config.agent, auth.returncode, auth.stdout or "")
+        return {}
     finally:
         if temporary.is_dir() and not temporary.is_symlink():
             shutil.rmtree(temporary)
@@ -1230,10 +1416,12 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     config.validate()
     _print_lifecycle(config.run_id, "preflight")
     bwrap = _regular_executable(config.bwrap_executable, "bwrap")
-    provider = _regular_executable(None, config.agent)
     preflight_bwrap(bwrap)
     bwrap_provenance = _bwrap_provenance(bwrap)
-    provider_runtime = discover_provider_runtime(config.agent, provider)
+    provider_runtime = None
+    if config.agent != "local":
+        provider = _regular_executable(None, config.agent)
+        provider_runtime = discover_provider_runtime(config.agent, provider)
 
     workspace_root = _ensure_directory(config.workspace_root)
     sandbox = _ensure_directory(workspace_root / f"crem-agent-{config.run_id}")
@@ -1247,8 +1435,23 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     _write_client(sandbox / "tool-bin")
     _write_runtime_identity(sandbox / "runtime")
     provider_home = sandbox / "provider-home" / config.agent
-    prepare_provider_home(config.agent, provider_home)
-    preflight_isolated_provider(config, sandbox, provider_home, provider_runtime, bwrap)
+    if config.agent == "local":
+        _prepare_provider_directory(provider_home)
+    else:
+        prepare_provider_home(config.agent, provider_home)
+    local_api_key = (
+        _read_local_api_key(config.local_api_key_file) if config.agent == "local" else None
+    )
+    local_preflight_metadata = {}
+    if config.agent == "local":
+        local_preflight_metadata = preflight_isolated_provider(
+            config, sandbox, provider_home, provider_runtime, bwrap,
+            local_api_key=local_api_key,
+        )
+    else:
+        preflight_isolated_provider(
+            config, sandbox, provider_home, provider_runtime, bwrap,
+        )
     _print_lifecycle(config.run_id, "preflight-complete")
 
     state_root = _ensure_directory(config.state_root)
@@ -1329,9 +1532,15 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             config, sandbox, socket_path, snapshot, inputs, provider_home,
             provider_runtime, bwrap,
         )
-        exit_code, result = _run_child(command, private_bwrap_args=[
-            "--setenv", "CREM_AGENT_MANAGEMENT_TOKEN", management_token,
-        ])
+        private_args = ["--setenv", "CREM_AGENT_MANAGEMENT_TOKEN", management_token]
+        if local_api_key:
+            private_args.extend(("--setenv", LOCAL_API_KEY_ENV, local_api_key))
+        if config.agent == "local":
+            private_args.extend((
+                "--setenv", LOCAL_PREFLIGHT_METADATA_ENV,
+                json.dumps(local_preflight_metadata, sort_keys=True, separators=(",", ":")),
+            ))
+        exit_code, result = _run_child(command, private_bwrap_args=private_args)
         if exit_code != 0:
             raise StateError(f"isolated autonomous agent exited with status {exit_code}")
         if result is None:

@@ -12,7 +12,7 @@ import pytest
 from crem_agent.cli import _parse_scientific_inputs, main as cli_main
 from crem_agent.cli_support import CLIError
 from crem_agent.config import RunConfig
-from crem_agent.errors import ConfigurationError, StateError
+from crem_agent.errors import ConfigurationError, LocalProviderError, StateError
 from crem_agent.isolated import (
     IsolatedRunConfig,
     ProviderRuntime,
@@ -37,6 +37,7 @@ from crem_agent.isolated import (
     refresh_snapshot,
     run_isolated,
 )
+from crem_agent.local_provider import LocalProviderConfig
 from crem_agent.server import AgentRPCServer
 from crem_agent.service import AgentService
 from conftest import add_seed
@@ -45,6 +46,9 @@ from conftest import add_seed
 def _isolated_config(tmp_path, *, agent="codex"):
     crem = tmp_path / "v2.db"
     crem.touch()
+    local = LocalProviderConfig(
+        base_url="http://127.0.0.1:8080/v1", model="test-model",
+    ).provenance() if agent == "local" else {}
     return IsolatedRunConfig(
         run_id="target-r0",
         workspace_root=tmp_path / "scratch",
@@ -54,9 +58,12 @@ def _isolated_config(tmp_path, *, agent="codex"):
             crem_db=crem,
             agent_provider=agent,
             agent_model="test-model",
+            agent_provider_config=local,
         ),
         agent=agent,
         model="test-model",
+        rollover_context_tokens=(24_576 if agent == "local" else 64_000),
+        local_base_url=("http://127.0.0.1:8080/v1" if agent == "local" else None),
     )
 
 
@@ -108,7 +115,120 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     assert "CREM_AGENT_PROTEIN_H_PATH" in command
     assert "CREM_AGENT_ACTIVE_SITE_PATH" in command
     assert "CREM_AGENT_MANAGEMENT_TOKEN" not in command
+
+
+def test_local_bwrap_uses_same_policy_without_provider_or_auth_mount(tmp_path):
+    config = _isolated_config(tmp_path, agent="local")
+    sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
+    for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    (sandbox / "runtime" / "passwd").write_text("agent:x:1:1::/workspace/home:/bin/sh\n")
+    (sandbox / "runtime" / "group").write_text("agent:x:1:\n")
+    snapshot = sandbox / "state" / "run.sqlite3"
+    snapshot.parent.mkdir()
+    snapshot.touch()
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    socket_dir = tmp_path / "socket"
+    socket_dir.mkdir()
+    provider_home = sandbox / "provider-home" / "local"
+    provider_home.mkdir(parents=True)
+
+    command = build_bwrap_command(
+        config, sandbox, socket_dir / "agent.sock", snapshot, inputs,
+        provider_home, None, Path("/usr/bin/bwrap"),
+    )
+    mounts = _mount_pairs(command)
+    assert not any(target.startswith("/workspace/tool/provider-runtime/node_modules")
+                   for _kind, _source, target in mounts)
+    assert not any(".claude" in source or ".codex" in source
+                   for _kind, source, _target in mounts)
+    assert "--local-base-url" in command
+    assert "CREM_AGENT_LOCAL_API_KEY" not in command
+
+
+def test_subscription_provider_rejects_local_credential_options(tmp_path):
+    key_file = tmp_path / "local.key"
+    key_file.write_text("secret", encoding="utf-8")
+    config = replace(_isolated_config(tmp_path), local_api_key_file=key_file)
+
+    with pytest.raises(ConfigurationError, match="require --agent local"):
+        config.validate()
+
+
+def test_local_preflight_and_launch_share_mount_builder(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="local")
+    sandbox = tmp_path / "sandbox"
+    for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    (sandbox / "runtime" / "passwd").write_text("x")
+    (sandbox / "runtime" / "group").write_text("x")
+    provider_home = sandbox / "provider-home"
+    provider_home.mkdir()
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    socket_dir = tmp_path / "socket"
+    socket_dir.mkdir()
+    snapshot = tmp_path / "run.sqlite3"
+    snapshot.touch()
+    commands = []
+
+    def fake_run(command, purpose, **_kwargs):
+        commands.append((purpose, command))
+        output = json.dumps({
+            "ok": True,
+            "result": {"reported_model": "test-model", "models_object": "list"},
+        })
+        return SimpleNamespace(returncode=0, stdout=output)
+
+    monkeypatch.setattr("crem_agent.isolated._run_sandbox_preflight_command", fake_run)
+    preflight_isolated_provider(
+        config, sandbox, provider_home, None, Path("/usr/bin/bwrap")
+    )
+    production = build_bwrap_command(
+        config, sandbox, socket_dir / "agent.sock", snapshot, inputs,
+        provider_home, None, Path("/usr/bin/bwrap"),
+    )
+    assert len(commands) == 2
+    production_targets = [
+        (kind, target) for kind, _source, target in _mount_pairs(production)
+    ]
+    for _purpose, command in commands:
+        assert [
+            (kind, target) for kind, _source, target in _mount_pairs(command)
+        ] == production_targets
     assert command[-2:] != [] and "/workspace/work" in command
+
+
+def test_local_preflight_preserves_structured_provider_failure(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="local")
+    sandbox = tmp_path / "sandbox"
+    for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    (sandbox / "runtime" / "passwd").write_text("x")
+    (sandbox / "runtime" / "group").write_text("x")
+    provider_home = sandbox / "provider-home"
+    provider_home.mkdir()
+
+    calls = 0
+
+    def fake_run(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return SimpleNamespace(returncode=0, stdout="")
+        return SimpleNamespace(returncode=2, stdout=json.dumps({
+            "ok": False, "error": "LocalProviderError",
+            "message": "local inference server request failed",
+            "details": {"category": "UNAVAILABLE", "retryable": True},
+        }))
+
+    monkeypatch.setattr("crem_agent.isolated._run_sandbox_preflight_command", fake_run)
+    with pytest.raises(LocalProviderError) as captured:
+        preflight_isolated_provider(
+            config, sandbox, provider_home, None, Path("/usr/bin/bwrap")
+        )
+    assert captured.value.details == {"category": "UNAVAILABLE", "retryable": True}
 
 
 def test_service_socket_runtime_path_is_private_short_and_workspace_independent(tmp_path):
@@ -495,9 +615,10 @@ def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
     assert not config.state_root.exists()
 
 
+@pytest.mark.parametrize("agent", ["codex", "local"])
 def test_provider_sandbox_preflight_fails_before_creating_authoritative_state(
-        tmp_path, monkeypatch):
-    config = _isolated_config(tmp_path)
+        tmp_path, monkeypatch, agent):
+    config = _isolated_config(tmp_path, agent=agent)
     executable = tmp_path / "executable"
     executable.write_bytes(b"\x7fELFbinary")
     executable.chmod(0o700)
@@ -508,7 +629,9 @@ def test_provider_sandbox_preflight_fails_before_creating_authoritative_state(
     monkeypatch.setattr("crem_agent.isolated.prepare_provider_home", lambda *_args: None)
     monkeypatch.setattr(
         "crem_agent.isolated.preflight_isolated_provider",
-        lambda *_args: (_ for _ in ()).throw(ConfigurationError("provider preflight failed")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ConfigurationError("provider preflight failed")
+        ),
     )
 
     with pytest.raises(ConfigurationError, match="provider preflight failed"):

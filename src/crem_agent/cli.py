@@ -15,12 +15,61 @@ from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
 from .config import RunConfig
 from .errors import AgentToolError
 from .isolated import IsolatedRunConfig, run_isolated
+from .local_provider import LocalProviderConfig
 from .rpc import DEFAULT_SOCKET, call as rpc_call
 from .service import AgentService, initialize_run
 from .tool_api import dispatch_tool
 
 
 MAX_CALL_PAYLOAD_BYTES = 1024 * 1024
+
+
+def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key: bool) -> None:
+    parser.add_argument("--local-base-url", help="loopback OpenAI-compatible endpoint ending in /v1")
+    if include_key:
+        parser.add_argument(
+            "--local-api-key-file", type=Path,
+            help="optional API key file; alternatively set CREM_AGENT_LOCAL_API_KEY",
+        )
+    parser.add_argument("--local-timeout", type=float, default=900.0, metavar="SECONDS")
+    parser.add_argument("--local-max-context-tokens", type=int, default=32_768)
+    parser.add_argument("--local-max-output-tokens", type=int, default=4_096)
+    parser.add_argument("--local-temperature", type=float, default=0.2)
+    parser.add_argument("--local-top-p", type=float, default=0.9)
+    parser.add_argument("--local-seed", type=int, default=0)
+    parser.add_argument(
+        "--local-backend", default="openai-compatible",
+        help="operator-declared backend provenance, e.g. llama.cpp, vllm, sglang, or other",
+    )
+    parser.add_argument("--local-model-sha256")
+    parser.add_argument("--local-backend-version")
+
+
+def _local_provider_kwargs(args) -> dict:
+    return {
+        "local_base_url": args.local_base_url,
+        "local_timeout_seconds": args.local_timeout,
+        "local_max_context_tokens": args.local_max_context_tokens,
+        "local_max_output_tokens": args.local_max_output_tokens,
+        "local_temperature": args.local_temperature,
+        "local_top_p": args.local_top_p,
+        "local_seed": args.local_seed,
+        "local_backend": args.local_backend,
+        "local_model_sha256": args.local_model_sha256,
+        "local_backend_version": args.local_backend_version,
+    }
+
+
+def _rollover_context_tokens(args) -> int:
+    if args.rollover_context_tokens is not None:
+        return args.rollover_context_tokens
+    return 24_576 if args.agent == "local" else 64_000
+
+
+def _session_rollover_every(args, provider: str) -> int:
+    if args.session_rollover_every is not None:
+        return args.session_rollover_every
+    return 0 if provider == "local" else 1
 
 
 def _bounded_payload_text(text: str) -> str:
@@ -100,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--docking-config", type=Path)
     init.add_argument("--receptor", type=Path)
     init.add_argument("--protonation")
-    init.add_argument("--agent-provider", choices=("codex", "claude"), default="codex")
+    init.add_argument("--agent-provider", choices=("codex", "claude", "local"), default="codex")
     init.add_argument("--agent-model")
     init.add_argument("--seed", type=int)
     init.add_argument("--max-successful-dockings", type=int, default=1000)
@@ -118,15 +167,16 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     init_rollover = init.add_mutually_exclusive_group()
     init_rollover.add_argument(
-        "--session-rollover-every", type=int, default=1, metavar="N",
-        help="start a fresh provider session every N completed iterations (default: 1)",
+        "--session-rollover-every", type=int, default=None, metavar="N",
+        help="start a fresh session every N completed iterations (default: 1; local: disabled)",
     )
     init_rollover.add_argument(
         "--no-session-rollover", dest="session_rollover_every",
         action="store_const", const=0, help="keep one provider session for the complete run",
     )
     init.add_argument("--input-seeds", type=Path)
-    run = sub.add_parser("run", help="start or resume a subscription-authenticated Codex/Claude policy")
+    _add_local_provider_options(init, include_key=False)
+    run = sub.add_parser("run", help="start or resume the configured autonomous policy provider")
     run_target = run.add_mutually_exclusive_group(required=True)
     run_target.add_argument("--run", dest="run_id",
                             help="production run ID resolved by the isolated service")
@@ -135,8 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
     run.add_argument("--local-dev", action="store_true",
                      help="acknowledge that --db has only an advisory, same-user trust boundary")
-    run.add_argument("--agent", choices=("codex", "claude"), default="codex",
-                     help="subscription CLI used as the molecular-search policy")
+    run.add_argument("--agent", choices=("codex", "claude", "local"), default="codex",
+                     help="provider used as the molecular-search policy")
     run.add_argument("--model", help="exact provider model identifier; preserved across resume")
     run.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"),
                      help="provider reasoning effort; validated per agent and preserved across resume")
@@ -149,15 +199,15 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-stalled-turns", type=int, default=3,
                      help="fail resumably after this many no-progress Codex turns")
     run.add_argument("--rollover-context-size", dest="rollover_context_tokens",
-                     type=int, default=64_000,
-                     help="checkpoint and roll over after a provider invocation reports a "
-                          "request at this context size; 0 disables the context trigger")
+                     type=int, default=None,
+                     help="checkpoint/roll over at this context size (default: 64000; local: 24576)")
     run.add_argument("--rollover-provider-requests", type=int, default=20,
                      help="deterministic fallback trigger when provider usage is "
                           "unreported; 0 disables the request cap")
     run.add_argument("--claude-tools", default="Bash,Read,Write",
                      help='comma-separated built-in Claude tools to load ("default" for '
                           "Claude's full set); has no effect for --agent codex")
+    _add_local_provider_options(run, include_key=False)
     isolated = sub.add_parser(
         "isolated-run",
         help="initialize/resume and run an autonomous agent in an automatic Bubblewrap sandbox",
@@ -178,7 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--docking-config", type=Path)
     isolated.add_argument("--receptor", type=Path)
     isolated.add_argument("--protonation")
-    isolated.add_argument("--agent", choices=("codex", "claude"), default="codex")
+    isolated.add_argument("--agent", choices=("codex", "claude", "local"), default="codex")
     isolated.add_argument("--model", required=True)
     isolated.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"))
     isolated.add_argument("--seed", type=int)
@@ -198,8 +248,8 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     isolated_rollover = isolated.add_mutually_exclusive_group()
     isolated_rollover.add_argument(
-        "--session-rollover-every", type=int, default=1, metavar="N",
-        help="start a fresh provider session every N completed iterations (default: 1)",
+        "--session-rollover-every", type=int, default=None, metavar="N",
+        help="start a fresh session every N completed iterations (default: 1; local: disabled)",
     )
     isolated_rollover.add_argument(
         "--no-session-rollover", dest="session_rollover_every",
@@ -224,9 +274,10 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--max-agent-turns", type=int, default=0)
     isolated.add_argument("--max-stalled-turns", type=int, default=3)
     isolated.add_argument("--rollover-context-size", dest="rollover_context_tokens",
-                          type=int, default=64_000)
+                          type=int, default=None)
     isolated.add_argument("--rollover-provider-requests", type=int, default=20)
     isolated.add_argument("--claude-tools", default="Bash,Read,Write")
+    _add_local_provider_options(isolated, include_key=True)
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
     target.add_argument("--run", help="production run ID resolved by the isolated service")
@@ -314,6 +365,31 @@ def main(argv: list[str] | None = None) -> int:
             input_seeds = kwargs.pop("input_seeds")
             output = kwargs.pop("output")
             backend = kwargs.pop("backend")
+            local_values = {
+                key: kwargs.pop(key)
+                for key in tuple(kwargs)
+                if key.startswith("local_")
+            }
+            if kwargs["agent_provider"] == "local":
+                provider_config = LocalProviderConfig(
+                    base_url=local_values.pop("local_base_url") or "",
+                    model=kwargs.get("agent_model") or "",
+                    **{
+                        "timeout_seconds": local_values["local_timeout"],
+                        "max_context_tokens": local_values["local_max_context_tokens"],
+                        "max_output_tokens": local_values["local_max_output_tokens"],
+                        "temperature": local_values["local_temperature"],
+                        "top_p": local_values["local_top_p"],
+                        "seed": local_values["local_seed"],
+                        "backend": local_values["local_backend"],
+                        "model_sha256": local_values["local_model_sha256"],
+                        "backend_version": local_values["local_backend_version"],
+                    },
+                )
+                kwargs["agent_provider_config"] = provider_config.provenance()
+            kwargs["session_rollover_every"] = _session_rollover_every(
+                args, kwargs["agent_provider"],
+            )
             if kwargs.get("ncpu") is None:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
@@ -332,9 +408,10 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace, analysis_prefix=args.analysis_prefix,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
-                rollover_context_tokens=args.rollover_context_tokens,
+                rollover_context_tokens=_rollover_context_tokens(args),
                 rollover_provider_requests=args.rollover_provider_requests,
                 claude_tools=args.claude_tools,
+                **_local_provider_kwargs(args),
             ))
         elif args.command == "isolated-run":
             state_root = args.state_root
@@ -356,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
                     "compatible_query_memory_mb", "session_rollover_every",
                 )
             }
+            run_kwargs["session_rollover_every"] = _session_rollover_every(args, args.agent)
             if args.ncpu is not None:
                 run_kwargs["ncpu"] = args.ncpu
             run_config = RunConfig(
@@ -363,6 +441,16 @@ def main(argv: list[str] | None = None) -> int:
                 docking_backend=args.backend,
                 agent_provider=args.agent,
                 agent_model=args.model,
+                agent_provider_config=(LocalProviderConfig(
+                    base_url=args.local_base_url or "", model=args.model,
+                    timeout_seconds=args.local_timeout,
+                    max_context_tokens=args.local_max_context_tokens,
+                    max_output_tokens=args.local_max_output_tokens,
+                    temperature=args.local_temperature, top_p=args.local_top_p,
+                    seed=args.local_seed, backend=args.local_backend,
+                    model_sha256=args.local_model_sha256,
+                    backend_version=args.local_backend_version,
+                ).provenance() if args.agent == "local" else {}),
                 **run_kwargs,
             )
             result = _run_isolated(IsolatedRunConfig(
@@ -379,9 +467,11 @@ def main(argv: list[str] | None = None) -> int:
                 bwrap_executable=args.bwrap_executable,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
-                rollover_context_tokens=args.rollover_context_tokens,
+                rollover_context_tokens=_rollover_context_tokens(args),
                 rollover_provider_requests=args.rollover_provider_requests,
                 claude_tools=args.claude_tools,
+                local_api_key_file=args.local_api_key_file,
+                **_local_provider_kwargs(args),
             ))
         else:
             payload = _payload(args.json, args.json_file)
