@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from crem_agent.cli import build_parser
+from crem_agent.cli import _session_rollover_every, build_parser
 from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationError,
                                SessionRolloverRequiredError, StateError)
 from crem_agent.schema import connect
@@ -445,12 +445,15 @@ def test_session_rollover_cli_defaults_and_overrides():
         "isolated-run", "--run", "test", "--workspace-root", "/tmp/work",
         "--crem-db", "/tmp/v2.db", "--model", "test-model",
     ]
-    assert parser.parse_args(common).session_rollover_every == 1
+    assert _session_rollover_every(parser.parse_args(common), "codex") == 1
+    assert _session_rollover_every(parser.parse_args([*common, "--agent", "local"]), "local") == 0
     assert parser.parse_args([*common, "--session-rollover-every", "5"]).session_rollover_every == 5
     assert parser.parse_args([*common, "--no-session-rollover"]).session_rollover_every == 0
 
 
-@pytest.mark.parametrize("provider,model", [("codex", "gpt-test"), ("claude", "sonnet")])
+@pytest.mark.parametrize("provider,model", [
+    ("codex", "gpt-test"), ("claude", "sonnet"), ("local", "qwen-test"),
+])
 def test_provider_session_lifecycle_is_provider_independent(run_db, repo, provider, model):
     with connect(run_db) as conn:
         conn.execute(

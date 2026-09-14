@@ -447,16 +447,17 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
             """INSERT INTO run_metadata(id,run_start,tool_git_commit,tool_source_sha256,crem_git_commit,crem_version,crem_db_path,
                crem_db_identity_json,crem_db_schema,crem_set,receptor_sha256,docking_config_sha256,docking_backend,
                docking_score_direction,
-               docking_backend_version,protonation_config,agent_provider,agent_model,agent_environment_json,dependency_versions_json,
+               docking_backend_version,protonation_config,agent_provider,agent_model,agent_provider_config_json,
+               agent_environment_json,dependency_versions_json,
                random_seed,property_limits_json,radius_min,radius_max,n_seeds,max_successful_dockings,max_dock_batch,
                top_n,min_top_scaffolds,max_ringless_fraction,store_shortlist,ncpu,session_rollover_every,config_json)
-               VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (utcnow(), _tool_commit(root), tool_source_hash, _crem_commit(versions["crem"] or ""), versions["crem"] or "UNKNOWN",
              str(config.crem_db.resolve()), canonical_json(file_identity(config.crem_db)),
              crem_database.info["version"], config.crem_set,
              receptor_hash, dock_hash,
              config.docking_backend, score_direction, versions.get("easydock"), canonical_json(protonation),
-             config.agent_provider, config.agent_model,
+             config.agent_provider, config.agent_model, canonical_json(config.agent_provider_config),
              canonical_json({"python": os.sys.version.split()[0], "platform": os.sys.platform}),
              canonical_json(dependency_metadata), master_seed, canonical_json(config.limits.__dict__), config.radius_min,
              config.radius_max, config.n_seeds, config.max_successful_dockings, config.max_dock_batch, config.top_n,
@@ -674,6 +675,7 @@ class AgentService:
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
                 "allow_agent_early_stop": expected.allow_agent_early_stop,
                 "session_rollover_every": expected.session_rollover_every,
+                "agent_provider_config": expected.agent_provider_config,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
@@ -684,6 +686,8 @@ class AgentService:
                     actual = stored_config.get(key)
                 elif key == "session_rollover_every":
                     actual = service.metadata[key]
+                elif key == "agent_provider_config":
+                    actual = json.loads(service.metadata["agent_provider_config_json"])
                 else:
                     actual = service.metadata[key]
                 if actual != expected_value:
@@ -818,7 +822,8 @@ class AgentService:
 
     def register_provider_session(self, session_id: str, provider: str, model: str,
                                   session_token: str | None = None,
-                                  tool_surface: str | None = None) -> dict:
+                                  tool_surface: str | None = None,
+                                  provider_metadata: dict | None = None) -> dict:
         """Persist the provider session before it can perform authoritative work."""
         if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
             raise ConfigurationError("provider session ID is invalid")
@@ -833,6 +838,13 @@ class AgentService:
                 raise ConfigurationError("Claude provider session tool surface is invalid")
         elif tool_surface is not None:
             raise ConfigurationError("tool_surface is only valid for Claude provider sessions")
+        if provider_metadata is None:
+            provider_metadata = {}
+        if not isinstance(provider_metadata, dict):
+            raise ConfigurationError("provider_metadata must be an object")
+        provider_metadata_json = canonical_json(provider_metadata)
+        if len(provider_metadata_json.encode()) > 16 * 1024:
+            raise ConfigurationError("provider_metadata exceeds 16 KiB")
         if session_token is not None and (
             not isinstance(session_token, str) or len(session_token) < 32
         ):
@@ -852,6 +864,8 @@ class AgentService:
                     raise StateError("provider session identity conflicts with persistent history")
                 if existing["tool_surface"] != tool_surface:
                     raise StateError("provider session tool surface conflicts with persistent history")
+                if existing["provider_metadata_json"] != provider_metadata_json:
+                    raise StateError("provider session metadata conflicts with persistent history")
                 if existing["status"] != "ACTIVE":
                     raise SessionRolloverRequiredError("provider session is already retired")
                 if token_sha256 is not None:
@@ -911,15 +925,16 @@ class AgentService:
             now = utcnow()
             conn.execute(
                 """INSERT INTO agent_provider_sessions(
-                   session_id,provider,model,tool_surface,session_token_sha256,status,
+                   session_id,provider,model,tool_surface,provider_metadata_json,session_token_sha256,status,
                    started_at,start_iteration)
-                   VALUES (?,?,?,?,?,'ACTIVE',?,?)""",
-                (session_id, provider, model, tool_surface, token_sha256, now, start_iteration),
+                   VALUES (?,?,?,?,?,?,'ACTIVE',?,?)""",
+                (session_id, provider, model, tool_surface, provider_metadata_json,
+                 token_sha256, now, start_iteration),
             )
             conn.commit()
         return {
             "session_id": session_id, "provider": provider, "model": model,
-            "tool_surface": tool_surface,
+            "tool_surface": tool_surface, "provider_metadata": provider_metadata,
             "status": "ACTIVE", "started_at": now, "start_iteration": start_iteration,
             "already_registered": False,
         }
@@ -1481,6 +1496,32 @@ class AgentService:
                 }
 
         return summarize_provider_events(archived_events(), self.metadata["agent_provider"])
+
+    def get_local_session_replay(self, session_id: str) -> dict:
+        """Return bounded active local-provider events to the outside runner only."""
+        if not isinstance(session_id, str) or _PROVIDER_SESSION_ID.fullmatch(session_id) is None:
+            raise ConfigurationError("provider session ID is invalid")
+        with connect(self.db_path, readonly=True) as conn:
+            session = conn.execute(
+                "SELECT provider,status FROM agent_provider_sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if session is None or session["provider"] != "local" or session["status"] != "ACTIVE":
+                raise StateError("local replay requires the active local provider session")
+            rows = list(conn.execute(
+                "SELECT * FROM agent_provider_history_events WHERE session_id=? ORDER BY sequence",
+                (session_id,),
+            ))
+        events = []
+        size = 0
+        for row in rows:
+            event = self._read_history_payload(row)["event"]
+            encoded = canonical_json(event).encode()
+            size += len(encoded)
+            if size > 4 * 1024 * 1024:
+                raise StateError("active local provider replay exceeds 4 MiB")
+            events.append(event)
+        return {"session_id": session_id, "events": events, "bytes": size}
 
     @staticmethod
     def _history_limit(value: int, *, maximum: int) -> int:

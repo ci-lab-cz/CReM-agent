@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -142,8 +142,9 @@ def _create_base(conn: sqlite3.Connection) -> None:
             docking_backend_version TEXT,
             protonation_config TEXT,
             agent_provider TEXT NOT NULL DEFAULT 'codex'
-              CHECK (agent_provider IN ('codex','claude')),
+              CHECK (agent_provider IN ('codex','claude','local')),
             agent_model TEXT,
+            agent_provider_config_json TEXT NOT NULL DEFAULT '{}',
             agent_environment_json TEXT NOT NULL,
             dependency_versions_json TEXT NOT NULL,
             random_seed INTEGER NOT NULL,
@@ -345,9 +346,10 @@ def _create_base(conn: sqlite3.Connection) -> None:
         );
         CREATE TABLE IF NOT EXISTS agent_provider_sessions (
             session_id TEXT PRIMARY KEY,
-            provider TEXT NOT NULL CHECK (provider IN ('codex','claude')),
+            provider TEXT NOT NULL CHECK (provider IN ('codex','claude','local')),
             model TEXT NOT NULL,
             tool_surface TEXT,
+            provider_metadata_json TEXT NOT NULL DEFAULT '{}',
             session_token_sha256 TEXT,
             status TEXT NOT NULL CHECK (status IN ('ACTIVE','RETIRED','TERMINAL')),
             started_at TEXT NOT NULL,
@@ -362,7 +364,7 @@ def _create_base(conn: sqlite3.Connection) -> None:
             rollover_id INTEGER PRIMARY KEY AUTOINCREMENT,
             completed_iteration INTEGER NOT NULL UNIQUE
               REFERENCES agent_iterations(iteration_id),
-            provider TEXT NOT NULL CHECK (provider IN ('codex','claude')),
+            provider TEXT NOT NULL CHECK (provider IN ('codex','claude','local')),
             model TEXT NOT NULL,
             retired_session_id TEXT NOT NULL UNIQUE
               REFERENCES agent_provider_sessions(session_id),
@@ -536,6 +538,8 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("ALTER TABLE run_metadata ADD COLUMN crem_db_identity_json TEXT NOT NULL DEFAULT '{}'")
         if "agent_provider" not in metadata_columns:
             conn.execute("ALTER TABLE run_metadata ADD COLUMN agent_provider TEXT NOT NULL DEFAULT 'codex'")
+        if "agent_provider_config_json" not in metadata_columns:
+            conn.execute("ALTER TABLE run_metadata ADD COLUMN agent_provider_config_json TEXT NOT NULL DEFAULT '{}'")
         if "session_rollover_every" not in metadata_columns:
             conn.execute(
                 "ALTER TABLE run_metadata ADD COLUMN session_rollover_every INTEGER NOT NULL DEFAULT 1"
@@ -545,6 +549,8 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("ALTER TABLE agent_provider_sessions ADD COLUMN session_token_sha256 TEXT")
         if "tool_surface" not in provider_session_columns:
             conn.execute("ALTER TABLE agent_provider_sessions ADD COLUMN tool_surface TEXT")
+        if "provider_metadata_json" not in provider_session_columns:
+            conn.execute("ALTER TABLE agent_provider_sessions ADD COLUMN provider_metadata_json TEXT NOT NULL DEFAULT '{}'")
         iteration_columns = _columns(conn, "agent_iterations")
         if "number_transformation_steps" not in iteration_columns:
             conn.execute("ALTER TABLE agent_iterations ADD COLUMN number_transformation_steps INTEGER NOT NULL DEFAULT 0")

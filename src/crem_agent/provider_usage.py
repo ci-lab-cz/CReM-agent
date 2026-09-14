@@ -192,14 +192,69 @@ def _summarize_codex_events(events: list[object]) -> dict | None:
     }
 
 
+def _summarize_local_events(events: list[object]) -> dict | None:
+    observed_sessions: set[str] = set()
+    requests: dict[tuple[str, str], set[tuple[int, int]]] = {}
+    failed_requests: set[tuple[str, str]] = set()
+    for index, stored in enumerate(events):
+        event = stored.get("event", stored) if isinstance(stored, dict) else None
+        if not isinstance(event, dict):
+            continue
+        session_id = stored.get("provider_session_id") if isinstance(stored, dict) else None
+        if not isinstance(session_id, str) or not session_id:
+            session_id = "__unscoped"
+        event_type = event.get("type")
+        if event_type not in {"local.request.completed", "local.request.failed"}:
+            continue
+        observed_sessions.add(session_id)
+        if event_type == "local.request.failed":
+            event_key = stored.get("provider_event_key") if isinstance(stored, dict) else None
+            failed_requests.add((
+                session_id,
+                event_key if isinstance(event_key, str) and event_key else f"__event_{index}",
+            ))
+            continue
+        request_id = event.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            request_id = f"__event_{index}"
+        usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+        requests.setdefault((session_id, request_id), set()).add((
+            usage_value(usage.get("prompt_tokens")),
+            usage_value(usage.get("completion_tokens")),
+        ))
+    if not requests and not failed_requests:
+        return None
+    conflicting = {identity for identity, values in requests.items() if len(values) > 1}
+    valid = {
+        identity: next(iter(values))
+        for identity, values in requests.items() if identity not in conflicting
+    }
+    status = "INCONSISTENT" if conflicting else "INCOMPLETE" if failed_requests else "COMPLETE"
+    return {
+        "provider": "local", "status": status, "complete": status == "COMPLETE",
+        "sessions_count": len(observed_sessions), "records": len(valid),
+        "conflicting_terminal_sessions": 0,
+        "missing_terminal_sessions": 0,
+        "conflicting_terminal_turns": len(conflicting),
+        "missing_terminal_turns": len(failed_requests),
+        "turns_count": len(requests) + len(failed_requests),
+        "input_tokens": sum(value[0] for value in valid.values()),
+        "cache_write_tokens": 0, "cache_read_tokens": 0,
+        "output_tokens": sum(value[1] for value in valid.values()),
+        "reasoning_output_tokens": 0,
+    }
+
+
 def summarize_provider_events(events: Iterable[object], provider: str) -> dict | None:
     """Deduplicate and total provider-reported usage from stored event objects."""
-    if provider not in {"claude", "codex"}:
+    if provider not in {"claude", "codex", "local"}:
         raise ConfigurationError(f"unsupported autonomous agent provider: {provider}")
     stored_events = list(events)
     if provider == "claude":
         return _summarize_claude_events(stored_events)
-    return _summarize_codex_events(stored_events)
+    if provider == "codex":
+        return _summarize_codex_events(stored_events)
+    return _summarize_local_events(stored_events)
 
 
 def summarize_provider_usage(event_log: Path, provider: str) -> dict | None:

@@ -41,9 +41,16 @@ class RunConfig:
     max_path_steps: int | None = None
     compatible_query_timeout_seconds: float = 360.0
     compatible_query_memory_mb: int = 8192
-    session_rollover_every: int = 1
+    session_rollover_every: int | None = None
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
+    agent_provider_config: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.session_rollover_every is None:
+            object.__setattr__(
+                self, "session_rollover_every", 0 if self.agent_provider == "local" else 1,
+            )
 
     def validate(self) -> None:
         if not self.crem_db.is_file():
@@ -71,12 +78,26 @@ class RunConfig:
             raise ConfigurationError("compatible_query_timeout_seconds must be positive")
         if self.compatible_query_memory_mb < 1024:
             raise ConfigurationError("compatible_query_memory_mb must be at least 1024")
-        if self.session_rollover_every < 0:
+        if self.session_rollover_every is None or self.session_rollover_every < 0:
             raise ConfigurationError("session_rollover_every must be non-negative")
         if self.docking_score_direction not in (None, "minimize", "maximize"):
             raise ConfigurationError("docking_score_direction must be minimize, maximize, or omitted")
-        if self.agent_provider not in ("codex", "claude"):
-            raise ConfigurationError("agent_provider must be codex or claude")
+        if self.agent_provider not in ("codex", "claude", "local"):
+            raise ConfigurationError("agent_provider must be codex, claude, or local")
+        if not isinstance(self.agent_provider_config, dict):
+            raise ConfigurationError("agent_provider_config must be an object")
+        if self.agent_provider != "local" and self.agent_provider_config:
+            raise ConfigurationError("agent_provider_config is only valid for the local provider")
+        if self.agent_provider == "local":
+            from .local_provider import LocalProviderConfig
+
+            local_config = dict(self.agent_provider_config)
+            if local_config.pop("tool_mode", "structured-command") != "structured-command":
+                raise ConfigurationError("unsupported local provider tool mode")
+            try:
+                LocalProviderConfig(**local_config).validate()
+            except TypeError as exc:
+                raise ConfigurationError("local provider configuration has invalid fields") from exc
 
     def serializable(self) -> dict:
         value = asdict(self)

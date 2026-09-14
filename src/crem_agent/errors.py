@@ -76,3 +76,13 @@ class QueryTooBroadError(AgentToolError):
     def __init__(self, message: str, *, details: dict):
         super().__init__(message)
         self.details = details
+
+
+class LocalProviderError(AgentToolError):
+    """Safe classification of failures from an operator-managed local LLM server."""
+
+    error_code = "LocalProviderError"
+
+    def __init__(self, message: str, *, category: str):
+        super().__init__(message)
+        self.details = {"category": category, "retryable": category in {"UNAVAILABLE", "TIMEOUT", "SERVER_ERROR"}}

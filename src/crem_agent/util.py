@@ -214,8 +214,8 @@ _PROVIDER_SENSITIVE_TEXT = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(
-        r"(?i)\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
-        r"password|passwd|secret)(?:\s*[:=]\s*|\s+)([^\s,;'\"\)\]}]+)"
+        r"(?i)(?<![A-Za-z0-9])(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+        r"session[_-]?token|password|passwd|secret)(?:\s*[:=]\s*|\s+)([^\s,;'\"\)\]}]+)"
     ),
 )
 _PROVIDER_FILE_URL = re.compile(r"(?i)\bfile://[^\s\"'<>]+")
@@ -224,7 +224,7 @@ _PROVIDER_SENSITIVE_FIELDS = frozenset({
     "authorization", "credential", "api_key", "apikey", "access_token", "accesstoken",
     "refresh_token", "refreshtoken", "password", "passwd", "private_key", "privatekey",
     "secret", "client_secret", "clientsecret", "api_token", "apitoken", "auth_token",
-    "authtoken", "bearer_token", "bearertoken",
+    "authtoken", "bearer_token", "bearertoken", "session_token", "sessiontoken",
 })
 
 

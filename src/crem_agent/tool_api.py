@@ -23,14 +23,15 @@ ALLOWED_TOOLS = frozenset({
     "inspect_molecule", "inspect_pose", "get_pose_atoms", "inspect_target", "analyze_interactions",
     "get_interaction_details",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
-    "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff",
+    "register_provider_session", "archive_provider_event", "get_provider_usage",
+    "get_local_session_replay", "get_current_handoff",
     "record_open_iteration_checkpoint", "retire_provider_session",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
     "stop_run", "summary",
 })
 RUNNER_MANAGED_TOOLS = frozenset({
     "register_provider_session", "archive_provider_event", "get_provider_usage",
-    "retire_provider_session",
+    "get_local_session_replay", "retire_provider_session",
 })
 
 
@@ -43,6 +44,7 @@ TOOL_PARAM_SCHEMAS = {
         "inspect_run_state", "resume_run", "inspect_crem_db", "get_budget_status",
         "get_top100_status", "get_current_handoff", "get_provider_usage", "summary",
     )},
+    "get_local_session_replay": _schema("session_id"),
     "query_seed_fragments": _schema(optional="limit offset min_frequency"),
     "select_crem_seeds": _schema("selections"),
     "inspect_fragment": _schema("fragment_id radius"),
@@ -95,7 +97,7 @@ TOOL_PARAM_SCHEMAS = {
     "finish_iteration": _schema("iteration observation conclusion ranking_method state"),
     "record_agent_state": _schema("iteration observation conclusion ranking_method state"),
     "register_provider_session": _schema(
-        "session_id provider model", "session_token tool_surface"
+        "session_id provider model", "session_token tool_surface provider_metadata"
     ),
     "archive_provider_event": _schema(
         "session_id event recorded_at event_key provider_invocation_id",
@@ -295,6 +297,8 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.archive_provider_event(**p)
     if tool == "get_provider_usage":
         return service.provider_usage()
+    if tool == "get_local_session_replay":
+        return service.get_local_session_replay(**p)
     if tool == "list_provider_sessions":
         return service.list_provider_sessions(**p)
     if tool == "search_session_history":
