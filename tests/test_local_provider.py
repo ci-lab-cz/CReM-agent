@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import urllib.error
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,6 +52,17 @@ def _provider(*responses):
     return provider
 
 
+def _reasoning_provider(*responses, effort="high", max_output_tokens=8_192):
+    provider = LocalHTTPProvider(LocalProviderConfig(
+        base_url="http://127.0.0.1:8080/v1", model="gpt-oss-120b",
+        backend="vllm", reasoning_effort=effort,
+        max_context_tokens=32_768, max_output_tokens=max_output_tokens,
+        temperature=1.0, top_p=1.0,
+    ))
+    provider._opener = _Opener(responses)
+    return provider
+
+
 @pytest.mark.parametrize("url", [
     "https://127.0.0.1:8080/v1",
     "http://example.org:8080/v1",
@@ -90,7 +102,62 @@ def test_local_provider_uses_one_transport_for_backend_provenance(backend):
     assert result["action"]["action"] == "yield"
     request = provider._opener.requests[0][0]
     assert request.full_url == "http://127.0.0.1:8080/v1/chat/completions"
-    assert json.loads(request.data)["response_format"]["type"] == "json_schema"
+    payload = json.loads(request.data)
+    assert payload["response_format"]["type"] == "json_schema"
+    assert "reasoning_effort" not in payload
+    assert "include_reasoning" not in payload
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_vllm_reasoning_effort_is_validated_and_preserved(effort):
+    config = LocalProviderConfig(
+        base_url="http://127.0.0.1:8080/v1", model="gpt-oss-120b",
+        backend="vllm", reasoning_effort=effort,
+    )
+
+    config.validate()
+
+    assert config.provenance()["reasoning_effort"] == effort
+
+
+@pytest.mark.parametrize("effort", ["minimal", "xhigh", "max", "none", "HIGH"])
+def test_local_provider_rejects_unsupported_reasoning_effort(effort):
+    with pytest.raises(ConfigurationError, match="reasoning effort"):
+        LocalProviderConfig(
+            base_url="http://127.0.0.1:8080/v1", model="gpt-oss-120b",
+            backend="vllm", reasoning_effort=effort,
+        ).validate()
+
+
+def test_local_provider_rejects_reasoning_effort_for_unimplemented_backend():
+    with pytest.raises(ConfigurationError, match="requires backend=vllm"):
+        LocalProviderConfig(
+            base_url="http://127.0.0.1:8080/v1", model="reasoning-model",
+            backend="llama.cpp", reasoning_effort="high",
+        ).validate()
+
+
+def test_vllm_reasoning_request_uses_strict_schema_without_returned_reasoning():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _reasoning_provider({
+        "id": "req-1", "model": "gpt-oss-120b", "finish_reason": "stop",
+        "choices": [{"finish_reason": "stop", "message": {
+            "content": action, "reasoning": "unexpected private reasoning",
+        }}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 37},
+    })
+
+    result = provider.complete([{"role": "user", "content": "go"}])
+
+    payload = json.loads(provider._opener.requests[0][0].data)
+    assert payload["reasoning_effort"] == "high"
+    assert payload["include_reasoning"] is False
+    assert payload["response_format"]["json_schema"]["strict"] is True
+    assert result["content"] == json.dumps(json.loads(action), sort_keys=True, separators=(",", ":"))
+    assert "reasoning" not in result
+    assert "unexpected private reasoning" not in json.dumps(result)
 
 
 def test_local_provider_preflight_and_structured_completion():
@@ -108,6 +175,54 @@ def test_local_provider_preflight_and_structured_completion():
     payload = json.loads(request.data)
     assert payload["response_format"]["json_schema"]["strict"] is True
     assert payload["max_tokens"] == 128
+
+
+def test_reasoning_provider_preflight_checks_multi_turn_structured_output():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    response = {
+        "id": "req", "model": "gpt-oss-120b",
+        "choices": [{"finish_reason": "stop", "message": {"content": action}}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 30},
+    }
+    provider = _reasoning_provider(
+        {"object": "list", "data": [{"id": "gpt-oss-120b"}]}, response, response,
+    )
+
+    assert provider.preflight()["reported_model"] == "gpt-oss-120b"
+
+    single = json.loads(provider._opener.requests[1][0].data)
+    multi = json.loads(provider._opener.requests[2][0].data)
+    assert single["max_tokens"] == multi["max_tokens"] == 8_192
+    assert [message["role"] for message in multi["messages"]] == [
+        "system", "user", "assistant", "user",
+    ]
+    assert json.loads(multi["messages"][2]["content"])["action"] == "command"
+    assert "Command result:" in multi["messages"][3]["content"]
+
+
+def test_reasoning_provider_preflight_fails_on_empty_multi_turn_result():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _reasoning_provider(
+        {"object": "list", "data": [{"id": "gpt-oss-120b"}]},
+        {"id": "single", "model": "gpt-oss-120b",
+         "choices": [{"finish_reason": "stop", "message": {"content": action}}],
+         "usage": {"prompt_tokens": 10, "completion_tokens": 20}},
+        {"id": "multi", "model": "gpt-oss-120b",
+         "choices": [{"finish_reason": "stop", "message": {
+             "content": None, "reasoning": "private reasoning must not be exposed",
+         }}],
+         "usage": {"prompt_tokens": 30, "completion_tokens": 40}},
+    )
+
+    with pytest.raises(LocalProviderError, match="no final text content") as captured:
+        provider.preflight()
+
+    assert captured.value.details["category"] == "MALFORMED_RESPONSE"
+    assert "private reasoning" not in str(captured.value)
 
 
 def test_local_provider_preserves_reasoning_token_usage():
@@ -162,6 +277,38 @@ def test_local_provider_rejects_missing_usage():
     with pytest.raises(LocalProviderError, match="usage") as captured:
         provider.complete([{"role": "user", "content": "go"}])
     assert captured.value.details["category"] == "MALFORMED_RESPONSE"
+
+
+@pytest.mark.parametrize("content", [None, "", "   "])
+def test_local_provider_rejects_missing_or_empty_final_content(content):
+    provider = _provider({
+        "model": "qwen-test",
+        "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+    })
+
+    with pytest.raises(LocalProviderError, match="no final text content") as captured:
+        provider.complete([{"role": "user", "content": "go"}])
+
+    assert captured.value.details["category"] == "MALFORMED_RESPONSE"
+
+
+def test_local_provider_classifies_output_budget_exhaustion_without_reasoning_leak():
+    provider = _reasoning_provider({
+        "model": "gpt-oss-120b",
+        "choices": [{"finish_reason": "length", "message": {
+            "content": None, "reasoning": "private reasoning",
+        }}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 8_192},
+    })
+
+    with pytest.raises(LocalProviderError, match="exhausted its output budget") as captured:
+        provider.complete([{"role": "user", "content": "go"}])
+
+    assert captured.value.details == {
+        "category": "OUTPUT_LENGTH_EXCEEDED", "retryable": False,
+    }
+    assert "private reasoning" not in str(captured.value)
 
 
 def test_local_provider_bounds_model_metadata_and_action_message():
@@ -249,6 +396,21 @@ def test_local_provider_preflight_reports_unsupported_json_schema():
     }
 
 
+def test_local_provider_classifies_unsupported_vllm_reasoning_parameters():
+    error = urllib.error.HTTPError(
+        "http://127.0.0.1:8080/v1/chat/completions", 400, "unsupported", {},
+        io.BytesIO(b'{"error":"include_reasoning is not a recognized field"}'),
+    )
+    provider = _reasoning_provider(error)
+
+    with pytest.raises(LocalProviderError) as captured:
+        provider.complete([{"role": "user", "content": "go"}])
+
+    assert captured.value.details == {
+        "category": "REASONING_UNSUPPORTED", "retryable": False,
+    }
+
+
 def test_local_cli_selection_and_context_default():
     args = build_parser().parse_args([
         "isolated-run", "--run", "local-r0", "--workspace-root", "/tmp/work",
@@ -258,6 +420,22 @@ def test_local_cli_selection_and_context_default():
     ])
     assert args.agent == "local"
     assert _rollover_context_tokens(args) == 24_576
+
+
+def test_local_autonomous_config_accepts_only_vllm_reasoning_effort(tmp_path):
+    prefix = tmp_path / "analysis"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "bin" / "python").touch()
+    config = AutonomousConfig(
+        run_id="gpt-oss-r0", agent="local", model="gpt-oss-120b", effort="high",
+        analysis_prefix=prefix, local_base_url="http://127.0.0.1:8080/v1",
+        local_backend="vllm",
+    )
+
+    config.validate()
+
+    with pytest.raises(ConfigurationError, match="effort for local"):
+        replace(config, effort="xhigh").validate()
 
 
 def test_local_programmatic_config_uses_local_context_default():

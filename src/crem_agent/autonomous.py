@@ -304,7 +304,7 @@ class AutonomousConfig:
         valid_efforts = {
             "claude": ("low", "medium", "high", "xhigh", "max"),
             "codex": ("minimal", "low", "medium", "high", "xhigh"),
-            "local": (),
+            "local": ("low", "medium", "high"),
         }
         if self.effort is not None and self.effort not in valid_efforts[self.agent]:
             allowed = ", ".join(valid_efforts[self.agent])
@@ -333,8 +333,6 @@ class AutonomousConfig:
                     "reach the typed crem-agent CLI"
                 )
         if self.agent == "local":
-            if self.effort is not None:
-                raise ConfigurationError("reasoning effort is not supported by the local provider")
             if self.local_base_url is None or self.model is None:
                 raise ConfigurationError("local provider requires local_base_url and model")
             LocalProviderConfig(
@@ -344,6 +342,7 @@ class AutonomousConfig:
                 max_output_tokens=self.local_max_output_tokens,
                 temperature=self.local_temperature, top_p=self.local_top_p,
                 seed=self.local_seed, backend=self.local_backend,
+                reasoning_effort=self.effort,
                 model_sha256=self.local_model_sha256,
                 backend_version=self.local_backend_version,
             ).validate()
@@ -687,6 +686,7 @@ class AutonomousRunner:
                 max_output_tokens=config.local_max_output_tokens,
                 temperature=config.local_temperature, top_p=config.local_top_p,
                 seed=config.local_seed, backend=config.local_backend,
+                reasoning_effort=config.effort,
                 model_sha256=config.local_model_sha256,
                 backend_version=config.local_backend_version,
             ), api_key=api_key)

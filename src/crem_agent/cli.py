@@ -151,6 +151,8 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--protonation")
     init.add_argument("--agent-provider", choices=("codex", "claude", "local"), default="codex")
     init.add_argument("--agent-model")
+    init.add_argument("--effort", choices=("low", "medium", "high"),
+                      help="local vLLM reasoning effort recorded in immutable provenance")
     init.add_argument("--seed", type=int)
     init.add_argument("--max-successful-dockings", type=int, default=1000)
     init.add_argument(
@@ -365,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
             input_seeds = kwargs.pop("input_seeds")
             output = kwargs.pop("output")
             backend = kwargs.pop("backend")
+            effort = kwargs.pop("effort")
             local_values = {
                 key: kwargs.pop(key)
                 for key in tuple(kwargs)
@@ -374,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                 provider_config = LocalProviderConfig(
                     base_url=local_values.pop("local_base_url") or "",
                     model=kwargs.get("agent_model") or "",
+                    reasoning_effort=effort,
                     **{
                         "timeout_seconds": local_values["local_timeout"],
                         "max_context_tokens": local_values["local_max_context_tokens"],
@@ -387,6 +391,8 @@ def main(argv: list[str] | None = None) -> int:
                     },
                 )
                 kwargs["agent_provider_config"] = provider_config.provenance()
+            elif effort is not None:
+                raise CLIError("InvalidArguments", "initialize_run --effort requires --agent-provider local")
             kwargs["session_rollover_every"] = _session_rollover_every(
                 args, kwargs["agent_provider"],
             )
@@ -443,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
                 agent_model=args.model,
                 agent_provider_config=(LocalProviderConfig(
                     base_url=args.local_base_url or "", model=args.model,
+                    reasoning_effort=args.effort,
                     timeout_seconds=args.local_timeout,
                     max_context_tokens=args.local_max_context_tokens,
                     max_output_tokens=args.local_max_output_tokens,

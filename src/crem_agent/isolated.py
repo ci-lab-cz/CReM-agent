@@ -138,6 +138,7 @@ class IsolatedRunConfig:
                 max_output_tokens=self.local_max_output_tokens,
                 temperature=self.local_temperature, top_p=self.local_top_p,
                 seed=self.local_seed, backend=self.local_backend,
+                reasoning_effort=self.effort,
                 model_sha256=self.local_model_sha256,
                 backend_version=self.local_backend_version,
             ).provenance()
@@ -1371,6 +1372,7 @@ for path in sys.argv[1:]:
                 max_output_tokens=config.local_max_output_tokens,
                 temperature=config.local_temperature, top_p=config.local_top_p,
                 seed=config.local_seed, backend=config.local_backend,
+                reasoning_effort=config.effort,
                 model_sha256=config.local_model_sha256,
                 backend_version=config.local_backend_version,
             )

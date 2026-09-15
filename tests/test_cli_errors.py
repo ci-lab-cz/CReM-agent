@@ -231,6 +231,46 @@ def test_cli_expected_filesystem_errors_are_structured(
     assert "Traceback" not in error["message"]
 
 
+def test_initialize_cli_records_local_vllm_reasoning_effort(
+    tmp_path, monkeypatch, capsys,
+):
+    captured = {}
+
+    def initialize(config, input_seeds):
+        captured.update({"config": config, "input_seeds": input_seeds})
+        return {"initialized": True}
+
+    monkeypatch.setattr("crem_agent.cli._initialize", initialize)
+    status = cli_main([
+        "initialize_run", "--output", str(tmp_path / "run.db"),
+        "--crem-db", str(tmp_path / "crem.db"),
+        "--agent-provider", "local", "--agent-model", "gpt-oss-120b",
+        "--local-base-url", "http://127.0.0.1:8000/v1",
+        "--local-backend", "vllm", "--effort", "high",
+    ])
+
+    assert status == 0
+    assert captured["input_seeds"] is None
+    assert captured["config"].agent_provider_config["reasoning_effort"] == "high"
+    assert _envelope(capsys) == {
+        "ok": True, "result": {"initialized": True},
+    }
+
+
+def test_initialize_cli_rejects_effort_for_nonlocal_provider(tmp_path, capsys):
+    status = cli_main([
+        "initialize_run", "--output", str(tmp_path / "run.db"),
+        "--crem-db", str(tmp_path / "crem.db"), "--effort", "high",
+    ])
+
+    assert status == 2
+    assert _envelope(capsys) == {
+        "ok": False,
+        "error": "InvalidArguments",
+        "message": "initialize_run --effort requires --agent-provider local",
+    }
+
+
 def test_cli_unexpected_programming_bug_still_surfaces(run_db, monkeypatch):
     monkeypatch.setattr("crem_agent.cli.AgentService.resume", lambda _path: AgentService(run_db))
 

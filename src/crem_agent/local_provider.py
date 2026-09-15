@@ -70,6 +70,7 @@ class LocalProviderConfig:
     top_p: float = 0.9
     seed: int = 0
     backend: str = "openai-compatible"
+    reasoning_effort: str | None = None
     model_sha256: str | None = None
     backend_version: str | None = None
 
@@ -103,6 +104,10 @@ class LocalProviderConfig:
                 or len(self.backend) > 128
                 or any(ord(character) < 32 for character in self.backend)):
             raise ConfigurationError("local backend must contain 1 to 128 printable characters")
+        if self.reasoning_effort not in (None, "low", "medium", "high"):
+            raise ConfigurationError("local reasoning effort must be low, medium, high, or omitted")
+        if self.reasoning_effort is not None and self.backend != "vllm":
+            raise ConfigurationError("local reasoning effort currently requires backend=vllm")
         if self.model_sha256 is not None and (
                 len(self.model_sha256) != 64
                 or any(character not in "0123456789abcdefABCDEF" for character in self.model_sha256)
@@ -120,6 +125,7 @@ class LocalProviderConfig:
             "backend": self.backend,
             "base_url": validate_local_base_url(self.base_url),
             "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
             "model_sha256": self.model_sha256.lower() if self.model_sha256 else None,
             "backend_version": self.backend_version,
             "max_context_tokens": self.max_context_tokens,
@@ -179,6 +185,9 @@ class LocalHTTPProvider:
             elif ("response_format" in detail or "json_schema" in detail
                   or "json schema" in detail or "structured output" in detail):
                 category = "STRUCTURED_OUTPUT_UNSUPPORTED"
+            elif exc.code in {400, 422} and (
+                    "reasoning_effort" in detail or "include_reasoning" in detail):
+                category = "REASONING_UNSUPPORTED"
             else:
                 category = "SERVER_ERROR"
             raise LocalProviderError(
@@ -230,14 +239,24 @@ class LocalHTTPProvider:
                 "json_schema": {"name": "crem_agent_action", "strict": True, "schema": _ACTION_SCHEMA},
             },
         }
+        if self.config.backend == "vllm" and self.config.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.config.reasoning_effort
+            payload["include_reasoning"] = False
         response = self._request("POST", "chat/completions", payload)
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise LocalProviderError("local chat response has no choice", category="MALFORMED_RESPONSE")
         message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise LocalProviderError("local chat response has no text content", category="MALFORMED_RESPONSE")
+        if not isinstance(content, str) or not content.strip():
+            if choices[0].get("finish_reason") == "length":
+                raise LocalProviderError(
+                    "local model exhausted its output budget before returning an action",
+                    category="OUTPUT_LENGTH_EXCEEDED",
+                )
+            raise LocalProviderError(
+                "local chat response has no final text content", category="MALFORMED_RESPONSE"
+            )
         try:
             action = json.loads(content)
         except json.JSONDecodeError as exc:
@@ -315,14 +334,39 @@ class LocalHTTPProvider:
 
     def preflight(self) -> dict:
         models = self.list_models()
+        output_limit = (
+            self.config.max_output_tokens
+            if self.config.reasoning_effort is not None
+            else min(128, self.config.max_output_tokens)
+        )
         result = self.complete([
             {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
             {"role": "user", "content": "Return action=yield, an empty command, and message=ready."},
-        ], max_tokens=min(128, self.config.max_output_tokens))
+        ], max_tokens=output_limit)
         if result["action"]["action"] != "yield":
             raise LocalProviderError(
                 "local model did not follow the structured-action preflight", category="INVALID_ACTION"
             )
+        if self.config.reasoning_effort is not None:
+            prior_action = json.dumps({
+                "action": "command", "command": "printf ready", "message": "preflight",
+                "timeout_seconds": 30,
+            }, sort_keys=True, separators=(",", ":"))
+            follow_up = self.complete([
+                {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
+                {"role": "user", "content": "Return one command action that prints ready."},
+                {"role": "assistant", "content": prior_action},
+                {"role": "user", "content": (
+                    "Command result:\n"
+                    '{"exit_code":0,"output":"ready","timed_out":false}\n'
+                    "Now return action=yield with an empty command."
+                )},
+            ], max_tokens=output_limit)
+            if follow_up["action"]["action"] != "yield":
+                raise LocalProviderError(
+                    "local model did not follow the multi-turn structured-action preflight",
+                    category="INVALID_ACTION",
+                )
         self.server_metadata = {
             "reported_model": result["model"],
             "models_object": models.get("object"),

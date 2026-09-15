@@ -765,6 +765,51 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
+def test_cli_preserves_local_vllm_reasoning_effort_in_immutable_config(
+        tmp_path, monkeypatch, capsys):
+    crem = tmp_path / "v2.db"
+    crem.touch()
+    observed = {}
+
+    def fake_run(config):
+        observed["config"] = config
+        return {"status": "completed"}
+
+    monkeypatch.setattr("crem_agent.cli.run_isolated", fake_run)
+    status = cli_main([
+        "isolated-run", "--run", "gpt-oss-r0",
+        "--workspace-root", str(tmp_path / "work"),
+        "--state-root", str(tmp_path / "state"),
+        "--crem-db", str(crem), "--agent", "local", "--model", "gpt-oss-120b",
+        "--local-base-url", "http://127.0.0.1:8000/v1",
+        "--local-backend", "vllm", "--effort", "high",
+        "--local-max-output-tokens", "8192",
+    ])
+
+    assert status == 0
+    config = observed["config"]
+    assert config.effort == "high"
+    assert config.run_config.agent_provider_config["reasoning_effort"] == "high"
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_isolated_resume_rejects_changed_local_reasoning_effort(tmp_path):
+    config = _isolated_config(tmp_path, agent="local")
+    provider_config = LocalProviderConfig(
+        base_url=config.local_base_url or "", model=config.model,
+        backend="vllm", reasoning_effort="high",
+    ).provenance()
+    configured = replace(
+        config, effort="high", local_backend="vllm",
+        run_config=replace(config.run_config, agent_provider_config=provider_config),
+    )
+
+    configured.validate()
+
+    with pytest.raises(ConfigurationError, match="configuration differs"):
+        replace(configured, effort="medium").validate()
+
+
 def test_protein_h_rejects_conflicting_generic_input(tmp_path):
     with pytest.raises(CLIError, match="conflicts with --input"):
         _parse_scientific_inputs(
