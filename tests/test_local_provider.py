@@ -110,6 +110,24 @@ def test_local_provider_preflight_and_structured_completion():
     assert payload["max_tokens"] == 128
 
 
+def test_local_provider_preserves_reasoning_token_usage():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _provider({
+        "id": "req-1", "model": "qwen-test",
+        "choices": [{"message": {"content": action}}],
+        "usage": {
+            "prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        },
+    })
+
+    result = provider.complete([{"role": "user", "content": "go"}])
+
+    assert result["usage"]["reasoning_output_tokens"] == 3
+
+
 def test_local_provider_canonicalizes_action_content():
     provider = _provider({
         "model": "qwen-test",
@@ -275,12 +293,14 @@ def test_local_usage_deduplicates_request_ids_and_detects_conflicts():
     base = {
         "provider_session_id": "local-session",
         "event": {"type": "local.request.completed", "request_id": "req-1",
-                  "usage": {"prompt_tokens": 10, "completion_tokens": 4}},
+                  "usage": {"prompt_tokens": 10, "completion_tokens": 4,
+                            "reasoning_output_tokens": 3}},
     }
     summary = summarize_provider_events([base, base], "local")
     assert summary["records"] == 1
     assert summary["input_tokens"] == 10
     assert summary["output_tokens"] == 4
+    assert summary["reasoning_output_tokens"] == 3
     conflicting = json.loads(json.dumps(base))
     conflicting["event"]["usage"]["completion_tokens"] = 5
     assert summarize_provider_events([base, conflicting], "local")["status"] == "INCONSISTENT"

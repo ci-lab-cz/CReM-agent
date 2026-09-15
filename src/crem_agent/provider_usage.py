@@ -194,7 +194,7 @@ def _summarize_codex_events(events: list[object]) -> dict | None:
 
 def _summarize_local_events(events: list[object]) -> dict | None:
     observed_sessions: set[str] = set()
-    requests: dict[tuple[str, str], set[tuple[int, int]]] = {}
+    requests: dict[tuple[str, str], set[tuple[int, int, int]]] = {}
     failed_requests: set[tuple[str, str]] = set()
     for index, stored in enumerate(events):
         event = stored.get("event", stored) if isinstance(stored, dict) else None
@@ -221,6 +221,7 @@ def _summarize_local_events(events: list[object]) -> dict | None:
         requests.setdefault((session_id, request_id), set()).add((
             usage_value(usage.get("prompt_tokens")),
             usage_value(usage.get("completion_tokens")),
+            usage_value(usage.get("reasoning_output_tokens")),
         ))
     if not requests and not failed_requests:
         return None
@@ -241,7 +242,7 @@ def _summarize_local_events(events: list[object]) -> dict | None:
         "input_tokens": sum(value[0] for value in valid.values()),
         "cache_write_tokens": 0, "cache_read_tokens": 0,
         "output_tokens": sum(value[1] for value in valid.values()),
-        "reasoning_output_tokens": 0,
+        "reasoning_output_tokens": sum(value[2] for value in valid.values()),
     }
 
 
