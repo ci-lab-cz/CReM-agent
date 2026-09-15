@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 import venv
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -42,6 +44,8 @@ LOGGER = logging.getLogger(__name__)
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
+_PRIVATE_DIRECTORY_REMOVE_ATTEMPTS = 10
+_PRIVATE_DIRECTORY_REMOVE_DELAY_SECONDS = 0.05
 
 _PROGRESS_TASKS = {
     "query_seed_fragments": "inspect seed pool",
@@ -347,13 +351,42 @@ def _ensure_directory(path: Path) -> Path:
     return resolved
 
 
+def _remove_private_directory(path: Path) -> None:
+    """Remove a private directory despite short-lived network-filesystem races."""
+    for attempt in range(_PRIVATE_DIRECTORY_REMOVE_ATTEMPTS):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            if not path.exists():
+                return
+            if attempt + 1 == _PRIVATE_DIRECTORY_REMOVE_ATTEMPTS:
+                raise
+            LOGGER.warning(
+                "private directory cleanup raced with a disappearing child; "
+                "retrying path=%s attempt=%d/%d",
+                path, attempt + 1, _PRIVATE_DIRECTORY_REMOVE_ATTEMPTS,
+            )
+            time.sleep(_PRIVATE_DIRECTORY_REMOVE_DELAY_SECONDS * (attempt + 1))
+        except OSError as exc:
+            retryable = exc.errno in {errno.EBUSY, errno.ENOTEMPTY}
+            if not retryable or attempt + 1 == _PRIVATE_DIRECTORY_REMOVE_ATTEMPTS:
+                raise
+            LOGGER.warning(
+                "private directory cleanup temporarily failed; retrying path=%s "
+                "errno=%s attempt=%d/%d",
+                path, exc.errno, attempt + 1, _PRIVATE_DIRECTORY_REMOVE_ATTEMPTS,
+            )
+            time.sleep(_PRIVATE_DIRECTORY_REMOVE_DELAY_SECONDS * (attempt + 1))
+
+
 def _reset_private_directory(path: Path) -> Path:
     if path.is_symlink():
         raise ConfigurationError(f"isolated private directory may not be a symlink: {path}")
     if path.exists():
         if not path.is_dir():
             raise ConfigurationError(f"isolated private path is not a directory: {path}")
-        shutil.rmtree(path)
+        _remove_private_directory(path)
     return _ensure_directory(path)
 
 
@@ -1285,8 +1318,9 @@ def preflight_isolated_provider(config: IsolatedRunConfig, sandbox: Path,
         socket_path = socket_directory / "agent.sock"
         socket_path.touch(mode=0o600)
         snapshot = temporary / "run.sqlite3"
-        with sqlite3.connect(snapshot) as connection:
+        with closing(sqlite3.connect(snapshot)) as connection:
             connection.execute("CREATE TABLE preflight(value INTEGER)")
+            connection.commit()
 
         hidden_paths = [str(config.run_config.crem_db.resolve(strict=True).parent), str(Path.home())]
         assertions = """
@@ -1409,7 +1443,7 @@ print(json.dumps({"ok": True, "result": result}, sort_keys=True))
         return {}
     finally:
         if temporary.is_dir() and not temporary.is_symlink():
-            shutil.rmtree(temporary)
+            _remove_private_directory(temporary)
 
 
 def run_isolated(config: IsolatedRunConfig) -> dict:

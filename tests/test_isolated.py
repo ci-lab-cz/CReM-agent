@@ -1,7 +1,9 @@
+import errno
 import io
 import json
 import os
 import signal
+import shutil
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +20,7 @@ from crem_agent.isolated import (
     ProviderRuntime,
     _PathAliases,
     _create_service_socket_directory,
+    _remove_private_directory,
     _report_active_site,
     _report_provider_usage,
     _report_diversity_feasibility,
@@ -73,6 +76,73 @@ def _mount_pairs(command):
         if value in {"--bind", "--ro-bind"}:
             pairs.append((value, command[index + 1], command[index + 2]))
     return pairs
+
+
+def test_private_directory_removal_retries_transient_nfs_error(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    attempts = 0
+    real_rmtree = shutil.rmtree
+    delays = []
+
+    def flaky_rmtree(path):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OSError(errno.ENOTEMPTY, "Directory not empty", path)
+        real_rmtree(path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", flaky_rmtree)
+    monkeypatch.setattr("crem_agent.isolated.time.sleep", delays.append)
+
+    _remove_private_directory(directory)
+
+    assert attempts == 3
+    assert delays == [0.05, 0.1]
+    assert not directory.exists()
+
+
+def test_private_directory_removal_retries_missing_child_race(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    (directory / "remaining").touch()
+    attempts = 0
+    real_rmtree = shutil.rmtree
+    delays = []
+
+    def flaky_rmtree(path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise FileNotFoundError(errno.ENOENT, "No such file", path / "vanished")
+        real_rmtree(path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", flaky_rmtree)
+    monkeypatch.setattr("crem_agent.isolated.time.sleep", delays.append)
+
+    _remove_private_directory(directory)
+
+    assert attempts == 2
+    assert delays == [0.05]
+    assert not directory.exists()
+
+
+def test_private_directory_removal_does_not_retry_other_errors(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    attempts = 0
+
+    def denied_rmtree(path):
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", denied_rmtree)
+
+    with pytest.raises(PermissionError):
+        _remove_private_directory(directory)
+
+    assert attempts == 1
 
 
 def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
@@ -172,6 +242,21 @@ def test_local_preflight_and_launch_share_mount_builder(tmp_path, monkeypatch):
     snapshot = tmp_path / "run.sqlite3"
     snapshot.touch()
     commands = []
+    connections = []
+
+    class TrackingConnection(sqlite3.Connection):
+        was_closed = False
+
+        def close(self):
+            self.was_closed = True
+            super().close()
+
+    real_connect = sqlite3.connect
+
+    def tracking_connect(*args, **kwargs):
+        connection = real_connect(*args, factory=TrackingConnection, **kwargs)
+        connections.append(connection)
+        return connection
 
     def fake_run(command, purpose, **_kwargs):
         commands.append((purpose, command))
@@ -182,9 +267,11 @@ def test_local_preflight_and_launch_share_mount_builder(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0, stdout=output)
 
     monkeypatch.setattr("crem_agent.isolated._run_sandbox_preflight_command", fake_run)
+    monkeypatch.setattr("crem_agent.isolated.sqlite3.connect", tracking_connect)
     preflight_isolated_provider(
         config, sandbox, provider_home, None, Path("/usr/bin/bwrap")
     )
+    assert connections[0].was_closed is True
     production = build_bwrap_command(
         config, sandbox, socket_dir / "agent.sock", snapshot, inputs,
         provider_home, None, Path("/usr/bin/bwrap"),
