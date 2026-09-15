@@ -1,0 +1,95 @@
+# Local reasoning models through vLLM
+
+CReM-agent uses its existing local OpenAI-compatible transport for reasoning models.
+vLLM owns model loading, Harmony rendering for GPT-OSS, GPU allocation, and server
+lifetime. CReM-agent neither imports Harmony nor starts or stops the inference server.
+
+## GPT-OSS configuration
+
+Start an operator-managed vLLM server that exposes the exact configured model ID. For
+example, serving `openai/gpt-oss-120b` under the short ID used below requires
+`--served-model-name gpt-oss-120b`. Choose tensor parallelism and memory settings for the
+actual node; they are deliberately not CReM-agent options.
+
+Use this initial agent configuration:
+
+```text
+model:             gpt-oss-120b
+backend:           vllm
+reasoning effort:  high
+temperature:       1.0
+top-p:             1.0
+context:           32768
+maximum output:    8192
+rollover context:  24576
+```
+
+The rollover threshold plus maximum output equals the configured context window. A
+reasoning-enabled preflight uses the configured output allowance because hidden reasoning
+tokens count against it. Non-reasoning local providers retain the 128-token preflight.
+
+Example production invocation:
+
+```bash
+crem-agent isolated-run \
+  --run lta4h-gpt-oss-120b-r0 \
+  --workspace-root /path/to/disposable-work \
+  --state-root /path/to/service-runs \
+  --crem-db /path/to/v2.db \
+  --backend qvina \
+  --docking-config /path/to/config_qvina.yml \
+  --receptor /path/to/receptor.pdbqt \
+  --protein-h /path/to/protein_h.pdb \
+  --agent local \
+  --model gpt-oss-120b \
+  --local-base-url http://127.0.0.1:8000/v1 \
+  --local-backend vllm \
+  --effort high \
+  --local-max-context-tokens 32768 \
+  --local-max-output-tokens 8192 \
+  --local-temperature 1.0 \
+  --local-top-p 1.0 \
+  --rollover-context-size 24576
+```
+
+The immutable provider configuration records the backend, endpoint, model, reasoning
+effort, context/output limits, sampling values, seed, tool mode, and optional model hash
+and backend version. Resuming with a different effort or any other provider setting is
+rejected.
+
+## Request behavior
+
+For `backend=vllm` with reasoning effort enabled, each Chat Completions request adds:
+
+```json
+{
+  "reasoning_effort": "high",
+  "include_reasoning": false
+}
+```
+
+The strict `crem_agent_action` JSON schema remains unchanged. CReM-agent consumes and
+archives only the final validated action, bounded usage metadata, and command result. It
+does not consume or persist private reasoning.
+
+## Acceptance gate
+
+Before a docking campaign, verify that:
+
+1. `/v1/models` contains the exact configured model ID.
+2. Single-turn strict JSON-schema output succeeds.
+3. A structured assistant action followed by a command result produces another valid
+   structured action.
+4. Usage includes non-negative `prompt_tokens` and `completion_tokens`.
+5. A short disposable run completes several command/result cycles.
+
+Steps 1–4 are part of `isolated-run` preflight and occur before authoritative run state
+is created. Empty final content and output-length exhaustion fail closed; reasoning text
+is never used as a fallback action.
+
+GPT-OSS support in vLLM has had version-dependent failures where multi-turn structured
+Chat Completions return empty final content. The compatibility preflight is intentionally
+decisive. Upgrade or change the operator-managed vLLM deployment if it fails; CReM-agent
+does not fall back to unconstrained parsing. See the current
+[vLLM reasoning-output documentation](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
+and [GPT-OSS recipe](https://github.com/vllm-project/recipes/blob/main/OpenAI/GPT-OSS.md).

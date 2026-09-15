@@ -134,6 +134,13 @@ normal rollover starts a fresh context from the authoritative handoff. The imple
 does not request, depend on, or archive private chain-of-thought. Native function calling
 is not required in this first version: JSON-schema actions drive the existing typed CLI.
 
+When `--local-backend vllm` is paired with `--effort low`, `medium`, or `high`, the
+provider sends that effort through Chat Completions and requests that vLLM omit reasoning
+text from the response. Preflight then checks both a single-turn action and a short
+command-result-follow-up sequence. Other backends retain their existing payload and
+128-token preflight; reasoning effort is rejected rather than silently ignored. See
+[local vLLM reasoning models](local-vllm.md).
+
 The authoritative boundary manifest distinguishes this mode as
 `same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported
 version, and mount-policy version. A resumed run refuses a different executable or

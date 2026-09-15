@@ -126,11 +126,15 @@ Local mode requires the OpenAI-compatible `/v1/models` and `/v1/chat/completions
 JSON-schema response formatting, and usage reporting. llama.cpp, vLLM, and SGLang are
 usable only when the selected server version/configuration provides those capabilities;
 the preflight is decisive. `--local-backend` is immutable run provenance only; it does
-not select an inference implementation. JSON-schema actions
+not start or select an inference implementation. For a reasoning model served by vLLM,
+`--effort low|medium|high` is recorded immutably, sent as `reasoning_effort`, and enables
+a multi-turn structured-output preflight. See
+[local vLLM reasoning models](docs/local-vllm.md) for the GPT-OSS configuration and
+acceptance procedure. JSON-schema actions
 request bounded Bash commands inside the same filesystem sandbox, rather than model-native
 function calls. The model has the same typed `crem-agent call` surface and writable
 analysis workspace as Claude/Codex; authoritative validation remains service-side.
-Reasoning fields are ignored and private chain-of-thought is neither requested nor archived.
+Private chain-of-thought is suppressed from responses and is never archived.
 
 ### Two-Unix-identity service (strongest boundary)
 
