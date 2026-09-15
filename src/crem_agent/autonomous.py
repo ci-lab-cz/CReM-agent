@@ -900,10 +900,7 @@ class AutonomousRunner:
     @staticmethod
     def _has_authoritative_handoff(run_state: dict) -> bool:
         handoff = run_state.get("current_handoff")
-        return bool(
-            run_state.get("current_session_rollover")
-            or (isinstance(handoff, dict) and handoff.get("available") is True)
-        )
+        return isinstance(handoff, dict) and handoff.get("available") is True
 
     @staticmethod
     def _progress_fingerprint(run_state: dict) -> str:

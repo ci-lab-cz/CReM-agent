@@ -1275,6 +1275,26 @@ class AgentService:
             "SELECT * FROM agent_session_rollovers WHERE rollover_id=?", (cursor.lastrowid,)
         ).fetchone())
 
+    @staticmethod
+    def _current_handoff_record(conn):
+        """Select one current handoff while retaining the latest rollover record."""
+        rollover = conn.execute(
+            "SELECT * FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"
+        ).fetchone()
+        checkpoint = conn.execute(
+                """SELECT c.* FROM agent_session_checkpoints c
+                   JOIN agent_iterations i ON i.iteration_id=c.iteration_id
+                   WHERE i.status NOT IN ('COMPLETE','FAILED','ABORTED')
+                   ORDER BY c.checkpoint_id DESC LIMIT 1"""
+        ).fetchone()
+        if checkpoint is not None and (
+            rollover is None or checkpoint["created_at"] >= rollover["created_at"]
+        ):
+            return rollover, "OPEN_ITERATION_CHECKPOINT", checkpoint
+        if rollover is not None:
+            return rollover, "ITERATION_HANDOFF", rollover
+        return rollover, None, None
+
     def get_current_handoff(self) -> dict | None:
         """Return the most recent authoritative handoff, of either rollover kind.
 
@@ -1282,29 +1302,18 @@ class AgentService:
         hash-verified continuations, so a resumed session reads exactly one tool.
         """
         with connect(self.db_path, readonly=True) as conn:
-            rollover = conn.execute(
-                "SELECT * FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"
-            ).fetchone()
-            checkpoint = conn.execute(
-                """SELECT c.* FROM agent_session_checkpoints c
-                   JOIN agent_iterations i ON i.iteration_id=c.iteration_id
-                   WHERE i.status NOT IN ('COMPLETE','FAILED','ABORTED')
-                   ORDER BY c.checkpoint_id DESC LIMIT 1"""
-            ).fetchone()
-        if rollover is None and checkpoint is None:
+            _rollover, kind, record = self._current_handoff_record(conn)
+        if record is None:
             return None
-        if checkpoint is not None and (
-            rollover is None or checkpoint["created_at"] >= rollover["created_at"]
-        ):
-            result = dict(checkpoint)
+        result = dict(record)
+        if kind == "OPEN_ITERATION_CHECKPOINT":
             serialized = result.pop("checkpoint_json")
             digest = result["checkpoint_sha256"]
-            kind, open_iteration = "OPEN_ITERATION_CHECKPOINT", int(checkpoint["iteration_id"])
+            open_iteration = int(record["iteration_id"])
         else:
-            result = dict(rollover)
             serialized = result.pop("handoff_json")
             digest = result["handoff_sha256"]
-            kind, open_iteration = "ITERATION_HANDOFF", None
+            open_iteration = None
         if hashlib.sha256(serialized.encode()).hexdigest() != digest:
             raise StateError("authoritative iteration handoff hash is invalid")
         return {
@@ -1855,11 +1864,7 @@ class AgentService:
                 """SELECT session_id,provider,model,tool_surface,status,started_at,start_iteration
                    FROM agent_provider_sessions WHERE status='ACTIVE'"""
             ).fetchone()
-            rollover = conn.execute(
-                """SELECT rollover_id,completed_iteration,provider,model,retired_session_id,
-                          handoff_sha256,created_at
-                   FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"""
-            ).fetchone()
+            rollover, handoff_kind, handoff = self._current_handoff_record(conn)
             last_retired = conn.execute(
                 """SELECT session_id,retired_at,retirement_reason,end_iteration
                    FROM agent_provider_sessions WHERE status='RETIRED'
@@ -1894,10 +1899,27 @@ class AgentService:
                                  if snapshot else None),
             }
             handoff_summary = {
-                "available": rollover is not None,
-                "completed_iteration": int(rollover["completed_iteration"]) if rollover else None,
-                "handoff_sha256": rollover["handoff_sha256"] if rollover else None,
+                "available": handoff is not None,
+                "completed_iteration": (
+                    int(handoff["completed_iteration"])
+                    if handoff_kind == "ITERATION_HANDOFF" else None
+                ),
+                "handoff_sha256": (
+                    handoff["checkpoint_sha256"]
+                    if handoff_kind == "OPEN_ITERATION_CHECKPOINT"
+                    else handoff["handoff_sha256"] if handoff is not None else None
+                ),
             }
+            rollover_summary = (
+                {
+                    key: rollover[key]
+                    for key in (
+                        "rollover_id", "completed_iteration", "provider", "model",
+                        "retired_session_id", "handoff_sha256", "created_at",
+                    )
+                }
+                if rollover is not None else None
+            )
         return {
             "seeds": seeds,
             "required_seeds": int(run_state["n_seeds"]),
@@ -1917,7 +1939,7 @@ class AgentService:
             "score_direction": run_state["docking_score_direction"],
             "docking_protocol_sha256": protocol[0] if protocol else None,
             "active_provider_session": dict(active_session) if active_session else None,
-            "current_session_rollover": dict(rollover) if rollover else None,
+            "current_session_rollover": rollover_summary,
             "last_retired_session": dict(last_retired) if last_retired else None,
         }
 

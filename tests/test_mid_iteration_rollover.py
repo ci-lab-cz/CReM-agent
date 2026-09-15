@@ -137,17 +137,13 @@ def test_rollover_retires_session_when_no_iteration_is_open(tmp_path, monkeypatc
     assert state["provider_requests_since_rollover"] == 0
 
 
-def test_pre_iteration_retirement_does_not_claim_a_handoff_exists():
+def test_handoff_detection_uses_authoritative_summary():
     from crem_agent.autonomous import AutonomousRunner
 
     assert AutonomousRunner._has_authoritative_handoff({
-        "last_retired_session": {"session_id": "local-retired"},
-        "current_session_rollover": None,
         "current_handoff": {"available": False},
     }) is False
     assert AutonomousRunner._has_authoritative_handoff({
-        "last_retired_session": {"session_id": "local-checkpointed"},
-        "current_session_rollover": None,
         "current_handoff": {"available": True},
     }) is True
 
@@ -191,6 +187,12 @@ def test_checkpoint_captures_open_iteration_and_agent_strategy(run_db, repo):
     handoff = service.get_current_handoff()
     assert handoff["kind"] == "OPEN_ITERATION_CHECKPOINT"
     assert handoff["open_iteration"] == iteration
+    inspected = service.inspect_run_state()["current_handoff"]
+    assert inspected == {
+        "available": True,
+        "completed_iteration": None,
+        "handoff_sha256": handoff["handoff_sha256"],
+    }
     payload = handoff["handoff"]
     # Deterministic parts are rebuilt from SQLite...
     assert payload["open_iteration"]["iteration_id"] == iteration

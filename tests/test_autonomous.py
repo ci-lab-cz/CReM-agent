@@ -764,6 +764,10 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
          "current_session_rollover": {
              "completed_iteration": 1, "retired_session_id": retired,
              "handoff_sha256": "a" * 64,
+         },
+         "current_handoff": {
+             "available": True, "completed_iteration": 1,
+             "handoff_sha256": "a" * 64,
          }},
         {**_active_state(), "stopped": True},
     ])
