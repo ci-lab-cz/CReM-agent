@@ -851,6 +851,8 @@ class AutonomousRunner:
             return False
         replay = self._tool_call("get_local_session_replay", {"session_id": session_id})
         messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}]
+        provider_requests = 0
+        peak_context = 0
         for event in replay.get("events", []):
             if not isinstance(event, dict):
                 raise StateError("local provider replay contains an invalid event")
@@ -859,12 +861,24 @@ class AutonomousRunner:
                 messages.append({"role": "user", "content": event["content"]})
             elif event_type == "local.request.completed":
                 messages.append({"role": "assistant", "content": event["content"]})
+                provider_requests += 1
+                usage = event.get("usage")
+                if isinstance(usage, dict):
+                    prompt_tokens = usage.get("prompt_tokens")
+                    if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
+                        peak_context = max(peak_context, prompt_tokens)
             elif event_type == "local.command.completed":
                 messages.append({
                     "role": "user",
                     "content": "Command result:\n" + canonical_json(event["result"]),
                 })
         state["local_messages"] = messages
+        state["provider_requests_since_rollover"] = max(
+            int(state.get("provider_requests_since_rollover", 0)), provider_requests,
+        )
+        state["observed_context_tokens"] = max(
+            int(state.get("observed_context_tokens", 0)), peak_context,
+        )
         state["updated_at"] = utcnow()
         return True
 
@@ -876,6 +890,49 @@ class AutonomousRunner:
         cap = self.config.rollover_provider_requests
         return bool((limit and context >= limit) or (cap and requests >= cap))
 
+    @staticmethod
+    def _has_open_iteration(run_state: dict) -> bool:
+        iteration = run_state.get("latest_iteration") or {}
+        return iteration.get("iteration_id") is not None and iteration.get("status") not in {
+            None, "COMPLETE", "FAILED", "ABORTED",
+        }
+
+    @staticmethod
+    def _has_authoritative_handoff(run_state: dict) -> bool:
+        handoff = run_state.get("current_handoff")
+        return bool(
+            run_state.get("current_session_rollover")
+            or (isinstance(handoff, dict) and handoff.get("available") is True)
+        )
+
+    @staticmethod
+    def _progress_fingerprint(run_state: dict) -> str:
+        """Fingerprint scientific state without provider-session bookkeeping."""
+        value = dict(run_state)
+        for key in (
+            "active_provider_session", "last_retired_session",
+            "current_session_rollover", "current_handoff",
+        ):
+            value.pop(key, None)
+        return canonical_json(value)
+
+    def _retire_current_session(self, state: dict, reason: str) -> bool:
+        session_id = state.get("session_id")
+        if session_id is None:
+            return False
+        self._tool_call("retire_provider_session", {
+            "session_id": session_id, "reason": reason,
+        })
+        self._retire_local_event_log(state)
+        state["session_id"] = None
+        state.pop("local_messages", None)
+        state["last_retired_session_id"] = session_id
+        state["provider_requests_since_rollover"] = 0
+        state["observed_context_tokens"] = 0
+        state["updated_at"] = utcnow()
+        _atomic_json(self.state_path, state)
+        return True
+
     def _checkpoint_and_retire(self, state: dict, run_state: dict, model: str,
                                checkpoint_prompt: str) -> bool:
         """Hand an open iteration to a fresh session without ever losing it.
@@ -885,11 +942,18 @@ class AutonomousRunner:
         """
         iteration = (run_state.get("latest_iteration") or {})
         iteration_id = iteration.get("iteration_id")
-        if iteration_id is None or iteration.get("status") in {
-            None, "COMPLETE", "FAILED", "ABORTED",
-        }:
-            # No open iteration: an ordinary completed-iteration rollover applies instead.
-            return False
+        reason = (
+            "CONTEXT_THRESHOLD"
+            if int(state.get("observed_context_tokens", 0))
+            >= (self.config.rollover_context_tokens or 1 << 62)
+            else "TURN_THRESHOLD"
+        )
+        if not self._has_open_iteration(run_state):
+            if self.config.agent != "local":
+                return False
+            # With no in-flight scientific work there is nothing to checkpoint. The
+            # service permits direct retirement, including before the first iteration.
+            return self._retire_current_session(state, reason)
         session_id = state.get("session_id")
         if session_id is None:
             return False
@@ -919,22 +983,7 @@ class AutonomousRunner:
             state["checkpoint_failed_at"] = utcnow()
             _atomic_json(self.state_path, state)
             return False
-        self._tool_call("retire_provider_session", {
-            "session_id": session_id,
-            "reason": ("CONTEXT_THRESHOLD"
-                       if int(state.get("observed_context_tokens", 0))
-                       >= (self.config.rollover_context_tokens or 1 << 62)
-                       else "TURN_THRESHOLD"),
-        })
-        self._retire_local_event_log(state)
-        state["session_id"] = None
-        state.pop("local_messages", None)
-        state["last_retired_session_id"] = session_id
-        state["provider_requests_since_rollover"] = 0
-        state["observed_context_tokens"] = 0
-        state["updated_at"] = utcnow()
-        _atomic_json(self.state_path, state)
-        return True
+        return self._retire_current_session(state, reason)
 
     def _checkpoint_id(self, iteration: int) -> int | None:
         handoff = self._tool_call("get_current_handoff", {})
@@ -1261,6 +1310,8 @@ class AutonomousRunner:
         invocation_id = secrets.token_hex(16)
         peak_context = 0
         provider_requests = 0
+        previous_command_result = None
+        identical_command_results = 0
         max_requests = self.config.rollover_provider_requests
         request_sequences = (
             range(1, max_requests + 1) if max_requests else itertools.count(1)
@@ -1304,6 +1355,13 @@ class AutonomousRunner:
                     }) + "\n")
                     log.flush()
                     state["local_messages"] = messages
+                    state["provider_requests_since_rollover"] = (
+                        int(state.get("provider_requests_since_rollover", 0))
+                        + provider_requests
+                    )
+                    state["observed_context_tokens"] = max(
+                        int(state.get("observed_context_tokens", 0)), peak_context,
+                    )
                     _atomic_json(self.state_path, state)
                     raise
                 provider_requests += 1
@@ -1345,6 +1403,14 @@ class AutonomousRunner:
                     action["command"], action["timeout_seconds"], session_token,
                 ))
                 tool_content = canonical_json(command_result)
+                command_result_fingerprint = hashlib.sha256(
+                    (action["command"] + "\0" + tool_content).encode()
+                ).hexdigest()
+                if command_result_fingerprint == previous_command_result:
+                    identical_command_results += 1
+                else:
+                    previous_command_result = command_result_fingerprint
+                    identical_command_results = 1
                 messages.append({"role": "user", "content": "Command result:\n" + tool_content})
                 command_event = {
                     "type": "local.command.completed",
@@ -1383,6 +1449,36 @@ class AutonomousRunner:
                     break
                 if (self.config.rollover_context_tokens
                         and peak_context >= self.config.rollover_context_tokens):
+                    break
+                if identical_command_results >= 3:
+                    guard_content = (
+                        "Safety guard: the previous command and its result were identical "
+                        "for three consecutive attempts. Do not execute that command again "
+                        "against unchanged state; choose a different decision-directed "
+                        "action or yield."
+                    )
+                    guard_event = {"type": "local.prompt", "content": guard_content}
+                    guard_at = utcnow()
+                    guard_key = f"{invocation_id}:{sequence}:duplicate-guard"
+                    self._archive_provider_event(
+                        session_id, guard_event, guard_at, event_key=guard_key,
+                        provider_invocation_id=invocation_id,
+                        provider_turn_index=provider_requests,
+                    )
+                    log.write(canonical_json({
+                        "recorded_at": guard_at, "provider_session_id": session_id,
+                        "provider_event_key": guard_key,
+                        "provider_invocation_id": invocation_id,
+                        "provider_turn_index": provider_requests, "event": guard_event,
+                    }) + "\n")
+                    log.flush()
+                    messages.append({"role": "user", "content": guard_content})
+                    state["local_messages"] = messages
+                    _atomic_json(self.state_path, state)
+                    LOGGER.warning(
+                        "local model repeated an identical command and result three times; "
+                        "ending the turn so the no-progress guard can intervene"
+                    )
                     break
         return 0, session_id, {
             "observed_context_tokens": peak_context,
@@ -1433,17 +1529,23 @@ class AutonomousRunner:
             checkpoint_prompt = _render_template(_load_template("checkpoint_prompt"), {})
             resume_prompt = _render_template(_load_template("resume_prompt"), {})
             current_state = initial
-            previous_fingerprint = canonical_json(initial)
+            previous_fingerprint = self._progress_fingerprint(initial)
             stalled_turns = 0
             while True:
+                if (self.config.agent == "local"
+                        and state.get("session_id") is not None
+                        and self._context_rollover_due(state)
+                        and not self._has_open_iteration(current_state)):
+                    if self._checkpoint_and_retire(
+                            state, current_state, recorded_model, checkpoint_prompt):
+                        current_state = self._tool_call("inspect_run_state", {})
+                        previous_fingerprint = self._progress_fingerprint(current_state)
                 turn_count = int(state.get("turn_count", 0))
                 if self.config.max_agent_turns and turn_count >= self.config.max_agent_turns:
                     raise StateError("maximum agent turn count reached while the run is still active")
                 if state.get("session_id"):
                     prompt = resume_prompt
-                elif (current_state.get("current_session_rollover")
-                      or current_state.get("last_retired_session")):
-                    # Either rollover kind leaves an authoritative continuation to fetch.
+                elif self._has_authoritative_handoff(current_state):
                     prompt = rollover_prompt
                 else:
                     prompt = contract
@@ -1509,8 +1611,8 @@ class AutonomousRunner:
                     if rolled_over:
                         current = self._tool_call("inspect_run_state", {})
                 current_state = current
-                fingerprint = canonical_json(current)
-                stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint and not rolled_over else 0
+                fingerprint = self._progress_fingerprint(current)
+                stalled_turns = stalled_turns + 1 if fingerprint == previous_fingerprint else 0
                 previous_fingerprint = fingerprint
                 if stalled_turns >= self.config.max_stalled_turns:
                     raise StateError(

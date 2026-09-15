@@ -399,7 +399,7 @@ def test_local_runner_zero_request_cap_waits_for_model_yield(tmp_path):
         def complete(self, _messages):
             self.calls += 1
             action = (
-                {"action": "command", "command": "printf ok", "message": "",
+                {"action": "command", "command": f"printf {self.calls}", "message": "",
                  "timeout_seconds": 10}
                 if self.calls <= 20 else
                 {"action": "yield", "command": "", "message": "done",
@@ -428,6 +428,45 @@ def test_local_runner_zero_request_cap_waits_for_model_yield(tmp_path):
     )
 
     assert telemetry["provider_requests"] == 21
+
+
+def test_local_runner_bounds_identical_command_result_loop(tmp_path):
+    class Provider:
+        calls = 0
+
+        def complete(self, _messages):
+            self.calls += 1
+            action = {"action": "command", "command": "printf unchanged",
+                      "message": "", "timeout_seconds": 10}
+            return {
+                "id": f"request-{self.calls}", "model": "qwen-test",
+                "action": action, "content": json.dumps(action),
+                "usage": {"prompt_tokens": self.calls * 10, "completion_tokens": 2,
+                          "total_tokens": self.calls * 10 + 2},
+            }
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(
+        rollover_provider_requests=20, rollover_context_tokens=24_576,
+    )
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._run_local_command = lambda *_args: {
+        "exit_code": 0, "timed_out": False, "output": "unchanged",
+    }
+    runner._archive_provider_event = lambda *_args, **_kwargs: None
+
+    _status, _session_id, telemetry = runner._run_local_turn(
+        {}, "contract", lambda *_args: None,
+    )
+
+    assert telemetry == {"observed_context_tokens": 30, "provider_requests": 3}
+    assert runner.local_provider.calls == 3
+    persisted = json.loads(runner.state_path.read_text())
+    assert persisted["local_messages"][-1]["content"].startswith("Safety guard:")
 
 
 def test_local_runner_archives_structured_provider_failure(tmp_path):
@@ -519,7 +558,8 @@ def test_local_runner_reconstructs_active_messages_from_authoritative_replay():
     runner.config = SimpleNamespace(agent="local")
     runner._tool_call = lambda *_args: {"events": [
         {"type": "local.prompt", "content": "contract"},
-        {"type": "local.request.completed", "content": "{\"action\":\"command\"}"},
+        {"type": "local.request.completed", "content": "{\"action\":\"command\"}",
+         "usage": {"prompt_tokens": 12_345}},
         {"type": "local.command.completed",
          "result": {"exit_code": 0, "timed_out": False, "output": "ok"}},
     ]}
@@ -529,6 +569,8 @@ def test_local_runner_reconstructs_active_messages_from_authoritative_replay():
     assert [message["role"] for message in state["local_messages"]] == [
         "system", "user", "assistant", "user",
     ]
+    assert state["provider_requests_since_rollover"] == 1
+    assert state["observed_context_tokens"] == 12_345
 
 
 @pytest.mark.skipif(

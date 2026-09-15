@@ -100,6 +100,76 @@ def test_checkpoint_retirement_preserves_context_trigger_after_small_checkpoint_
     assert retirement["reason"] == "CONTEXT_THRESHOLD"
 
 
+def test_rollover_retires_session_when_no_iteration_is_open(tmp_path, monkeypatch):
+    """A pre-seed local transcript has no scientific state that needs a checkpoint."""
+    from crem_agent.autonomous import AutonomousRunner
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = AutonomousConfig(
+        run_id="r", analysis_prefix=_prefix(tmp_path), agent="local",
+    )
+    runner.state_path = tmp_path / "state.json"
+    state = {
+        "session_id": "session-before-iteration",
+        "local_messages": [{"role": "system", "content": "contract"}],
+        "observed_context_tokens": 64_000,
+        "provider_requests_since_rollover": 20,
+    }
+    retirement = {}
+
+    def tool_call(tool, params):
+        assert tool == "retire_provider_session"
+        retirement.update(params)
+        return {}
+
+    monkeypatch.setattr(runner, "_tool_call", tool_call)
+    monkeypatch.setattr(runner, "_retire_local_event_log", lambda _state: None)
+
+    assert runner._checkpoint_and_retire(
+        state, {"latest_iteration": None}, "gpt-test", "checkpoint",
+    ) is True
+    assert retirement == {
+        "session_id": "session-before-iteration", "reason": "CONTEXT_THRESHOLD",
+    }
+    assert state["session_id"] is None
+    assert "local_messages" not in state
+    assert state["observed_context_tokens"] == 0
+    assert state["provider_requests_since_rollover"] == 0
+
+
+def test_pre_iteration_retirement_does_not_claim_a_handoff_exists():
+    from crem_agent.autonomous import AutonomousRunner
+
+    assert AutonomousRunner._has_authoritative_handoff({
+        "last_retired_session": {"session_id": "local-retired"},
+        "current_session_rollover": None,
+        "current_handoff": {"available": False},
+    }) is False
+    assert AutonomousRunner._has_authoritative_handoff({
+        "last_retired_session": {"session_id": "local-checkpointed"},
+        "current_session_rollover": None,
+        "current_handoff": {"available": True},
+    }) is True
+
+
+def test_progress_fingerprint_ignores_provider_session_rollover():
+    from crem_agent.autonomous import AutonomousRunner
+
+    before = {
+        "seeds": 0, "latest_iteration": None,
+        "active_provider_session": {"session_id": "local-one"},
+        "last_retired_session": None,
+    }
+    after = {
+        "seeds": 0, "latest_iteration": None,
+        "active_provider_session": {"session_id": "local-two"},
+        "last_retired_session": {"session_id": "local-one"},
+    }
+    assert AutonomousRunner._progress_fingerprint(before) == (
+        AutonomousRunner._progress_fingerprint(after)
+    )
+
+
 def _prefix(tmp_path):
     prefix = tmp_path / "analysis"
     (prefix / "bin").mkdir(parents=True, exist_ok=True)
