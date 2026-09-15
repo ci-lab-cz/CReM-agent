@@ -21,12 +21,14 @@ temperature:       1.0
 top-p:             1.0
 context:           32768
 maximum output:    8192
-rollover context:  24576
+rollover context:  20480
 ```
 
-The rollover threshold plus maximum output equals the configured context window. A
-reasoning-enabled preflight uses the configured output allowance because hidden reasoning
-tokens count against it. Non-reasoning local providers retain the 128-token preflight.
+The rollover threshold leaves 8,192 tokens for completion and 4,096 tokens for the
+assistant action, command result, and checkpoint prompt that can be appended after the
+last measured input. A reasoning-enabled preflight uses the configured output allowance
+because hidden reasoning tokens count against it. Non-reasoning local providers retain
+the 128-token preflight.
 
 Example production invocation:
 
@@ -49,7 +51,7 @@ crem-agent isolated-run \
   --local-max-output-tokens 8192 \
   --local-temperature 1.0 \
   --local-top-p 1.0 \
-  --rollover-context-size 24576
+  --rollover-context-size 20480
 ```
 
 The immutable provider configuration records the backend, endpoint, model, reasoning
