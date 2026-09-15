@@ -396,10 +396,14 @@ def test_local_provider_preflight_reports_unsupported_json_schema():
     }
 
 
-def test_local_provider_classifies_unsupported_vllm_reasoning_parameters():
+@pytest.mark.parametrize("status,body", [
+    (400, b'{"error":"include_reasoning is not a recognized field"}'),
+    (500, b'{"error":"Unexpected reasoning effort high for this chat template"}'),
+])
+def test_local_provider_classifies_unsupported_vllm_reasoning_parameters(status, body):
     error = urllib.error.HTTPError(
-        "http://127.0.0.1:8080/v1/chat/completions", 400, "unsupported", {},
-        io.BytesIO(b'{"error":"include_reasoning is not a recognized field"}'),
+        "http://127.0.0.1:8080/v1/chat/completions", status, "unsupported", {},
+        io.BytesIO(body),
     )
     provider = _reasoning_provider(error)
 
@@ -465,6 +469,12 @@ def test_local_rollover_threshold_reserves_output_context(tmp_path):
     )
     with pytest.raises(ConfigurationError, match="leave room"):
         config.validate()
+
+    safe = replace(config, rollover_context_tokens=20_480)
+    safe.validate()
+
+    with pytest.raises(ConfigurationError, match="checkpoint growth"):
+        replace(safe, rollover_context_tokens=24_576).validate()
 
 
 def test_local_usage_deduplicates_request_ids_and_detects_conflicts():
@@ -667,6 +677,102 @@ def test_local_runner_bounds_identical_command_result_loop(tmp_path):
     assert persisted["local_messages"][-1]["content"].startswith("Safety guard:")
 
 
+def test_local_runner_rolls_over_before_appended_result_can_overflow_context(tmp_path):
+    archived = []
+
+    class Provider:
+        calls = 0
+
+        def complete(self, _messages):
+            self.calls += 1
+            action = {
+                "action": "command", "command": "produce-large-output",
+                "message": "", "timeout_seconds": 10,
+            }
+            return {
+                "id": "request-1", "model": "gpt-oss-120b",
+                "action": action, "content": json.dumps(action),
+                "usage": {"prompt_tokens": 20_000, "completion_tokens": 100,
+                          "total_tokens": 20_100},
+            }
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(
+        rollover_provider_requests=20, rollover_context_tokens=20_480,
+        local_max_context_tokens=32_768, local_max_output_tokens=8_192,
+    )
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._run_local_command = lambda *_args: {
+        "exit_code": 0, "timed_out": False, "output": "x" * 12_000,
+    }
+    runner._archive_provider_event = lambda _session, event, *_args, **_kwargs: archived.append(
+        event
+    )
+    state = {}
+
+    _status, _session_id, telemetry = runner._run_local_turn(
+        state, "resume", lambda *_args: None,
+    )
+
+    assert runner.local_provider.calls == 1
+    assert telemetry == {"observed_context_tokens": 20_000, "provider_requests": 1}
+    assert state["context_rollover_required"] is True
+    assert runner._context_rollover_due(state) is True
+    command_event = next(event for event in archived
+                         if event["type"] == "local.command.completed")
+    assert len(command_event["result"]["output"]) == 12_000
+    assert len(command_event["model_result"]["output"]) < 12_000
+    assert "output truncated for model context" in command_event["model_result"]["output"]
+
+
+def test_local_runner_does_not_execute_action_that_would_prevent_checkpoint(tmp_path):
+    archived = []
+    executed = []
+    action = {
+        "action": "command", "command": "x" * 4_000,
+        "message": "", "timeout_seconds": 10,
+    }
+
+    class Provider:
+        def complete(self, _messages):
+            return {
+                "id": "request-1", "model": "gpt-oss-120b",
+                "action": action, "content": json.dumps(action),
+                "usage": {"prompt_tokens": 20_000, "completion_tokens": 1_100,
+                          "total_tokens": 21_100},
+            }
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(
+        rollover_provider_requests=20, rollover_context_tokens=20_480,
+        local_max_context_tokens=32_768, local_max_output_tokens=8_192,
+    )
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._run_local_command = lambda *_args: executed.append(True)
+    runner._archive_provider_event = lambda _session, event, *_args, **_kwargs: archived.append(
+        event
+    )
+    state = {}
+
+    runner._run_local_turn(state, "resume", lambda *_args: None)
+
+    assert executed == []
+    response = next(event for event in archived
+                    if event["type"] == "local.request.completed")
+    assert response["replay"] is False
+    assert state["context_rollover_required"] is True
+    assert all(message.get("content") != json.dumps(action)
+               for message in state["local_messages"])
+
+
 def test_local_runner_archives_structured_provider_failure(tmp_path):
     archived = []
 
@@ -759,7 +865,10 @@ def test_local_runner_reconstructs_active_messages_from_authoritative_replay():
         {"type": "local.request.completed", "content": "{\"action\":\"command\"}",
          "usage": {"prompt_tokens": 12_345}},
         {"type": "local.command.completed",
-         "result": {"exit_code": 0, "timed_out": False, "output": "ok"}},
+         "result": {"exit_code": 0, "timed_out": False, "output": "full"},
+         "model_result": {"exit_code": 0, "timed_out": False, "output": "bounded"}},
+        {"type": "local.request.completed", "content": "discarded", "replay": False,
+         "usage": {"prompt_tokens": 13_000}},
     ]}
     state = {"session_id": "local-session-0001"}
 
@@ -767,8 +876,10 @@ def test_local_runner_reconstructs_active_messages_from_authoritative_replay():
     assert [message["role"] for message in state["local_messages"]] == [
         "system", "user", "assistant", "user",
     ]
-    assert state["provider_requests_since_rollover"] == 1
-    assert state["observed_context_tokens"] == 12_345
+    assert state["local_messages"][-1]["content"].endswith('"output":"bounded","timed_out":false}')
+    assert state["provider_requests_since_rollover"] == 2
+    assert state["observed_context_tokens"] == 13_000
+    assert state["context_rollover_required"] is True
 
 
 @pytest.mark.skipif(

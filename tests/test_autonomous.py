@@ -823,7 +823,12 @@ def test_rollover_removes_direct_transcript_and_preserves_usage_totals(tmp_path,
             "input_tokens": 2, "cached_input_tokens": 3, "output_tokens": 5,
         },
     }}) + "\n")
-    state = {"session_id": "session-retired-0001"}
+    state = {
+        "session_id": "session-retired-0001",
+        "observed_context_tokens": 64_000,
+        "provider_requests_since_rollover": 20,
+        "context_rollover_required": True,
+    }
     changed = runner._synchronize_provider_session(state, {
         "active_provider_session": None,
         "current_session_rollover": {"retired_session_id": "session-retired-0001"},
@@ -833,6 +838,9 @@ def test_rollover_removes_direct_transcript_and_preserves_usage_totals(tmp_path,
     assert state["retired_provider_usage"]["input_tokens"] == 2
     assert state["retired_provider_usage"]["cache_read_tokens"] == 3
     assert state["retired_provider_usage"]["output_tokens"] == 5
+    assert state["observed_context_tokens"] == 0
+    assert state["provider_requests_since_rollover"] == 0
+    assert "context_rollover_required" not in state
 
 
 def test_runner_requires_model_recorded_at_initialization(tmp_path, monkeypatch):

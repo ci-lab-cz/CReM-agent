@@ -1394,13 +1394,16 @@ print(json.dumps({"ok": True, "result": result}, sort_keys=True))
 """
             private = (["--setenv", LOCAL_API_KEY_ENV, local_api_key]
                        if local_api_key else None)
+            # The child performs /models plus one completion, and reasoning mode
+            # adds a second completion. Preserve the configured timeout per request.
+            preflight_requests = 3 if config.effort is not None else 2
             result = _run_sandbox_preflight_command(
                 build_bwrap_command(
                     *base, child=["/workspace/tool/env/bin/python", "-c", script,
                                   json.dumps(provider_config.__dict__, sort_keys=True)],
                 ),
                 "local-provider", private_bwrap_args=private,
-                timeout=config.local_timeout_seconds + 30,
+                timeout=config.local_timeout_seconds * preflight_requests + 30,
                 check=False,
             )
             try:

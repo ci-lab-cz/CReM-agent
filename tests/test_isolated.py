@@ -227,7 +227,16 @@ def test_subscription_provider_rejects_local_credential_options(tmp_path):
 
 
 def test_local_preflight_and_launch_share_mount_builder(tmp_path, monkeypatch):
-    config = _isolated_config(tmp_path, agent="local")
+    base = _isolated_config(tmp_path, agent="local")
+    provider_config = LocalProviderConfig(
+        base_url=base.local_base_url or "", model=base.model,
+        backend="vllm", reasoning_effort="high",
+    ).provenance()
+    config = replace(
+        base,
+        effort="high", local_backend="vllm",
+        run_config=replace(base.run_config, agent_provider_config=provider_config),
+    )
     sandbox = tmp_path / "sandbox"
     for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
         (sandbox / name).mkdir(parents=True, exist_ok=True)
@@ -258,8 +267,8 @@ def test_local_preflight_and_launch_share_mount_builder(tmp_path, monkeypatch):
         connections.append(connection)
         return connection
 
-    def fake_run(command, purpose, **_kwargs):
-        commands.append((purpose, command))
+    def fake_run(command, purpose, **kwargs):
+        commands.append((purpose, command, kwargs))
         output = json.dumps({
             "ok": True,
             "result": {"reported_model": "test-model", "models_object": "list"},
@@ -280,10 +289,12 @@ def test_local_preflight_and_launch_share_mount_builder(tmp_path, monkeypatch):
     production_targets = [
         (kind, target) for kind, _source, target in _mount_pairs(production)
     ]
-    for _purpose, command in commands:
+    for _purpose, command, _kwargs in commands:
         assert [
             (kind, target) for kind, _source, target in _mount_pairs(command)
         ] == production_targets
+    local_preflight = next(item for item in commands if item[0] == "local-provider")
+    assert local_preflight[2]["timeout"] == config.local_timeout_seconds * 3 + 30
     assert command[-2:] != [] and "/workspace/work" in command
 
 
@@ -784,6 +795,7 @@ def test_cli_preserves_local_vllm_reasoning_effort_in_immutable_config(
         "--local-base-url", "http://127.0.0.1:8000/v1",
         "--local-backend", "vllm", "--effort", "high",
         "--local-max-output-tokens", "8192",
+        "--rollover-context-size", "20480",
     ])
 
     assert status == 0

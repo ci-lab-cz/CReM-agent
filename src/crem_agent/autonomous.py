@@ -52,6 +52,12 @@ LOGGER = logging.getLogger(__name__)
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}$")
 _MANAGEMENT_TOKEN_ENV = "CREM_AGENT_MANAGEMENT_TOKEN"
 _AGENT_SESSION_TOKEN_ENV = "CREM_AGENT_SESSION_TOKEN"
+# A measured prompt can grow by an assistant action, a command result, and the
+# checkpoint instruction before rollover. Keep a deterministic reserve for that
+# unmeasured growth instead of treating max_output_tokens as the only headroom.
+LOCAL_ROLLOVER_RESERVE_TOKENS = 4_096
+_LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES = 1_024
+_MIN_LOCAL_COMMAND_RESULT_BYTES = 256
 
 
 def _make_process_nondumpable() -> None:
@@ -73,6 +79,38 @@ def _redact_exact_secret(value, secret: str | None):
     if isinstance(value, str):
         return value.replace(secret, "REDACTED")
     return value
+
+
+def _local_command_result_content(result: dict) -> str:
+    return "Command result:\n" + canonical_json(result)
+
+
+def _bound_local_command_result(result: dict, max_content_bytes: int) -> dict | None:
+    """Fit the model-facing result into a conservative UTF-8 context allowance.
+
+    One tokenizer token cannot represent less than one source byte, so bounding
+    UTF-8 bytes is conservative without coupling the runner to a model tokenizer.
+    The complete sanitized result remains in the provider event for provenance.
+    """
+    if max_content_bytes < _MIN_LOCAL_COMMAND_RESULT_BYTES:
+        return None
+    if len(_local_command_result_content(result).encode("utf-8")) <= max_content_bytes:
+        return result
+    output = result.get("output")
+    if not isinstance(output, str):
+        return None
+    marker = f"\n[output truncated for model context: {len(output.encode('utf-8'))} bytes]"
+    low, high = 0, len(output)
+    best = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = {**result, "output": output[:middle] + marker}
+        if len(_local_command_result_content(candidate).encode("utf-8")) <= max_content_bytes:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
 
 
 def subscription_status_command(agent: str, executable: str | Path) -> list[str]:
@@ -348,9 +386,10 @@ class AutonomousConfig:
             ).validate()
             if (self.rollover_context_tokens
                     and self.rollover_context_tokens + self.local_max_output_tokens
-                    > self.local_max_context_tokens):
+                    + LOCAL_ROLLOVER_RESERVE_TOKENS > self.local_max_context_tokens):
                 raise ConfigurationError(
-                    "local rollover threshold must leave room for local_max_output_tokens"
+                    "local rollover threshold must leave room for local_max_output_tokens "
+                    "and checkpoint growth"
                 )
         if not self.analysis_prefix.is_dir() or not (self.analysis_prefix / "bin" / "python").is_file():
             raise ConfigurationError("analysis_prefix must be an existing Python environment")
@@ -828,6 +867,9 @@ class AutonomousRunner:
             state["session_id"] = None
             state.pop("local_messages", None)
             state["last_retired_session_id"] = local
+            state["provider_requests_since_rollover"] = 0
+            state["observed_context_tokens"] = 0
+            state.pop("context_rollover_required", None)
             state["updated_at"] = utcnow()
             return True
         if local is None and active_id is not None:
@@ -860,7 +902,10 @@ class AutonomousRunner:
             if event_type == "local.prompt":
                 messages.append({"role": "user", "content": event["content"]})
             elif event_type == "local.request.completed":
-                messages.append({"role": "assistant", "content": event["content"]})
+                if event.get("replay", True):
+                    messages.append({"role": "assistant", "content": event["content"]})
+                else:
+                    state["context_rollover_required"] = True
                 provider_requests += 1
                 usage = event.get("usage")
                 if isinstance(usage, dict):
@@ -868,9 +913,10 @@ class AutonomousRunner:
                     if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
                         peak_context = max(peak_context, prompt_tokens)
             elif event_type == "local.command.completed":
+                model_result = event.get("model_result", event["result"])
                 messages.append({
                     "role": "user",
-                    "content": "Command result:\n" + canonical_json(event["result"]),
+                    "content": _local_command_result_content(model_result),
                 })
         state["local_messages"] = messages
         state["provider_requests_since_rollover"] = max(
@@ -888,7 +934,11 @@ class AutonomousRunner:
         requests = int(state.get("provider_requests_since_rollover", 0))
         limit = self.config.rollover_context_tokens
         cap = self.config.rollover_provider_requests
-        return bool((limit and context >= limit) or (cap and requests >= cap))
+        return bool(
+            state.get("context_rollover_required") is True
+            or (limit and context >= limit)
+            or (cap and requests >= cap)
+        )
 
     @staticmethod
     def _has_open_iteration(run_state: dict) -> bool:
@@ -926,6 +976,7 @@ class AutonomousRunner:
         state["last_retired_session_id"] = session_id
         state["provider_requests_since_rollover"] = 0
         state["observed_context_tokens"] = 0
+        state.pop("context_rollover_required", None)
         state["updated_at"] = utcnow()
         _atomic_json(self.state_path, state)
         return True
@@ -941,8 +992,9 @@ class AutonomousRunner:
         iteration_id = iteration.get("iteration_id")
         reason = (
             "CONTEXT_THRESHOLD"
-            if int(state.get("observed_context_tokens", 0))
-            >= (self.config.rollover_context_tokens or 1 << 62)
+            if (state.get("context_rollover_required") is True
+                or int(state.get("observed_context_tokens", 0))
+                >= (self.config.rollover_context_tokens or 1 << 62))
             else "TURN_THRESHOLD"
         )
         if not self._has_open_iteration(run_state):
@@ -1371,6 +1423,29 @@ class AutonomousRunner:
                     "action": result["action"]["action"],
                     "content": result["content"],
                 }
+                action_content_bytes = len(result["content"].encode("utf-8"))
+                rollover_limit = self.config.rollover_context_tokens
+                context_limit = getattr(self.config, "local_max_context_tokens", None)
+                output_limit = getattr(self.config, "local_max_output_tokens", None)
+                checkpoint_input_limit = (
+                    context_limit - output_limit
+                    if (rollover_limit and isinstance(context_limit, int)
+                        and isinstance(output_limit, int))
+                    else None
+                )
+                available_result_bytes = (
+                    checkpoint_input_limit - peak_context - action_content_bytes
+                    - _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES
+                    if checkpoint_input_limit is not None else None
+                )
+                discard_action_for_rollover = (
+                    available_result_bytes is not None
+                    and available_result_bytes < _MIN_LOCAL_COMMAND_RESULT_BYTES
+                )
+                if discard_action_for_rollover:
+                    # The response is still usage/provenance, but replaying or executing
+                    # it would leave no room to checkpoint this session safely.
+                    event["replay"] = False
                 recorded_at = utcnow()
                 event_key = f"{invocation_id}:{sequence}:response"
                 self._archive_provider_event(
@@ -1385,9 +1460,20 @@ class AutonomousRunner:
                     "provider_turn_index": provider_requests, "event": event,
                 }) + "\n")
                 log.flush()
+                if discard_action_for_rollover:
+                    state["local_messages"] = messages
+                    state["context_rollover_required"] = True
+                    _atomic_json(self.state_path, state)
+                    break
                 messages.append({"role": "assistant", "content": result["content"]})
                 action = result["action"]
                 if action["action"] == "yield":
+                    projected_context = (
+                        peak_context + action_content_bytes
+                        + _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES
+                    )
+                    if rollover_limit and projected_context >= rollover_limit:
+                        state["context_rollover_required"] = True
                     if action["message"]:
                         print(action["message"], flush=True)
                     state["local_messages"] = messages
@@ -1408,13 +1494,28 @@ class AutonomousRunner:
                 else:
                     previous_command_result = command_result_fingerprint
                     identical_command_results = 1
-                messages.append({"role": "user", "content": "Command result:\n" + tool_content})
+                model_result = (
+                    _bound_local_command_result(command_result, available_result_bytes)
+                    if available_result_bytes is not None else command_result
+                )
+                if model_result is None:
+                    # Validation reserves enough space for this only when the action
+                    # itself was unexpectedly large; do not send another model request.
+                    model_result = {
+                        "exit_code": command_result.get("exit_code"),
+                        "timed_out": command_result.get("timed_out"),
+                        "output": "[output omitted: provider context exhausted]",
+                    }
+                model_content = _local_command_result_content(model_result)
+                messages.append({"role": "user", "content": model_content})
                 command_event = {
                     "type": "local.command.completed",
                     "request_id": event["request_id"],
                     "command_sha256": hashlib.sha256(action["command"].encode()).hexdigest(),
                     "result": command_result,
                 }
+                if model_result != command_result:
+                    command_event["model_result"] = model_result
                 command_key = f"{invocation_id}:{sequence}:command"
                 command_at = utcnow()
                 self._archive_provider_event(
@@ -1429,6 +1530,13 @@ class AutonomousRunner:
                     "provider_turn_index": provider_requests, "event": command_event,
                 }) + "\n")
                 log.flush()
+                projected_context = (
+                    peak_context + action_content_bytes
+                    + len(model_content.encode("utf-8"))
+                    + _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES
+                )
+                if rollover_limit and projected_context >= rollover_limit:
+                    state["context_rollover_required"] = True
                 state["local_messages"] = messages
                 _atomic_json(self.state_path, state)
                 try:
@@ -1444,8 +1552,7 @@ class AutonomousRunner:
                         and (command_value.get("session_rollover_required") is True
                              or command_value.get("status") in {"terminal", "already_terminal"})):
                     break
-                if (self.config.rollover_context_tokens
-                        and peak_context >= self.config.rollover_context_tokens):
+                if state.get("context_rollover_required") is True:
                     break
                 if identical_command_results >= 3:
                     guard_content = (
@@ -1531,8 +1638,7 @@ class AutonomousRunner:
             while True:
                 if (self.config.agent == "local"
                         and state.get("session_id") is not None
-                        and self._context_rollover_due(state)
-                        and not self._has_open_iteration(current_state)):
+                        and self._context_rollover_due(state)):
                     if self._checkpoint_and_retire(
                             state, current_state, recorded_model, checkpoint_prompt):
                         current_state = self._tool_call("inspect_run_state", {})

@@ -182,12 +182,20 @@ class LocalHTTPProvider:
                     "length" in detail or "window" in detail
                     or "token" in detail or "size" in detail):
                 category = "CONTEXT_LENGTH_EXCEEDED"
+            elif ("reasoning_effort" in detail or "reasoning effort" in detail
+                  or "include_reasoning" in detail) and (
+                    exc.code in {400, 422}
+                    or any(marker in detail for marker in (
+                        "not supported", "unsupported", "unexpected", "not recognized",
+                        "not a recognized", "unrecognized", "invalid",
+                    ))):
+                # Some vLLM chat-template validation paths incorrectly surface an
+                # explicit unsupported effort as HTTP 500. It is still a decisive
+                # compatibility failure, not a transient server error.
+                category = "REASONING_UNSUPPORTED"
             elif ("response_format" in detail or "json_schema" in detail
                   or "json schema" in detail or "structured output" in detail):
                 category = "STRUCTURED_OUTPUT_UNSUPPORTED"
-            elif exc.code in {400, 422} and (
-                    "reasoning_effort" in detail or "include_reasoning" in detail):
-                category = "REASONING_UNSUPPORTED"
             else:
                 category = "SERVER_ERROR"
             raise LocalProviderError(
