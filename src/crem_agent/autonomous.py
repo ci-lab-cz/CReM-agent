@@ -215,8 +215,9 @@ _TOOL_NOTES = {
         "enumerates products for one fragment_row_id and agent-selected site; fragment_id, membership_row_id and "
         "fragment_row_id are different identifiers, and application requires the exact fragment_row_id returned or "
         "inspected for this operation; production requires event_key, reused only for an idempotent retry of the "
-        "identical request; it does not create a candidate token; scope is IN_RUN or POSTHOC, while CReM constraints "
-        "belong in parameters"
+        "identical request; it does not create a candidate token: pass the chosen enumerated product/steps to "
+        "apply_multistep_path, which is the token issuer; scope is IN_RUN or POSTHOC, while CReM constraints belong "
+        "in parameters"
     ),
     "apply_multistep_path": (
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
@@ -242,7 +243,8 @@ _TOOL_NOTES = {
     ),
     "record_shortlist": (
         "candidates are incremental unique rows with candidate_smiles, reason and optional source_mol_ids, path, "
-        "metrics, rank, selected"
+        "metrics, rank, selected; this records an advisory note only and neither creates a candidate token nor "
+        "submits anything for docking"
     ),
     "filter_candidates": (
         "smiles is a list; optional rejection_contexts is an aligned list carrying event_key/token/hypothesis/path"
@@ -255,7 +257,8 @@ _TOOL_NOTES = {
     ),
     "submit_for_docking": (
         "submits the concrete automatically stereo-assigned molecule bound to one READY server candidate_token "
-        "after deterministic replay"
+        "after deterministic replay; use the exact candidate_token returned by apply_multistep_path, the only "
+        "tool that issues READY candidate tokens"
     ),
     "dock_seeds": "terminally docks only iteration-0 seed rows with the frozen protocol",
     "dock_pending": (

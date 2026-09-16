@@ -2431,7 +2431,10 @@ class AgentService:
             row = conn.execute("SELECT * FROM agent_candidate_tokens WHERE token=? AND status='READY'",
                                (candidate_token,)).fetchone()
         if row is None:
-            raise StateError("unknown or non-ready candidate token")
+            raise StateError(
+                "unknown or non-ready candidate token; use the exact READY candidate_token "
+                "returned by apply_multistep_path"
+            )
         row = dict(row)
         if int(row["iteration_id"]) != iteration:
             raise StateError("candidate token iteration mismatch")

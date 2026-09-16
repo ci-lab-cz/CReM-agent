@@ -40,6 +40,21 @@ def test_submission_requires_server_token_and_replays_crem(run_db, repo, monkeyp
                                    expected_effect="y")
 
 
+def test_submission_unknown_token_names_issuing_tool(run_db, repo):
+    add_seed(repo)
+    repo.start_iteration()
+    service = AgentService(run_db)
+
+    with pytest.raises(StateError, match="returned by apply_multistep_path"):
+        service.submit_for_docking(
+            iteration=1,
+            hypothesis_id=None,
+            candidate_token="candidate-1",
+            rationale="x",
+            expected_effect="y",
+        )
+
+
 def test_service_submission_consumes_token_and_persists_replayed_path(run_db, repo, monkeypatch):
     add_seed(repo); repo.start_iteration()
     service = AgentService(run_db)

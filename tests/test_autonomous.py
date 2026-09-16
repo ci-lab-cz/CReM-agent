@@ -121,6 +121,9 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     # The deterministic layer owns validation, not selection.
     assert "The deterministic service owns validation, never selection." in contract
     assert "must use a server candidate token" in contract
+    assert "use `apply_crem_operation` to enumerate possible products" in contract
+    assert "READY `candidate_token` returned by that tool" in contract
+    assert "a shortlist is an advisory record, not a docking queue" in contract
     assert "Do not enumerate or override stereochemistry." in contract
     assert "Never directly write or replace the authoritative run database" in contract
     assert "never use a custom script to bypass a typed service mutation" in contract
@@ -345,6 +348,9 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "without recalculation" in manifest["tools"]["get_interaction_details"]["notes"]
     assert "without ranking" in manifest["tools"]["get_interaction_details"]["notes"]
     assert "without atom coordinates" in manifest["tools"]["inspect_pose"]["notes"]
+    assert "apply_multistep_path, which is the token issuer" in manifest["tools"]["apply_crem_operation"]["notes"]
+    assert "only tool that issues READY candidate tokens" in manifest["tools"]["submit_for_docking"]["notes"]
+    assert "advisory note only" in manifest["tools"]["record_shortlist"]["notes"]
     assert "capped at 100" in manifest["tools"]["get_pose_atoms"]["notes"]
     assert (
         "exact queried parent"
