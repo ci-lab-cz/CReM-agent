@@ -482,8 +482,29 @@ def test_seed_selection_requires_radius3_membership_row_id(run_db):
         for i in range(1, 11)
     ]
     selections[0].pop("membership_row_id")
-    with pytest.raises(ConfigurationError, match="integer fragment_id and membership_row_id"):
+    with pytest.raises(ConfigurationError, match="fragment_id.*membership_row_id.*rationale"):
         service.select_crem_seeds(selections)
+
+
+@pytest.mark.parametrize("invalid_rationale", [None, 7, "   "])
+def test_seed_selection_validates_rationale_before_crem_lookup(
+        run_db, monkeypatch, invalid_rationale):
+    service = AgentService(run_db)
+    selections = [
+        {"fragment_id": i, "membership_row_id": i, "rationale": "valid rationale"}
+        for i in range(1, 11)
+    ]
+    selections[0]["rationale"] = invalid_rationale
+    monkeypatch.setattr(
+        service.crem, "seed_fragment",
+        lambda *_args: pytest.fail("invalid selection reached CReM lookup"),
+    )
+
+    with pytest.raises(ConfigurationError, match="fragment_id.*membership_row_id.*rationale"):
+        service.select_crem_seeds(selections)
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mols").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM agent_seed_selection").fetchone()[0] == 0
 
 
 def test_seed_selection_is_atomic_when_late_validation_fails(run_db, monkeypatch):

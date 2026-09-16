@@ -70,9 +70,10 @@ retained.
 ## Seed selection
 
 `select_crem_seeds` inserts the complete requested seed batch atomically. A selection must
-include the `fragment_id` and `membership_row_id` from a radius-3 `query_seed_fragments`
-result. The service assigns exactly one reproducible random stereoisomer when a selected
-or user-supplied seed has unassigned stereochemistry.
+include integer `fragment_id` and `membership_row_id` values from a radius-3
+`query_seed_fragments` result, plus a non-empty string `rationale`. The service assigns
+exactly one reproducible random stereoisomer when a selected or user-supplied seed has
+unassigned stereochemistry.
 
 `inspect_run_state` reports `seeds`, `required_seeds`, and `missing_seeds`, so autonomous
 clients can size the required batch without a probing mutation.

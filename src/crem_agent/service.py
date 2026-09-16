@@ -2066,11 +2066,19 @@ class AgentService:
         prepared = []
         for selection in selections:
             try:
-                fragment_id = int(selection["fragment_id"])
-                membership_row_id = int(selection["membership_row_id"])
+                fragment_id = selection["fragment_id"]
+                membership_row_id = selection["membership_row_id"]
+                rationale = selection["rationale"]
+                if (
+                    isinstance(fragment_id, bool) or not isinstance(fragment_id, int)
+                    or isinstance(membership_row_id, bool) or not isinstance(membership_row_id, int)
+                    or not isinstance(rationale, str) or not rationale.strip()
+                ):
+                    raise ValueError
             except (KeyError, TypeError, ValueError) as exc:
                 raise ConfigurationError(
-                    "each seed selection requires integer fragment_id and membership_row_id"
+                    "each seed selection requires integer fragment_id, integer membership_row_id, "
+                    "and a non-empty string rationale"
                 ) from exc
             fragment = self.crem.seed_fragment(fragment_id, membership_row_id)
             unknown = {"stereoisomer_policy", "stereoisomer_smiles"} & set(selection)
@@ -2084,7 +2092,7 @@ class AgentService:
             metrics = dict(selection.get("metrics", {}))
             prepared.append({
                 "smiles": smi, "props": props, "provenance": "AGENT_CREM_SELECTION",
-                "rationale": selection["rationale"], "metrics": metrics,
+                "rationale": rationale.strip(), "metrics": metrics,
                 "source_fragment_id": fragment_id,
                 "source_fragment_smiles": fragment["core_smi"],
                 "fragment_set": self.metadata["crem_set"],

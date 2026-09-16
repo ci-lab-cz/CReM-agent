@@ -157,6 +157,25 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         not isinstance(params["radius"], int) or isinstance(params["radius"], bool)
     ):
         raise InvalidArgumentsError("inspect_fragment.radius must be an integer")
+    if tool == "select_crem_seeds":
+        selections = params["selections"]
+        if not isinstance(selections, list):
+            raise ConfigurationError("select_crem_seeds.selections must be a list")
+        for selection in selections:
+            if not isinstance(selection, dict):
+                raise ConfigurationError("each seed selection must be an object")
+            fragment_id = selection.get("fragment_id")
+            membership_row_id = selection.get("membership_row_id")
+            rationale = selection.get("rationale")
+            if (
+                isinstance(fragment_id, bool) or not isinstance(fragment_id, int)
+                or isinstance(membership_row_id, bool) or not isinstance(membership_row_id, int)
+                or not isinstance(rationale, str) or not rationale.strip()
+            ):
+                raise ConfigurationError(
+                    "each seed selection requires integer fragment_id, integer membership_row_id, "
+                    "and a non-empty string rationale"
+                )
     if tool == "record_rejection":
         validate_rejection_reason(params["reason"])
     if tool == "reject_candidate_token":
