@@ -1170,6 +1170,20 @@ def test_server_progress_callback_observes_dispatch_boundaries(tmp_path, monkeyp
     assert all(item[4] is service and item[5] is None for item in observed)
 
 
+def test_progress_log_records_exception_class_for_unmapped_failed_tool(tmp_path, capsys):
+    progress_path = tmp_path / "run" / "logs" / "progress.log"
+    progress_path.parent.mkdir(parents=True)
+    _report_service_progress(
+        "failed", "lta4h-r0", "record_open_iteration_checkpoint", {"iteration": 1},
+        SimpleNamespace(), RuntimeError("fixture"), progress_path=progress_path,
+        provider="local", session_state=None,
+    )
+
+    output = capsys.readouterr().out
+    assert "task='record_open_iteration_checkpoint' iteration=1 status=failed error=RuntimeError" in output
+    assert "error=RuntimeError" in progress_path.read_text(encoding="utf-8")
+
+
 def test_progress_reporting_failure_does_not_change_tool_result(tmp_path, monkeypatch, caplog):
     class Store:
         def db_path(self, _run_id):

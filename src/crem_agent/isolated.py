@@ -31,7 +31,7 @@ from .boundary import RunStore, validate_run_id
 from .config import RunConfig
 from .errors import ConfigurationError, LocalProviderError, StateError
 from .local_provider import (LOCAL_API_KEY_ENV, LOCAL_PREFLIGHT_METADATA_ENV,
-                             LocalProviderConfig)
+                             DEFAULT_PREFLIGHT_SAMPLES, LocalProviderConfig)
 from .rpc import call as rpc_call
 from .server import AgentRPCServer
 from .service import AgentService
@@ -97,7 +97,7 @@ class IsolatedRunConfig:
     local_backend: str = "openai-compatible"
     local_model_sha256: str | None = None
     local_backend_version: str | None = None
-    local_preflight_samples: int = 100
+    local_preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -831,9 +831,7 @@ def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
                              progress_path: Path | None = None,
                              provider: str | None = None,
                              session_state: Path | None = None) -> None:
-    task = _PROGRESS_TASKS.get(tool)
-    if task is None:
-        return
+    task = _PROGRESS_TASKS.get(tool, tool)
     requested_iteration = params.get("iteration")
     iteration_text = f" iteration={requested_iteration}" if requested_iteration is not None else ""
     if phase == "started":

@@ -89,6 +89,9 @@ Before a docking campaign, verify that:
 Steps 1–4 are part of `isolated-run` preflight and occur before authoritative run state
 is created. The gate reports the sampled failure rate and fails closed if any sample
 fails. These are independent probes, not retries: a failed request is never repeated.
+They measure only the sampled conditions and do not establish that a deployment is
+reliable for a campaign: bursty or context-dependent failures still require diagnosis
+and remediation in the vLLM deployment.
 Empty final content and output-length exhaustion fail closed; reasoning text is never
 used as a fallback action.
 

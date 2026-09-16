@@ -24,7 +24,7 @@ from pathlib import Path
 
 from .errors import ConfigurationError, LocalProviderError, StateError
 from .local_provider import (LOCAL_API_KEY_ENV, LOCAL_PREFLIGHT_METADATA_ENV,
-                             LOCAL_SYSTEM_PROMPT,
+                             DEFAULT_PREFLIGHT_SAMPLES, LOCAL_SYSTEM_PROMPT,
                              LocalHTTPProvider, LocalProviderConfig)
 from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
                              summarize_provider_usage, usage_value)
@@ -325,7 +325,7 @@ class AutonomousConfig:
     local_backend: str = "openai-compatible"
     local_model_sha256: str | None = None
     local_backend_version: str | None = None
-    local_preflight_samples: int = 100
+    local_preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:

@@ -387,7 +387,12 @@ class LocalHTTPProvider:
                 category="STRUCTURED_OUTPUT_FAILURE_RATE",
                 details=sample_metadata,
             )
-        assert result is not None
+        if result is None:
+            raise LocalProviderError(
+                "local structured-output preflight returned no successful result",
+                category="STRUCTURED_OUTPUT_FAILURE_RATE",
+                details=sample_metadata,
+            )
         if self.config.reasoning_effort is not None:
             prior_action = json.dumps({
                 "action": "command", "command": "printf ready", "message": "preflight",

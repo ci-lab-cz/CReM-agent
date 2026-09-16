@@ -15,7 +15,7 @@ from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
 from .config import RunConfig
 from .errors import AgentToolError
 from .isolated import IsolatedRunConfig, run_isolated
-from .local_provider import LocalProviderConfig
+from .local_provider import DEFAULT_PREFLIGHT_SAMPLES, LocalProviderConfig
 from .rpc import DEFAULT_SOCKET, call as rpc_call
 from .service import AgentService, initialize_run
 from .tool_api import dispatch_tool
@@ -44,7 +44,7 @@ def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key:
     parser.add_argument("--local-model-sha256")
     parser.add_argument("--local-backend-version")
     parser.add_argument(
-        "--local-preflight-samples", type=int, default=100, metavar="N",
+        "--local-preflight-samples", type=int, default=DEFAULT_PREFLIGHT_SAMPLES, metavar="N",
         help="strict structured-output requests to sample before a local campaign (default: 100)",
     )
 

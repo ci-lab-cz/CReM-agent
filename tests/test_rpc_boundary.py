@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -25,7 +26,8 @@ from crem_agent.repository import RunRepository
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
 from crem_agent.service import AgentService
-from crem_agent.tool_api import ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS, dispatch_tool, validate_tool_params
+from crem_agent.tool_api import (ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS, TOOL_PARAM_TYPES,
+                                 dispatch_tool, validate_tool_params)
 from conftest import add_seed
 
 
@@ -446,28 +448,46 @@ def test_query_too_broad_rpc_error_preserves_safe_structured_details(tmp_path, r
 def test_all_tool_schemas_reject_unknown_and_missing_parameters():
     for tool, (required, _optional) in TOOL_PARAM_SCHEMAS.items():
         params = {name: None for name in required}
-        if tool == "get_candidate_properties":
-            params["smiles"] = "C"
-        if tool in {"filter_candidates", "deduplicate_candidates"}:
-            params["smiles"] = []
-        if tool == "inspect_fragment":
-            params["radius"] = 3
-        if tool == "select_crem_seeds":
-            params["selections"] = [{
-                "fragment_id": 1, "membership_row_id": 1, "rationale": "test",
-            }]
-        if tool == "record_rejection":
-            params["reason"] = "OTHER"
-        if tool == "reject_candidate_token":
-            params["reason"] = "NOT_SELECTED"
-        if tool == "apply_multistep_path":
-            params["steps"] = []
-        validate_tool_params(tool, params)
         with pytest.raises(ConfigurationError, match="unknown parameters"):
             validate_tool_params(tool, {**params, "unexpected_parameter": True})
         if required:
             with pytest.raises(ConfigurationError, match="missing required"):
                 validate_tool_params(tool, {name: None for name in sorted(required)[1:]})
+
+
+def test_typed_rpc_schema_covers_every_declared_tool_parameter():
+    for tool, (required, optional) in TOOL_PARAM_SCHEMAS.items():
+        assert set(TOOL_PARAM_TYPES.get(tool, {})) == required | optional
+
+
+@pytest.mark.parametrize(("tool", "params", "field"), [
+    ("record_open_iteration_checkpoint", {
+        "iteration": {"iteration_id": 1}, "trigger": "CONTEXT_THRESHOLD", "state": {},
+    }, "iteration"),
+    ("query_compatible_fragments", {
+        "operation": "grow", "smiles": "CC", "radius": 3, "replace_ids": ["not-an-id"],
+    }, "replace_ids"),
+    ("apply_multistep_path", {"steps": ["not-an-object"]}, "steps"),
+    ("apply_multistep_path", {"steps": [{"operation": "grow", "radius": 3,
+                                             "fragment_row_id": "wrong"}]}, "steps[1].fragment_row_id"),
+])
+def test_typed_rpc_boundary_rejects_wrong_field_types(tool, params, field):
+    with pytest.raises(ConfigurationError, match=re.escape(f"{tool}.{field}")):
+        validate_tool_params(tool, params)
+
+
+def test_checkpoint_wrong_type_returns_actionable_rpc_error(tmp_path):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    response = server.request_response({
+        "run_id": "not-created", "tool": "record_open_iteration_checkpoint",
+        "params": {
+            "iteration": {"iteration_id": 1}, "trigger": "CONTEXT_THRESHOLD", "state": {},
+        },
+    })
+    assert response == {
+        "ok": False, "error": "ConfigurationError",
+        "message": "record_open_iteration_checkpoint.iteration must be integer",
+    }
 
 
 def test_inspect_fragment_requires_an_explicit_radius():

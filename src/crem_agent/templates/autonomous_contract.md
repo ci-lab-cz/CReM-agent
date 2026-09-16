@@ -16,7 +16,8 @@ nontrivial, multiline, long, or quote-sensitive payloads to a workspace file and
 `--json-file FILE`, or pipe them with `--json-file -`, rather than embedding them in
 nested shell quoting. `/workspace/work/tool-manifest.json` holds every tool's exact fields and operational
 notes, and unknown fields are rejected. Do not print the complete manifest: extract only
-the entries the current decision needs with a bounded Python or JSON query.
+the entries the current decision needs with a bounded Python JSON query. `jq` is not
+provided in this workspace.
 
 Execute independent tool calls separately; do not join them with `&&`, because one failed
 proposal must not block the rest. Redirect any command that may outlast one tool call to a
