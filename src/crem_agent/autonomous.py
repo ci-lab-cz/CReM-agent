@@ -1712,7 +1712,10 @@ class AutonomousRunner:
             if self._restore_local_messages(state):
                 _atomic_json(self.state_path, state)
             contract = self._write_contract()
-            rollover_prompt = _render_template(_load_template("rollover_prompt"), {})
+            rollover_prompt = _render_template(_load_template("rollover_prompt"), {
+                "CALL_PREFIX": self._call_prefix(),
+                "MANIFEST_PATH": str((self.workspace / "tool-manifest.json").resolve()),
+            })
             checkpoint_prompt = _render_template(_load_template("checkpoint_prompt"), {})
             resume_prompt = _render_template(_load_template("resume_prompt"), {})
             current_state = initial

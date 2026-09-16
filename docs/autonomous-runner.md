@@ -136,9 +136,11 @@ Bubblewrap argument file, removed from the runner environment, and never persist
 Each local context receives a generated `local-<UUID>` provider-session ID. Provider-
 visible prompts, structured actions, usage, and bounded command results are archived for
 audit and recovery. A resumed active session reconstructs its context from that archive;
-normal rollover starts a fresh context from the authoritative handoff. The implementation
-does not request, depend on, or archive private chain-of-thought. Native function calling
-is not required in this first version: JSON-schema actions drive the existing typed CLI.
+normal rollover starts a fresh context from the authoritative handoff and a bounded
+operating summary containing the rendered typed-call prefix and manifest path. It does
+not reload the full contract into every fresh context. The implementation does not
+request, depend on, or archive private chain-of-thought. Native function calling is not
+required in this first version: JSON-schema actions drive the existing typed CLI.
 
 When `--local-backend vllm` is paired with `--effort low`, `medium`, or `high`, the
 provider sends that effort through Chat Completions and requests that vLLM omit reasoning

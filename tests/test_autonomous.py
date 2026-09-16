@@ -292,13 +292,29 @@ def test_all_provider_instruction_fragments_are_packaged_and_renderable():
         "isolated_boundary": {},
         "protein_h_input": {"PROTEIN_H_PATH": "/workspace/inputs/protein_h.pdb"},
         "active_site_input": {"ACTIVE_SITE_PATH": "/workspace/inputs/active_site.pdb"},
-        "rollover_prompt": {},
+        "rollover_prompt": {
+            "CALL_PREFIX": "crem-agent call --run run-1",
+            "MANIFEST_PATH": "/workspace/work/tool-manifest.json",
+        },
         "resume_prompt": {},
     }
     for name, values in expected.items():
         rendered = _render_template(_load_template(name), values)
         assert rendered.strip()
         assert "{{" not in rendered and "}}" not in rendered
+
+
+def test_rollover_prompt_is_bounded_and_does_not_reload_full_contract():
+    prompt = _render_template(_load_template("rollover_prompt"), {
+        "CALL_PREFIX": "/workspace/tool/bin/crem-agent call --run run-1",
+        "MANIFEST_PATH": "/workspace/work/tool-manifest.json",
+    })
+
+    assert "Do not read `AGENT_CONTRACT.md`" in prompt
+    assert "/workspace/tool/bin/crem-agent call --run run-1" in prompt
+    assert "/workspace/work/tool-manifest.json" in prompt
+    assert "inspect_run_state" in prompt and "get_current_handoff" in prompt
+    assert len(prompt.encode("utf-8")) < 4_096
 
 
 def _mount_analysis_inputs(tmp_path, monkeypatch, *names) -> str:
@@ -814,7 +830,10 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
     result = runner.run()
 
     assert result["session_id"] == replacement
-    assert prompts == [_render_template(_load_template("rollover_prompt"), {})]
+    assert prompts == [_render_template(_load_template("rollover_prompt"), {
+        "CALL_PREFIX": runner._call_prefix(),
+        "MANIFEST_PATH": str((runner.workspace / "tool-manifest.json").resolve()),
+    })]
     assert ("register_provider_session", {
         "session_id": replacement, "provider": "codex", "model": "gpt-test",
     }) in calls
