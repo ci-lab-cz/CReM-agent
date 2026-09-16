@@ -452,6 +452,10 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
             params["smiles"] = []
         if tool == "inspect_fragment":
             params["radius"] = 3
+        if tool == "select_crem_seeds":
+            params["selections"] = [{
+                "fragment_id": 1, "membership_row_id": 1, "rationale": "test",
+            }]
         if tool == "record_rejection":
             params["reason"] = "OTHER"
         if tool == "reject_candidate_token":
@@ -471,6 +475,36 @@ def test_inspect_fragment_requires_an_explicit_radius():
         validate_tool_params("inspect_fragment", {"fragment_id": 1})
     with pytest.raises(InvalidArgumentsError, match="radius must be an integer"):
         validate_tool_params("inspect_fragment", {"fragment_id": 1, "radius": None})
+
+
+@pytest.mark.parametrize("invalid_selection", [
+    {"fragment_id": 1, "membership_row_id": 1},
+    {"fragment_id": 1, "membership_row_id": 1, "rationale": 7},
+    {"fragment_id": 1, "membership_row_id": 1, "rationale": "   "},
+])
+def test_seed_selection_nested_schema_returns_configuration_error(
+        tmp_path, invalid_selection):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    response = server.request_response({
+        "run_id": "not-created", "tool": "select_crem_seeds",
+        "params": {"selections": [invalid_selection]},
+    })
+    assert response["ok"] is False
+    assert response["error"] == "ConfigurationError"
+    assert "fragment_id" in response["message"]
+    assert "membership_row_id" in response["message"]
+    assert "rationale" in response["message"]
+
+
+@pytest.mark.parametrize("run_id", ["not-created", "", "../malformed"])
+def test_unknown_or_invalid_run_id_returns_configuration_error(tmp_path, run_id):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    response = server.request_response({"run_id": run_id, "tool": "summary", "params": {}})
+    assert response["ok"] is False
+    assert response["error"] == "ConfigurationError"
+    assert response["error"] != "InternalServiceError"
+    if run_id == "not-created":
+        assert response["message"] == "unknown run ID: not-created"
 
 
 def test_removed_stereoisomer_api_is_not_exposed():

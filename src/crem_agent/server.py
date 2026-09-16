@@ -152,11 +152,15 @@ class AgentRPCServer:
 
     def _service_and_lock(self, run_id: str) -> tuple[AgentService, threading.RLock]:
         validate_run_id(run_id)
+        try:
+            db_path = self.store.db_path(run_id)
+        except FileNotFoundError as exc:
+            raise ConfigurationError(f"unknown run ID: {run_id}") from exc
         with self._registry_lock:
             lock = self._locks.setdefault(run_id, threading.RLock())
             service = self._services.get(run_id)
             if service is None:
-                service = self.service_factory(self.store.db_path(run_id))
+                service = self.service_factory(db_path)
                 recorded_hash = service.metadata.get("tool_source_sha256")
                 if recorded_hash not in (None, "UNKNOWN", self.source_sha256):
                     raise ConfigurationError("installed deterministic service source differs from run initialization")
