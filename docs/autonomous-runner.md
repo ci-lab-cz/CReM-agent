@@ -73,6 +73,12 @@ Both subscription providers accept `--effort`, which is stored with the autonomo
 be changed when that session is resumed. Codex accepts `minimal|low|medium|high|xhigh`;
 Claude accepts `low|medium|high|xhigh|max`.
 
+For local providers, `rollover_context_tokens` is persisted in immutable run
+configuration. Context projections combine provider-reported prompt tokens with a
+conservative conversion of appended UTF-8 action/result bytes to tokens; byte counts are
+never compared directly with token thresholds. A triggered context rollover logs the
+observed context, projected context, threshold, and trigger reason.
+
 ## Progress reporting and logs
 
 `isolated-run` prints concise `CREM-AGENT` progress lines alongside the complete provider

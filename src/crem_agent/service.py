@@ -675,6 +675,7 @@ class AgentService:
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
                 "allow_agent_early_stop": expected.allow_agent_early_stop,
                 "session_rollover_every": expected.session_rollover_every,
+                "rollover_context_tokens": expected.rollover_context_tokens,
                 "agent_provider_config": expected.agent_provider_config,
             }
             stored_config = json.loads(service.metadata["config_json"])
@@ -686,6 +687,10 @@ class AgentService:
                     actual = stored_config.get(key)
                 elif key == "session_rollover_every":
                     actual = service.metadata[key]
+                elif key == "rollover_context_tokens":
+                    # Runs created before this diagnostic field was persisted inherit
+                    # the explicit resume value instead of becoming unresumable.
+                    actual = stored_config.get(key, expected_value)
                 elif key == "agent_provider_config":
                     actual = json.loads(service.metadata["agent_provider_config_json"])
                     if expected.agent_provider == "local":

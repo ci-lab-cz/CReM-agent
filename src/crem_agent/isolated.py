@@ -834,17 +834,33 @@ def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
     task = _PROGRESS_TASKS.get(tool, tool)
     requested_iteration = params.get("iteration")
     iteration_text = f" iteration={requested_iteration}" if requested_iteration is not None else ""
+    rollover_text = ""
+    if tool == "record_open_iteration_checkpoint":
+        try:
+            run_config = json.loads(service.metadata["config_json"])
+        except (AttributeError, KeyError, TypeError, json.JSONDecodeError):
+            run_config = {}
+        rollover_fields = (
+            ("trigger", params.get("trigger")),
+            ("observed_context_tokens", params.get("observed_context_tokens")),
+            ("threshold_tokens", run_config.get("rollover_context_tokens")),
+        )
+        rollover_text = "".join(
+            f" {name}={_format_progress_value(value)}"
+            for name, value in rollover_fields if value is not None
+        )
     if phase == "started":
         _emit_progress(
-            f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text} status=started",
+            f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text}"
+            f"{rollover_text} status=started",
             progress_path=progress_path, provider=provider, session_state=session_state,
         )
         return
     if phase == "failed":
         error_name = type(error).__name__ if error is not None else "unknown"
         _emit_progress(
-            f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text} "
-            f"status=failed error={error_name}",
+            f"[{utcnow()}] CREM-AGENT run={run_id} task={task!r}{iteration_text}"
+            f"{rollover_text} status=failed error={error_name}",
             progress_path=progress_path, provider=provider, session_state=session_state,
         )
         return

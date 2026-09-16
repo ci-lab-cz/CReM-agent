@@ -42,6 +42,7 @@ class RunConfig:
     compatible_query_timeout_seconds: float = 360.0
     compatible_query_memory_mb: int = 8192
     session_rollover_every: int | None = None
+    rollover_context_tokens: int | None = None
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
     agent_provider_config: dict = field(default_factory=dict)
@@ -80,6 +81,11 @@ class RunConfig:
             raise ConfigurationError("compatible_query_memory_mb must be at least 1024")
         if self.session_rollover_every is None or self.session_rollover_every < 0:
             raise ConfigurationError("session_rollover_every must be non-negative")
+        if (self.rollover_context_tokens is not None
+                and (isinstance(self.rollover_context_tokens, bool)
+                     or not isinstance(self.rollover_context_tokens, int)
+                     or self.rollover_context_tokens < 0)):
+            raise ConfigurationError("rollover_context_tokens must be non-negative or omitted")
         if self.docking_score_direction not in (None, "minimize", "maximize"):
             raise ConfigurationError("docking_score_direction must be minimize, maximize, or omitted")
         if self.agent_provider not in ("codex", "claude", "local"):

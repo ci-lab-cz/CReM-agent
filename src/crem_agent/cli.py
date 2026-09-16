@@ -181,6 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-session-rollover", dest="session_rollover_every",
         action="store_const", const=0, help="keep one provider session for the complete run",
     )
+    init.add_argument("--rollover-context-size", dest="rollover_context_tokens", type=int)
     init.add_argument("--input-seeds", type=Path)
     _add_local_provider_options(init, include_key=False)
     run = sub.add_parser("run", help="start or resume the configured autonomous policy provider")
@@ -402,6 +403,10 @@ def main(argv: list[str] | None = None) -> int:
             kwargs["session_rollover_every"] = _session_rollover_every(
                 args, kwargs["agent_provider"],
             )
+            if kwargs["rollover_context_tokens"] is None:
+                kwargs["rollover_context_tokens"] = (
+                    24_576 if kwargs["agent_provider"] == "local" else 64_000
+                )
             if kwargs.get("ncpu") is None:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
@@ -443,9 +448,11 @@ def main(argv: list[str] | None = None) -> int:
                     "min_top_scaffolds",
                     "max_ringless_fraction", "compatible_query_timeout_seconds",
                     "compatible_query_memory_mb", "session_rollover_every",
+                    "rollover_context_tokens",
                 )
             }
             run_kwargs["session_rollover_every"] = _session_rollover_every(args, args.agent)
+            run_kwargs["rollover_context_tokens"] = _rollover_context_tokens(args)
             if args.ncpu is not None:
                 run_kwargs["ncpu"] = args.ncpu
             run_config = RunConfig(

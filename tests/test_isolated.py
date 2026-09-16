@@ -802,6 +802,7 @@ def test_cli_preserves_local_vllm_reasoning_effort_in_immutable_config(
     config = observed["config"]
     assert config.effort == "high"
     assert config.run_config.agent_provider_config["reasoning_effort"] == "high"
+    assert config.run_config.rollover_context_tokens == 20_480
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
@@ -1182,6 +1183,29 @@ def test_progress_log_records_exception_class_for_unmapped_failed_tool(tmp_path,
     output = capsys.readouterr().out
     assert "task='record_open_iteration_checkpoint' iteration=1 status=failed error=RuntimeError" in output
     assert "error=RuntimeError" in progress_path.read_text(encoding="utf-8")
+
+
+def test_checkpoint_progress_logs_context_and_immutable_threshold(tmp_path, capsys):
+    progress_path = tmp_path / "run" / "logs" / "progress.log"
+    progress_path.parent.mkdir(parents=True)
+    service = SimpleNamespace(metadata={
+        "config_json": json.dumps({"rollover_context_tokens": 20_480}),
+    })
+
+    _report_service_progress(
+        "started", "lta4h-r0", "record_open_iteration_checkpoint", {
+            "iteration": 1, "trigger": "CONTEXT_THRESHOLD",
+            "observed_context_tokens": 19_750,
+        }, service, None, progress_path=progress_path, provider="local",
+        session_state=None,
+    )
+
+    output = capsys.readouterr().out
+    assert "observed_context_tokens=19750" in output
+    assert "threshold_tokens=20480" in output
+    persisted = progress_path.read_text(encoding="utf-8")
+    assert "trigger=CONTEXT_THRESHOLD" in persisted
+    assert "threshold_tokens=20480" in persisted
 
 
 def test_progress_reporting_failure_does_not_change_tool_result(tmp_path, monkeypatch, caplog):

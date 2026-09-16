@@ -58,6 +58,49 @@ _AGENT_SESSION_TOKEN_ENV = "CREM_AGENT_SESSION_TOKEN"
 LOCAL_ROLLOVER_RESERVE_TOKENS = 4_096
 _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES = 1_024
 _MIN_LOCAL_COMMAND_RESULT_BYTES = 256
+# A deliberately conservative estimate for JSON/action text.  Keeping this in one
+# place prevents byte counts from being compared directly with token thresholds.
+_LOCAL_CONTEXT_BYTES_PER_TOKEN = 2
+
+
+def _projected_context_tokens(peak_context_tokens: int, *payload_bytes: int) -> int:
+    """Conservatively project context tokens from measured tokens plus UTF-8 bytes."""
+    if (isinstance(peak_context_tokens, bool) or not isinstance(peak_context_tokens, int)
+            or peak_context_tokens < 0
+            or any(isinstance(size, bool) or not isinstance(size, int) or size < 0
+                   for size in payload_bytes)):
+        raise ValueError("context projection inputs must be non-negative integers")
+    return peak_context_tokens + sum(
+        (size + _LOCAL_CONTEXT_BYTES_PER_TOKEN - 1) // _LOCAL_CONTEXT_BYTES_PER_TOKEN
+        for size in payload_bytes
+    )
+
+
+def _available_local_result_bytes(checkpoint_input_limit: int, peak_context_tokens: int,
+                                  action_content_bytes: int) -> int:
+    used_tokens = _projected_context_tokens(
+        peak_context_tokens, action_content_bytes, _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES,
+    )
+    return max(checkpoint_input_limit - used_tokens, 0) * _LOCAL_CONTEXT_BYTES_PER_TOKEN
+
+
+def _mark_local_context_rollover(state: dict, *, observed_tokens: int,
+                                 projected_tokens: int, threshold_tokens: int,
+                                 reason: str) -> None:
+    state["context_rollover_required"] = True
+    state["last_rollover_projection"] = {
+        "observed_context_tokens": observed_tokens,
+        "projected_context_tokens": projected_tokens,
+        "threshold_tokens": threshold_tokens,
+        "reason": reason,
+    }
+    print(
+        f"[{utcnow()}] CREM-AGENT stage=context-rollover reason={reason} "
+        f"observed_context_tokens={observed_tokens} "
+        f"projected_context_tokens={projected_tokens} "
+        f"threshold_tokens={threshold_tokens}",
+        flush=True,
+    )
 
 
 def _make_process_nondumpable() -> None:
@@ -1436,8 +1479,9 @@ class AutonomousRunner:
                     else None
                 )
                 available_result_bytes = (
-                    checkpoint_input_limit - peak_context - action_content_bytes
-                    - _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES
+                    _available_local_result_bytes(
+                        checkpoint_input_limit, peak_context, action_content_bytes,
+                    )
                     if checkpoint_input_limit is not None else None
                 )
                 discard_action_for_rollover = (
@@ -1464,18 +1508,31 @@ class AutonomousRunner:
                 log.flush()
                 if discard_action_for_rollover:
                     state["local_messages"] = messages
-                    state["context_rollover_required"] = True
+                    projected_context = _projected_context_tokens(
+                        peak_context, action_content_bytes,
+                        _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES,
+                    )
+                    _mark_local_context_rollover(
+                        state, observed_tokens=peak_context,
+                        projected_tokens=projected_context,
+                        threshold_tokens=checkpoint_input_limit,
+                        reason="checkpoint-input-capacity",
+                    )
                     _atomic_json(self.state_path, state)
                     break
                 messages.append({"role": "assistant", "content": result["content"]})
                 action = result["action"]
                 if action["action"] == "yield":
-                    projected_context = (
-                        peak_context + action_content_bytes
-                        + _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES
+                    projected_context = _projected_context_tokens(
+                        peak_context, action_content_bytes,
+                        _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES,
                     )
                     if rollover_limit and projected_context >= rollover_limit:
-                        state["context_rollover_required"] = True
+                        _mark_local_context_rollover(
+                            state, observed_tokens=peak_context,
+                            projected_tokens=projected_context,
+                            threshold_tokens=rollover_limit, reason="yield-projection",
+                        )
                     if action["message"]:
                         print(action["message"], flush=True)
                     state["local_messages"] = messages
@@ -1532,13 +1589,17 @@ class AutonomousRunner:
                     "provider_turn_index": provider_requests, "event": command_event,
                 }) + "\n")
                 log.flush()
-                projected_context = (
-                    peak_context + action_content_bytes
-                    + len(model_content.encode("utf-8"))
-                    + _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES
+                projected_context = _projected_context_tokens(
+                    peak_context, action_content_bytes,
+                    len(model_content.encode("utf-8")),
+                    _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES,
                 )
                 if rollover_limit and projected_context >= rollover_limit:
-                    state["context_rollover_required"] = True
+                    _mark_local_context_rollover(
+                        state, observed_tokens=peak_context,
+                        projected_tokens=projected_context,
+                        threshold_tokens=rollover_limit, reason="command-result-projection",
+                    )
                 state["local_messages"] = messages
                 _atomic_json(self.state_path, state)
                 try:

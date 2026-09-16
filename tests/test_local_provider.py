@@ -12,7 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from crem_agent.cli import _rollover_context_tokens, build_parser
-from crem_agent.autonomous import AutonomousConfig, AutonomousRunner
+from crem_agent.autonomous import (AutonomousConfig, AutonomousRunner,
+                                   _available_local_result_bytes,
+                                   _projected_context_tokens)
 from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError, LocalProviderError
 from crem_agent.local_provider import (LocalHTTPProvider, LocalProviderConfig,
@@ -529,6 +531,19 @@ def test_local_rollover_threshold_reserves_output_context(tmp_path):
         replace(safe, rollover_context_tokens=24_576).validate()
 
 
+def test_context_projection_uses_tokens_for_archived_run_five_case():
+    projected = _projected_context_tokens(299, 108, 20_655, 1_024)
+
+    assert projected == 11_193
+    assert projected < 20_480
+
+
+def test_context_projection_discards_action_when_checkpoint_has_no_result_room():
+    available = _available_local_result_bytes(24_576, 24_000, 4_108)
+
+    assert available < 256
+
+
 def test_local_usage_deduplicates_request_ids_and_detects_conflicts():
     base = {
         "provider_session_id": "local-session",
@@ -729,7 +744,7 @@ def test_local_runner_bounds_identical_command_result_loop(tmp_path):
     assert persisted["local_messages"][-1]["content"].startswith("Safety guard:")
 
 
-def test_local_runner_rolls_over_before_appended_result_can_overflow_context(tmp_path):
+def test_local_runner_rolls_over_before_appended_result_can_overflow_context(tmp_path, capsys):
     archived = []
 
     class Provider:
@@ -773,6 +788,14 @@ def test_local_runner_rolls_over_before_appended_result_can_overflow_context(tmp
     assert runner.local_provider.calls == 1
     assert telemetry == {"observed_context_tokens": 20_000, "provider_requests": 1}
     assert state["context_rollover_required"] is True
+    projection = state["last_rollover_projection"]
+    assert projection["observed_context_tokens"] == 20_000
+    assert projection["projected_context_tokens"] >= 20_480
+    assert projection["threshold_tokens"] == 20_480
+    assert projection["reason"] == "command-result-projection"
+    output = capsys.readouterr().out
+    assert "observed_context_tokens=20000" in output
+    assert "threshold_tokens=20480" in output
     assert runner._context_rollover_due(state) is True
     command_event = next(event for event in archived
                          if event["type"] == "local.command.completed")
@@ -781,7 +804,7 @@ def test_local_runner_rolls_over_before_appended_result_can_overflow_context(tmp
     assert "output truncated for model context" in command_event["model_result"]["output"]
 
 
-def test_local_runner_does_not_execute_action_that_would_prevent_checkpoint(tmp_path):
+def test_local_runner_does_not_execute_action_that_would_prevent_checkpoint(tmp_path, capsys):
     archived = []
     executed = []
     action = {
@@ -794,8 +817,8 @@ def test_local_runner_does_not_execute_action_that_would_prevent_checkpoint(tmp_
             return {
                 "id": "request-1", "model": "gpt-oss-120b",
                 "action": action, "content": json.dumps(action),
-                "usage": {"prompt_tokens": 20_000, "completion_tokens": 1_100,
-                          "total_tokens": 21_100},
+                "usage": {"prompt_tokens": 24_000, "completion_tokens": 1_100,
+                          "total_tokens": 25_100},
             }
 
     runner = AutonomousRunner.__new__(AutonomousRunner)
@@ -821,6 +844,8 @@ def test_local_runner_does_not_execute_action_that_would_prevent_checkpoint(tmp_
                     if event["type"] == "local.request.completed")
     assert response["replay"] is False
     assert state["context_rollover_required"] is True
+    assert state["last_rollover_projection"]["reason"] == "checkpoint-input-capacity"
+    assert "reason=checkpoint-input-capacity" in capsys.readouterr().out
     assert all(message.get("content") != json.dumps(action)
                for message in state["local_messages"])
 
