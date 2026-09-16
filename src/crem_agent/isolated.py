@@ -689,6 +689,29 @@ def _progress_session_id(session_state: Path | None) -> str | None:
     return session_id
 
 
+def _progress_rollover_projection(session_state: Path | None) -> dict:
+    if session_state is None:
+        return {}
+    try:
+        state = json.loads(session_state.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return {}
+    projection = state.get("last_rollover_projection") if isinstance(state, dict) else None
+    if not isinstance(projection, dict):
+        return {}
+    integers = ("observed_context_tokens", "projected_context_tokens", "threshold_tokens")
+    if any(
+        isinstance(projection.get(name), bool) or not isinstance(projection.get(name), int)
+        or projection[name] < 0
+        for name in integers
+    ):
+        return {}
+    reason = projection.get("reason")
+    if not isinstance(reason, str) or not reason:
+        return {}
+    return {name: projection[name] for name in integers} | {"reason": reason}
+
+
 def _append_progress_line(progress_path: Path, line: str, provider: str,
                           session_state: Path | None) -> None:
     logs = progress_path.parent
@@ -836,14 +859,21 @@ def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
     iteration_text = f" iteration={requested_iteration}" if requested_iteration is not None else ""
     rollover_text = ""
     if tool == "record_open_iteration_checkpoint":
+        projection = _progress_rollover_projection(session_state)
         try:
             run_config = json.loads(service.metadata["config_json"])
         except (AttributeError, KeyError, TypeError, json.JSONDecodeError):
             run_config = {}
         rollover_fields = (
             ("trigger", params.get("trigger")),
-            ("observed_context_tokens", params.get("observed_context_tokens")),
-            ("threshold_tokens", run_config.get("rollover_context_tokens")),
+            ("rollover_reason", projection.get("reason")),
+            ("observed_context_tokens", projection.get(
+                "observed_context_tokens", params.get("observed_context_tokens")
+            )),
+            ("projected_context_tokens", projection.get("projected_context_tokens")),
+            ("threshold_tokens", projection.get(
+                "threshold_tokens", run_config.get("rollover_context_tokens")
+            )),
         )
         rollover_text = "".join(
             f" {name}={_format_progress_value(value)}"

@@ -1188,6 +1188,16 @@ def test_progress_log_records_exception_class_for_unmapped_failed_tool(tmp_path,
 def test_checkpoint_progress_logs_context_and_immutable_threshold(tmp_path, capsys):
     progress_path = tmp_path / "run" / "logs" / "progress.log"
     progress_path.parent.mkdir(parents=True)
+    session_state = tmp_path / "orchestrator.json"
+    session_state.write_text(json.dumps({
+        "session_id": "local-session-0001",
+        "last_rollover_projection": {
+            "observed_context_tokens": 19_750,
+            "projected_context_tokens": 20_612,
+            "threshold_tokens": 20_480,
+            "reason": "command-result-projection",
+        },
+    }))
     service = SimpleNamespace(metadata={
         "config_json": json.dumps({"rollover_context_tokens": 20_480}),
     })
@@ -1195,16 +1205,17 @@ def test_checkpoint_progress_logs_context_and_immutable_threshold(tmp_path, caps
     _report_service_progress(
         "started", "lta4h-r0", "record_open_iteration_checkpoint", {
             "iteration": 1, "trigger": "CONTEXT_THRESHOLD",
-            "observed_context_tokens": 19_750,
         }, service, None, progress_path=progress_path, provider="local",
-        session_state=None,
+        session_state=session_state,
     )
 
     output = capsys.readouterr().out
     assert "observed_context_tokens=19750" in output
+    assert "projected_context_tokens=20612" in output
     assert "threshold_tokens=20480" in output
     persisted = progress_path.read_text(encoding="utf-8")
     assert "trigger=CONTEXT_THRESHOLD" in persisted
+    assert "rollover_reason=command-result-projection" in persisted
     assert "threshold_tokens=20480" in persisted
 
 

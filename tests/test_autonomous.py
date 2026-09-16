@@ -834,6 +834,12 @@ def test_rollover_removes_direct_transcript_and_preserves_usage_totals(tmp_path,
         "observed_context_tokens": 64_000,
         "provider_requests_since_rollover": 20,
         "context_rollover_required": True,
+        "last_rollover_projection": {
+            "observed_context_tokens": 63_900,
+            "projected_context_tokens": 64_100,
+            "threshold_tokens": 64_000,
+            "reason": "command-result-projection",
+        },
     }
     changed = runner._synchronize_provider_session(state, {
         "active_provider_session": None,
@@ -847,6 +853,7 @@ def test_rollover_removes_direct_transcript_and_preserves_usage_totals(tmp_path,
     assert state["observed_context_tokens"] == 0
     assert state["provider_requests_since_rollover"] == 0
     assert "context_rollover_required" not in state
+    assert "last_rollover_projection" not in state
 
 
 def test_runner_requires_model_recorded_at_initialization(tmp_path, monkeypatch):

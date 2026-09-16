@@ -58,30 +58,43 @@ _AGENT_SESSION_TOKEN_ENV = "CREM_AGENT_SESSION_TOKEN"
 LOCAL_ROLLOVER_RESERVE_TOKENS = 4_096
 _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES = 1_024
 _MIN_LOCAL_COMMAND_RESULT_BYTES = 256
-# A deliberately conservative estimate for JSON/action text.  Keeping this in one
-# place prevents byte counts from being compared directly with token thresholds.
+# A practical estimate for deciding when to cross the soft rollover threshold.
+# Hard context-capacity checks below use one byte per token instead.
 _LOCAL_CONTEXT_BYTES_PER_TOKEN = 2
+_LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN = 1
 
 
-def _projected_context_tokens(peak_context_tokens: int, *payload_bytes: int) -> int:
-    """Conservatively project context tokens from measured tokens plus UTF-8 bytes."""
+def _projected_context_tokens(peak_context_tokens: int, *payload_bytes: int,
+                              bytes_per_token: int = _LOCAL_CONTEXT_BYTES_PER_TOKEN) -> int:
+    """Project context tokens from measured tokens plus UTF-8 byte counts."""
     if (isinstance(peak_context_tokens, bool) or not isinstance(peak_context_tokens, int)
             or peak_context_tokens < 0
+            or isinstance(bytes_per_token, bool) or not isinstance(bytes_per_token, int)
+            or bytes_per_token <= 0
             or any(isinstance(size, bool) or not isinstance(size, int) or size < 0
                    for size in payload_bytes)):
-        raise ValueError("context projection inputs must be non-negative integers")
+        raise ValueError(
+            "context projection inputs must be non-negative integers and bytes_per_token positive"
+        )
     return peak_context_tokens + sum(
-        (size + _LOCAL_CONTEXT_BYTES_PER_TOKEN - 1) // _LOCAL_CONTEXT_BYTES_PER_TOKEN
+        (size + bytes_per_token - 1) // bytes_per_token
         for size in payload_bytes
     )
 
 
 def _available_local_result_bytes(checkpoint_input_limit: int, peak_context_tokens: int,
                                   action_content_bytes: int) -> int:
+    # The hard capacity guard must be safe even for payloads that tokenize at one
+    # token per source byte.  The softer 2-byte estimate remains appropriate for
+    # rollover timing and avoids the archived 20-KB-result false-positive loop.
     used_tokens = _projected_context_tokens(
         peak_context_tokens, action_content_bytes, _LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES,
+        bytes_per_token=_LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN,
     )
-    return max(checkpoint_input_limit - used_tokens, 0) * _LOCAL_CONTEXT_BYTES_PER_TOKEN
+    return (
+        max(checkpoint_input_limit - used_tokens, 0)
+        * _LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN
+    )
 
 
 def _mark_local_context_rollover(state: dict, *, observed_tokens: int,
@@ -918,6 +931,7 @@ class AutonomousRunner:
             state["provider_requests_since_rollover"] = 0
             state["observed_context_tokens"] = 0
             state.pop("context_rollover_required", None)
+            state.pop("last_rollover_projection", None)
             state["updated_at"] = utcnow()
             return True
         if local is None and active_id is not None:
@@ -1025,6 +1039,7 @@ class AutonomousRunner:
         state["provider_requests_since_rollover"] = 0
         state["observed_context_tokens"] = 0
         state.pop("context_rollover_required", None)
+        state.pop("last_rollover_projection", None)
         state["updated_at"] = utcnow()
         _atomic_json(self.state_path, state)
         return True

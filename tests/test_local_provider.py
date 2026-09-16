@@ -544,6 +544,12 @@ def test_context_projection_discards_action_when_checkpoint_has_no_result_room()
     assert available < 256
 
 
+def test_context_capacity_guard_uses_strict_one_byte_per_token_bound():
+    available = _available_local_result_bytes(1_000, 100, 400)
+
+    assert available == 0
+
+
 def test_local_usage_deduplicates_request_ids_and_detects_conflicts():
     base = {
         "provider_session_id": "local-session",
