@@ -43,6 +43,10 @@ def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key:
     )
     parser.add_argument("--local-model-sha256")
     parser.add_argument("--local-backend-version")
+    parser.add_argument(
+        "--local-preflight-samples", type=int, default=100, metavar="N",
+        help="strict structured-output requests to sample before a local campaign (default: 100)",
+    )
 
 
 def _local_provider_kwargs(args) -> dict:
@@ -57,6 +61,7 @@ def _local_provider_kwargs(args) -> dict:
         "local_backend": args.local_backend,
         "local_model_sha256": args.local_model_sha256,
         "local_backend_version": args.local_backend_version,
+        "local_preflight_samples": args.local_preflight_samples,
     }
 
 
@@ -388,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                         "backend": local_values["local_backend"],
                         "model_sha256": local_values["local_model_sha256"],
                         "backend_version": local_values["local_backend_version"],
+                        "preflight_samples": local_values["local_preflight_samples"],
                     },
                 )
                 kwargs["agent_provider_config"] = provider_config.provenance()
@@ -457,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
                     seed=args.local_seed, backend=args.local_backend,
                     model_sha256=args.local_model_sha256,
                     backend_version=args.local_backend_version,
+                    preflight_samples=args.local_preflight_samples,
                 ).provenance() if args.agent == "local" else {}),
                 **run_kwargs,
             )

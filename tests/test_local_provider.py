@@ -46,7 +46,7 @@ class _Opener:
 
 def _provider(*responses):
     provider = LocalHTTPProvider(LocalProviderConfig(
-        base_url="http://127.0.0.1:8080/v1", model="qwen-test",
+        base_url="http://127.0.0.1:8080/v1", model="qwen-test", preflight_samples=1,
     ))
     provider._opener = _Opener(responses)
     return provider
@@ -57,7 +57,7 @@ def _reasoning_provider(*responses, effort="high", max_output_tokens=8_192):
         base_url="http://127.0.0.1:8080/v1", model="gpt-oss-120b",
         backend="vllm", reasoning_effort=effort,
         max_context_tokens=32_768, max_output_tokens=max_output_tokens,
-        temperature=1.0, top_p=1.0,
+        temperature=1.0, top_p=1.0, preflight_samples=1,
     ))
     provider._opener = _Opener(responses)
     return provider
@@ -170,11 +170,60 @@ def test_local_provider_preflight_and_structured_completion():
          "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}},
     )
 
-    assert provider.preflight() == {"reported_model": "qwen-test", "models_object": "list"}
+    assert provider.preflight() == {
+        "reported_model": "qwen-test", "models_object": "list",
+        "structured_output_preflight": {
+            "sampled_requests": 1, "failed_requests": 0, "failure_rate": 0.0,
+            "failure_categories": {},
+        },
+    }
     request = provider._opener.requests[1][0]
     payload = json.loads(request.data)
     assert payload["response_format"]["json_schema"]["strict"] is True
     assert payload["max_tokens"] == 128
+    assert provider.server_metadata["structured_output_preflight"] == {
+        "sampled_requests": 1, "failed_requests": 0, "failure_rate": 0.0,
+        "failure_categories": {},
+    }
+
+
+def test_local_provider_preflight_samples_all_requests_without_retrying_failures(monkeypatch):
+    provider = _provider()
+    calls = []
+    action = {
+        "id": "request", "model": "qwen-test",
+        "action": {"action": "yield", "command": "", "message": "ready", "timeout_seconds": 30},
+    }
+    outcomes = [action, LocalProviderError("server error", category="SERVER_ERROR"), action,
+                LocalProviderError("server error", category="SERVER_ERROR"), action]
+    monkeypatch.setattr(provider, "list_models", lambda: {"object": "list"})
+    def complete(*_args, **_kwargs):
+        calls.append(1)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(provider, "complete", complete)
+    provider.config = LocalProviderConfig(
+        base_url="http://127.0.0.1:8080/v1", model="qwen-test", preflight_samples=5,
+    )
+
+    with pytest.raises(LocalProviderError, match="2/5 requests failed") as captured:
+        provider.preflight()
+
+    assert len(calls) == 5
+    assert captured.value.details == {
+        "category": "STRUCTURED_OUTPUT_FAILURE_RATE", "retryable": False,
+        "sampled_requests": 5, "failed_requests": 2, "failure_rate": 0.4,
+        "failure_categories": {"SERVER_ERROR": 2},
+    }
+
+
+def test_local_provider_default_preflight_sample_count_is_one_hundred():
+    assert LocalProviderConfig(
+        base_url="http://127.0.0.1:8080/v1", model="qwen-test",
+    ).preflight_samples == 100
 
 
 def test_reasoning_provider_preflight_checks_multi_turn_structured_output():
@@ -218,10 +267,11 @@ def test_reasoning_provider_preflight_fails_on_empty_multi_turn_result():
          "usage": {"prompt_tokens": 30, "completion_tokens": 40}},
     )
 
-    with pytest.raises(LocalProviderError, match="no final text content") as captured:
+    with pytest.raises(LocalProviderError, match="1/2 requests failed") as captured:
         provider.preflight()
 
-    assert captured.value.details["category"] == "MALFORMED_RESPONSE"
+    assert captured.value.details["category"] == "STRUCTURED_OUTPUT_FAILURE_RATE"
+    assert captured.value.details["failure_categories"] == {"MALFORMED_RESPONSE": 1}
     assert "private reasoning" not in str(captured.value)
 
 
@@ -392,7 +442,9 @@ def test_local_provider_preflight_reports_unsupported_json_schema():
         provider.preflight()
 
     assert captured.value.details == {
-        "category": "STRUCTURED_OUTPUT_UNSUPPORTED", "retryable": False,
+        "category": "STRUCTURED_OUTPUT_FAILURE_RATE", "retryable": False,
+        "sampled_requests": 1, "failed_requests": 1, "failure_rate": 1.0,
+        "failure_categories": {"STRUCTURED_OUTPUT_UNSUPPORTED": 1},
     }
 
 

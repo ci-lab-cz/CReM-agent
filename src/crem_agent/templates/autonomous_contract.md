@@ -14,7 +14,7 @@ bounded archived history.
 Append a tool name and a JSON object. Use `--json` only for small, simple payloads; write
 nontrivial, multiline, long, or quote-sensitive payloads to a workspace file and pass
 `--json-file FILE`, or pipe them with `--json-file -`, rather than embedding them in
-nested shell quoting. `tool-manifest.json` holds every tool's exact fields and operational
+nested shell quoting. `/workspace/work/tool-manifest.json` holds every tool's exact fields and operational
 notes, and unknown fields are rejected. Do not print the complete manifest: extract only
 the entries the current decision needs with a bounded Python or JSON query.
 

@@ -233,7 +233,7 @@ def test_contract_delegates_api_mechanics_to_the_manifest(tmp_path, monkeypatch)
         assert phrase.casefold() not in contract.casefold(), phrase
 
     # The contract keeps the pointer to the manifest and the payload convention.
-    assert "`tool-manifest.json` holds every tool's exact fields" in contract
+    assert "`/workspace/work/tool-manifest.json` holds every tool's exact fields" in contract
     assert "--json-file FILE" in contract
 
 def test_contract_template_rejects_unknown_or_missing_placeholders():

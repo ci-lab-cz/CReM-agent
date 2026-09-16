@@ -17,6 +17,7 @@ LOCAL_PREFLIGHT_METADATA_ENV = "CREM_AGENT_LOCAL_PREFLIGHT_METADATA"
 MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_COMMAND_BYTES = 64 * 1024
 MAX_ACTION_MESSAGE_BYTES = 4 * 1024
+DEFAULT_PREFLIGHT_SAMPLES = 100
 
 _ACTION_SCHEMA = {
     "type": "object",
@@ -73,6 +74,7 @@ class LocalProviderConfig:
     reasoning_effort: str | None = None
     model_sha256: str | None = None
     backend_version: str | None = None
+    preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
 
     def validate(self) -> None:
         validate_local_base_url(self.base_url)
@@ -119,6 +121,10 @@ class LocalProviderConfig:
                 or any(ord(character) < 32 for character in self.backend_version)
         ):
             raise ConfigurationError("local backend version must contain 1 to 256 characters")
+        if (isinstance(self.preflight_samples, bool)
+                or not isinstance(self.preflight_samples, int)
+                or not 1 <= self.preflight_samples <= 1_000):
+            raise ConfigurationError("local preflight samples must be an integer from 1 to 1000")
 
     def provenance(self) -> dict:
         return {
@@ -134,6 +140,7 @@ class LocalProviderConfig:
             "top_p": self.top_p,
             "seed": self.seed,
             "tool_mode": "structured-command",
+            "preflight_samples": self.preflight_samples,
         }
 
 
@@ -347,37 +354,83 @@ class LocalHTTPProvider:
             if self.config.reasoning_effort is not None
             else min(128, self.config.max_output_tokens)
         )
-        result = self.complete([
+        prompt = [
             {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
             {"role": "user", "content": "Return action=yield, an empty command, and message=ready."},
-        ], max_tokens=output_limit)
-        if result["action"]["action"] != "yield":
+        ]
+        failures: dict[str, int] = {}
+        result = None
+        for _ in range(self.config.preflight_samples):
+            try:
+                candidate = self.complete(prompt, max_tokens=output_limit)
+                if candidate["action"]["action"] != "yield":
+                    raise LocalProviderError(
+                        "local model did not follow the structured-action preflight",
+                        category="INVALID_ACTION",
+                    )
+                result = candidate
+            except LocalProviderError as exc:
+                category = exc.details["category"]
+                failures[category] = failures.get(category, 0) + 1
+        sampled = self.config.preflight_samples
+        failed = sum(failures.values())
+        sample_metadata = {
+            "sampled_requests": sampled,
+            "failed_requests": failed,
+            "failure_rate": failed / sampled,
+            "failure_categories": failures,
+        }
+        if failed:
             raise LocalProviderError(
-                "local model did not follow the structured-action preflight", category="INVALID_ACTION"
+                f"local structured-output preflight failed: {failed}/{sampled} requests failed "
+                f"({failed / sampled:.1%})",
+                category="STRUCTURED_OUTPUT_FAILURE_RATE",
+                details=sample_metadata,
             )
+        assert result is not None
         if self.config.reasoning_effort is not None:
             prior_action = json.dumps({
                 "action": "command", "command": "printf ready", "message": "preflight",
                 "timeout_seconds": 30,
             }, sort_keys=True, separators=(",", ":"))
-            follow_up = self.complete([
-                {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
-                {"role": "user", "content": "Return one command action that prints ready."},
-                {"role": "assistant", "content": prior_action},
-                {"role": "user", "content": (
-                    "Command result:\n"
-                    '{"exit_code":0,"output":"ready","timed_out":false}\n'
-                    "Now return action=yield with an empty command."
-                )},
-            ], max_tokens=output_limit)
-            if follow_up["action"]["action"] != "yield":
+            try:
+                follow_up = self.complete([
+                    {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
+                    {"role": "user", "content": "Return one command action that prints ready."},
+                    {"role": "assistant", "content": prior_action},
+                    {"role": "user", "content": (
+                        "Command result:\n"
+                        '{"exit_code":0,"output":"ready","timed_out":false}\n'
+                        "Now return action=yield with an empty command."
+                    )},
+                ], max_tokens=output_limit)
+                if follow_up["action"]["action"] != "yield":
+                    raise LocalProviderError(
+                        "local model did not follow the multi-turn structured-action preflight",
+                        category="INVALID_ACTION",
+                    )
+                sample_metadata["sampled_requests"] += 1
+            except LocalProviderError as exc:
+                category = exc.details["category"]
+                sample_metadata["sampled_requests"] += 1
+                sample_metadata["failed_requests"] += 1
+                sample_metadata["failure_rate"] = (
+                    sample_metadata["failed_requests"] / sample_metadata["sampled_requests"]
+                )
+                sample_metadata["failure_categories"][category] = (
+                    sample_metadata["failure_categories"].get(category, 0) + 1
+                )
                 raise LocalProviderError(
-                    "local model did not follow the multi-turn structured-action preflight",
-                    category="INVALID_ACTION",
+                    "local structured-output preflight failed: "
+                    f"{sample_metadata['failed_requests']}/{sample_metadata['sampled_requests']} "
+                    f"requests failed ({sample_metadata['failure_rate']:.1%})",
+                    category="STRUCTURED_OUTPUT_FAILURE_RATE",
+                    details=sample_metadata,
                 )
         self.server_metadata = {
             "reported_model": result["model"],
             "models_object": models.get("object"),
+            "structured_output_preflight": sample_metadata,
         }
         if (not isinstance(self.server_metadata["reported_model"], str)
                 or len(self.server_metadata["reported_model"]) > 256

@@ -92,6 +92,23 @@ class RunConfig:
             from .local_provider import LocalProviderConfig
 
             local_config = dict(self.agent_provider_config)
+            preflight = local_config.pop("structured_output_preflight", None)
+            if preflight is not None:
+                required = {"sampled_requests", "failed_requests", "failure_rate", "failure_categories"}
+                if (not isinstance(preflight, dict) or set(preflight) != required
+                        or not isinstance(preflight["sampled_requests"], int)
+                        or preflight["sampled_requests"] <= 0
+                        or not isinstance(preflight["failed_requests"], int)
+                        or not 0 <= preflight["failed_requests"] <= preflight["sampled_requests"]
+                        or not isinstance(preflight["failure_rate"], (int, float))
+                        or preflight["failure_rate"] != preflight["failed_requests"] / preflight["sampled_requests"]
+                        or not isinstance(preflight["failure_categories"], dict)
+                        or any(not isinstance(category, str) or not isinstance(count, int)
+                               or count <= 0
+                               for category, count in preflight["failure_categories"].items())
+                        or sum(preflight["failure_categories"].values())
+                        != preflight["failed_requests"]):
+                    raise ConfigurationError("local structured-output preflight provenance is invalid")
             if local_config.pop("tool_mode", "structured-command") != "structured-command":
                 raise ConfigurationError("unsupported local provider tool mode")
             try:

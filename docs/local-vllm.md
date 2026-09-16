@@ -55,9 +55,9 @@ crem-agent isolated-run \
 ```
 
 The immutable provider configuration records the backend, endpoint, model, reasoning
-effort, context/output limits, sampling values, seed, tool mode, and optional model hash
-and backend version. Resuming with a different effort or any other provider setting is
-rejected.
+effort, context/output limits, sampling values, seed, tool mode, preflight sample count,
+the initial structured-output sample result, and optional model hash and backend version.
+Resuming with a different effort or any other provider setting is rejected.
 
 ## Request behavior
 
@@ -79,19 +79,23 @@ does not consume or persist private reasoning.
 Before a docking campaign, verify that:
 
 1. `/v1/models` contains the exact configured model ID.
-2. Single-turn strict JSON-schema output succeeds.
+2. Every one of 100 single-turn strict JSON-schema samples succeeds (adjust with
+   `--local-preflight-samples N`).
 3. A structured assistant action followed by a command result produces another valid
    structured action.
 4. Usage includes non-negative `prompt_tokens` and `completion_tokens`.
 5. A short disposable run completes several command/result cycles.
 
 Steps 1–4 are part of `isolated-run` preflight and occur before authoritative run state
-is created. Empty final content and output-length exhaustion fail closed; reasoning text
-is never used as a fallback action.
+is created. The gate reports the sampled failure rate and fails closed if any sample
+fails. These are independent probes, not retries: a failed request is never repeated.
+Empty final content and output-length exhaustion fail closed; reasoning text is never
+used as a fallback action.
 
-GPT-OSS support in vLLM has had version-dependent failures where multi-turn structured
-Chat Completions return empty final content. The compatibility preflight is intentionally
-decisive. Upgrade or change the operator-managed vLLM deployment if it fails; CReM-agent
-does not fall back to unconstrained parsing. See the current
+GPT-OSS support in vLLM can also fail intermittently while parsing Harmony structured
+output. That is a deployment defect, not prompt-rendering feedback. Upgrade or change
+the operator-managed vLLM version or GPT-OSS serving configuration if it occurs;
+CReM-agent will not retry requests, fall back to unconstrained parsing, or otherwise
+work around it. See the current
 [vLLM reasoning-output documentation](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
 and [GPT-OSS recipe](https://github.com/vllm-project/recipes/blob/main/OpenAI/GPT-OSS.md).

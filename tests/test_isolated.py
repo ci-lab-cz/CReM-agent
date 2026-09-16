@@ -294,7 +294,7 @@ def test_local_preflight_and_launch_share_mount_builder(tmp_path, monkeypatch):
             (kind, target) for kind, _source, target in _mount_pairs(command)
         ] == production_targets
     local_preflight = next(item for item in commands if item[0] == "local-provider")
-    assert local_preflight[2]["timeout"] == config.local_timeout_seconds * 3 + 30
+    assert local_preflight[2]["timeout"] == config.local_timeout_seconds * 102 + 30
     assert command[-2:] != [] and "/workspace/work" in command
 
 

@@ -18,7 +18,7 @@ import tempfile
 import time
 import venv
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -97,6 +97,7 @@ class IsolatedRunConfig:
     local_backend: str = "openai-compatible"
     local_model_sha256: str | None = None
     local_backend_version: str | None = None
+    local_preflight_samples: int = 100
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -141,6 +142,7 @@ class IsolatedRunConfig:
                 reasoning_effort=self.effort,
                 model_sha256=self.local_model_sha256,
                 backend_version=self.local_backend_version,
+                preflight_samples=self.local_preflight_samples,
             ).provenance()
             if self.agent == "local" else {}
         )
@@ -1375,6 +1377,7 @@ for path in sys.argv[1:]:
                 reasoning_effort=config.effort,
                 model_sha256=config.local_model_sha256,
                 backend_version=config.local_backend_version,
+                preflight_samples=config.local_preflight_samples,
             )
             script = """\
 import json
@@ -1394,9 +1397,9 @@ print(json.dumps({"ok": True, "result": result}, sort_keys=True))
 """
             private = (["--setenv", LOCAL_API_KEY_ENV, local_api_key]
                        if local_api_key else None)
-            # The child performs /models plus one completion, and reasoning mode
-            # adds a second completion. Preserve the configured timeout per request.
-            preflight_requests = 3 if config.effort is not None else 2
+            # The child performs /models, the configured number of independent
+            # structured-output samples, and a reasoning-mode follow-up.
+            preflight_requests = 1 + config.local_preflight_samples + (config.effort is not None)
             result = _run_sandbox_preflight_command(
                 build_bwrap_command(
                     *base, child=["/workspace/tool/env/bin/python", "-c", script,
@@ -1513,6 +1516,17 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     else:
         state_action = "initialize"
         _print_lifecycle(config.run_id, "initialize-run")
+        if config.agent == "local":
+            provider_config = {
+                **config.run_config.agent_provider_config,
+                "structured_output_preflight": local_preflight_metadata[
+                    "structured_output_preflight"
+                ],
+            }
+            config = replace(
+                config,
+                run_config=replace(config.run_config, agent_provider_config=provider_config),
+            )
         store.initialize(
             config.run_id, config.run_config, config.input_seeds,
             additional_inputs=config.scientific_inputs or {},

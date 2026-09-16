@@ -83,6 +83,10 @@ class LocalProviderError(AgentToolError):
 
     error_code = "LocalProviderError"
 
-    def __init__(self, message: str, *, category: str):
+    def __init__(self, message: str, *, category: str, details: dict | None = None):
         super().__init__(message)
-        self.details = {"category": category, "retryable": category in {"UNAVAILABLE", "TIMEOUT", "SERVER_ERROR"}}
+        self.details = {
+            "category": category,
+            "retryable": category in {"UNAVAILABLE", "TIMEOUT", "SERVER_ERROR"},
+            **(details or {}),
+        }

@@ -688,6 +688,8 @@ class AgentService:
                     actual = service.metadata[key]
                 elif key == "agent_provider_config":
                     actual = json.loads(service.metadata["agent_provider_config_json"])
+                    if expected.agent_provider == "local":
+                        actual.pop("structured_output_preflight", None)
                 else:
                     actual = service.metadata[key]
                 if actual != expected_value:

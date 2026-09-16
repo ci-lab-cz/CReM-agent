@@ -325,6 +325,7 @@ class AutonomousConfig:
     local_backend: str = "openai-compatible"
     local_model_sha256: str | None = None
     local_backend_version: str | None = None
+    local_preflight_samples: int = 100
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -383,6 +384,7 @@ class AutonomousConfig:
                 reasoning_effort=self.effort,
                 model_sha256=self.local_model_sha256,
                 backend_version=self.local_backend_version,
+                preflight_samples=self.local_preflight_samples,
             ).validate()
             if (self.rollover_context_tokens
                     and self.rollover_context_tokens + self.local_max_output_tokens
