@@ -49,10 +49,12 @@ stereochemistry; treat the returned `candidate_smiles` as the concrete molecule 
 it, extend it, or reject it. Do not enumerate or override stereochemistry.
 
 The in-run docking flow is explicit: use `apply_crem_operation` to enumerate possible
-products, encode the chosen product and steps with `apply_multistep_path`, take the READY
-`candidate_token` returned by that tool, call `submit_for_docking` with that exact token,
-and only then call `dock_pending`. `apply_crem_operation` and `record_shortlist` never
-create or submit a candidate token; a shortlist is an advisory record, not a docking queue.
+products, then call `apply_multistep_path` with the same operation/site/fragment fields and
+the chosen product's zero-based `product_index` in each step (plus `product_offset` when
+continuing a page). Take the READY `candidate_token` returned by that tool, call
+`submit_for_docking` with that exact token, and only then call `dock_pending`.
+`apply_crem_operation` and `record_shortlist` never create or submit a candidate token; a
+shortlist is an advisory record, not a docking queue.
 
 ## Boundaries
 
