@@ -1150,6 +1150,10 @@ class AgentService:
                 "remaining": max(int(metadata["max_successful_dockings"]) - after, 0),
             },
         }
+        if "recovery" in state:
+            checkpoint["recovery"] = _bounded_state_section(
+                state["recovery"], "recovery",
+            )
         serialized = canonical_json(_bounded_handoff_value(checkpoint))
         if len(serialized.encode()) > _HANDOFF_MAX_BYTES:
             raise StateError("open-iteration checkpoint exceeds the 64 KiB ceiling")
@@ -1204,10 +1208,54 @@ class AgentService:
                 "session_id": active[0], "checkpoint_sha256": digest,
                 "bytes": len(serialized.encode())}
 
+    def _hard_capacity_recovery_checkpoint(self, conn, iteration: int) -> tuple[str, str]:
+        """Rebuild an auditable continuation when no provider request can fit."""
+        previous = conn.execute(
+            """SELECT checkpoint_id,checkpoint_json,checkpoint_sha256
+               FROM agent_session_checkpoints WHERE iteration_id=?
+               ORDER BY checkpoint_id DESC LIMIT 1""",
+            (iteration,),
+        ).fetchone()
+        previous_state: dict = {}
+        source_checkpoint_id = None
+        if previous is not None:
+            if (hashlib.sha256(previous["checkpoint_json"].encode()).hexdigest()
+                    != previous["checkpoint_sha256"]):
+                raise StateError("cannot recover hard-cap rollover from an invalid checkpoint")
+            try:
+                parsed = json.loads(previous["checkpoint_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise StateError(
+                    "cannot recover hard-cap rollover from an invalid checkpoint"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise StateError("cannot recover hard-cap rollover from an invalid checkpoint")
+            previous_state = parsed
+            source_checkpoint_id = int(previous["checkpoint_id"])
+        recovery_state = {
+            "current_strategy": previous_state.get("current_strategy", {}),
+            "next_step_priorities": previous_state.get("next_step_priorities", []),
+            "important_evidence": previous_state.get("important_evidence", []),
+            "in_flight": {},
+            "recovery": {
+                "mode": "HARD_CONTEXT_CAPACITY",
+                "conversation_state_complete": False,
+                "source_checkpoint_id": source_checkpoint_id,
+                "instruction": "reconstruct current work from authoritative run state",
+            },
+        }
+        serialized = self._build_open_iteration_checkpoint(conn, iteration, recovery_state)
+        return serialized, hashlib.sha256(serialized.encode()).hexdigest()
+
     def retire_provider_session(self, session_id: str, *, reason: str) -> dict:
-        """Runner-managed retirement, valid only once a continuation is persisted."""
-        if reason not in {"CONTEXT_THRESHOLD", "TURN_THRESHOLD"}:
-            raise ConfigurationError("retirement reason must be CONTEXT_THRESHOLD or TURN_THRESHOLD")
+        """Retire after a persisted or explicitly synthesized continuation."""
+        if reason not in {
+            "CONTEXT_THRESHOLD", "TURN_THRESHOLD", "HARD_CONTEXT_CAPACITY",
+        }:
+            raise ConfigurationError(
+                "retirement reason must be CONTEXT_THRESHOLD, TURN_THRESHOLD, "
+                "or HARD_CONTEXT_CAPACITY"
+            )
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
@@ -1221,12 +1269,35 @@ class AgentService:
                    WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')
                    ORDER BY iteration_id DESC LIMIT 1"""
             ).fetchone()
-            if iteration is not None and conn.execute(
-                "SELECT 1 FROM agent_session_checkpoints WHERE session_id=? AND iteration_id=?",
-                (session_id, iteration[0]),
-            ).fetchone() is None:
-                raise StateError(
-                    "refusing to retire a session that has not checkpointed its open iteration"
+            checkpoint = (
+                conn.execute(
+                    """SELECT checkpoint_id FROM agent_session_checkpoints
+                       WHERE session_id=? AND iteration_id=?
+                       ORDER BY checkpoint_id DESC LIMIT 1""",
+                    (session_id, iteration[0]),
+                ).fetchone()
+                if iteration is not None else None
+            )
+            if iteration is not None and checkpoint is None:
+                if reason != "HARD_CONTEXT_CAPACITY":
+                    raise StateError(
+                        "refusing to retire a session that has not checkpointed its open iteration"
+                    )
+                # The provider cannot be asked for a checkpoint once even the bounded
+                # checkpoint request exceeds the hard input cap. Preserve the newest
+                # previously persisted policy sections when possible, rebuild every
+                # authoritative section from SQLite, and mark the loss of any newer
+                # conversation-only state explicitly. This is the only retirement
+                # path allowed to synthesize a checkpoint.
+                serialized, digest = self._hard_capacity_recovery_checkpoint(
+                    conn, int(iteration[0]),
+                )
+                conn.execute(
+                    """INSERT INTO agent_session_checkpoints(
+                       iteration_id,session_id,trigger,observed_context_tokens,
+                       provider_requests,checkpoint_json,checkpoint_sha256,created_at)
+                       VALUES (?,?, 'CONTEXT_THRESHOLD',NULL,NULL,?,?,?)""",
+                    (iteration[0], session_id, serialized, digest, utcnow()),
                 )
             now = utcnow()
             conn.execute(

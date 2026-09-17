@@ -54,7 +54,10 @@ is deliberately absent from the generated manifest so that only one tool is offe
 finalizing an iteration.
 
 `retire_provider_session` is runner-managed and never advertised to the model: only the
-runner may end a session's mutation authority, and only after its checkpoint is stored.
+runner may end a session's mutation authority. Normal retirement requires its checkpoint
+to be stored. If even the checkpoint request exceeds the hard input cap, the runner may
+use `HARD_CONTEXT_CAPACITY`; the service first creates an audited recovery checkpoint
+that marks incomplete conversation state, then retires the session.
 
 `import_artifact` and `export_readonly_snapshot` are RPC-boundary operations owned by the
 service process. They appear in the manifest only for socket-based runs, and

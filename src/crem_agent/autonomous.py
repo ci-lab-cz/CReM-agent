@@ -1103,10 +1103,12 @@ class AutonomousRunner:
 
     def _checkpoint_and_retire(self, state: dict, run_state: dict, model: str,
                                checkpoint_prompt: str) -> bool:
-        """Hand an open iteration to a fresh session without ever losing it.
+        """Hand an open iteration to a fresh session without losing authoritative state.
 
         The retiring session keeps authority until its checkpoint is persisted, so a
-        refused or failed checkpoint simply leaves the run exactly as it was.
+        refused or failed checkpoint normally leaves the run exactly as it was. If no
+        checkpoint request can fit under the hard input cap, the service records an
+        explicit recovery checkpoint before retirement.
         """
         iteration = (run_state.get("latest_iteration") or {})
         iteration_id = iteration.get("iteration_id")
@@ -1126,6 +1128,13 @@ class AutonomousRunner:
         session_id = state.get("session_id")
         if session_id is None:
             return False
+        projection = state.get("last_rollover_projection")
+        if (isinstance(projection, dict)
+                and projection.get("reason") == "hard-context-capacity"):
+            # No provider request can fit, including the checkpoint prompt. Ask the
+            # service for its explicit audited recovery checkpoint instead of
+            # repeating the same refused request forever.
+            return self._retire_current_session(state, "HARD_CONTEXT_CAPACITY")
         before = self._checkpoint_record(iteration_id)
         if before is not None and before.get("session_id") == session_id:
             # The agent may have persisted the requested checkpoint during its

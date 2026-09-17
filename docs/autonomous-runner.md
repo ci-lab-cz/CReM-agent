@@ -289,6 +289,16 @@ SQLite, and takes only `current_strategy`, `next_step_priorities`, `important_ev
 and `in_flight` from the retiring session, under the same 64 KiB ceiling. Checkpoints
 are append-only, so a retried attempt is distinguishable from a missing one.
 
+One fail-closed escape exists when the persisted transcript has already grown so large
+that the bounded checkpoint request itself exceeds the hard provider input cap. On the
+next invocation the runner retires with `HARD_CONTEXT_CAPACITY`; the service creates an
+audited recovery checkpoint for that exact session, rebuilding authoritative state from
+SQLite and carrying forward the newest previously checkpointed strategy when one
+exists. The checkpoint marks `conversation_state_complete: false`, clears potentially
+stale in-flight intent, and tells the successor to reconstruct current work from
+`inspect_run_state`. Normal context- and turn-threshold retirement still requires a
+checkpoint written by the retiring session.
+
 `get_current_handoff` returns whichever continuation is newer and reports its `kind`,
 so one prompt serves both rollover paths. A checkpoint is only offered while its
 iteration is still open; a completed iteration always supersedes its own checkpoint.

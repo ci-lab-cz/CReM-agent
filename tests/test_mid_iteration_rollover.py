@@ -149,6 +149,53 @@ def test_rollover_retires_when_current_session_already_checkpointed(tmp_path, mo
     assert state["last_retired_session_id"] == "session-checkpoint-0001"
 
 
+def test_hard_capacity_retires_without_another_provider_request(tmp_path, monkeypatch):
+    """A refused checkpoint request must recover instead of wedging forever."""
+    from crem_agent.autonomous import AutonomousRunner
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path))
+    runner.management_token = None
+    runner.state_path = tmp_path / "state.json"
+    state = {
+        "session_id": SESSION,
+        "observed_context_tokens": 21_352,
+        "provider_requests_since_rollover": 20,
+        "context_rollover_required": True,
+        "last_rollover_projection": {
+            "reason": "hard-context-capacity",
+            "observed_context_tokens": 21_352,
+            "projected_context_tokens": 24_810,
+            "threshold_tokens": 24_576,
+        },
+    }
+    run_state = {"latest_iteration": {"iteration_id": 3, "status": "STARTED"}}
+    monkeypatch.setattr(
+        runner, "_run_turn",
+        lambda *_args, **_kwargs: pytest.fail(
+            "hard-cap recovery must not issue another provider request"
+        ),
+    )
+    retirement = {}
+
+    def tool_call(tool, params):
+        assert tool == "retire_provider_session"
+        retirement.update(params)
+        return {}
+
+    monkeypatch.setattr(runner, "_tool_call", tool_call)
+    monkeypatch.setattr(runner, "_retire_local_event_log", lambda _state: None)
+
+    assert runner._checkpoint_and_retire(
+        state, run_state, "gpt-test", "checkpoint",
+    ) is True
+    assert retirement == {
+        "session_id": SESSION, "reason": "HARD_CONTEXT_CAPACITY",
+    }
+    assert state["session_id"] is None
+    assert "last_rollover_projection" not in state
+
+
 def test_rollover_does_not_trust_checkpoint_from_older_session(tmp_path, monkeypatch):
     """Only a checkpoint owned by the active provider session permits retirement."""
     from crem_agent.autonomous import AutonomousRunner
@@ -341,6 +388,51 @@ def test_retiring_without_a_checkpoint_is_refused(run_db, repo):
         assert conn.execute(
             "SELECT status FROM agent_provider_sessions WHERE session_id=?", (SESSION,)
         ).fetchone()[0] == "ACTIVE"
+
+
+def test_hard_capacity_retirement_synthesizes_audited_checkpoint(run_db, repo):
+    """The hard-cap escape preserves authoritative state and marks policy loss."""
+    service, iteration = _open_run(run_db, repo)
+
+    retired = service.retire_provider_session(SESSION, reason="HARD_CONTEXT_CAPACITY")
+
+    assert retired["status"] == "RETIRED"
+    assert retired["retirement_reason"] == "HARD_CONTEXT_CAPACITY"
+    handoff = service.get_current_handoff()
+    assert handoff["kind"] == "OPEN_ITERATION_CHECKPOINT"
+    assert handoff["session_id"] == SESSION
+    assert handoff["open_iteration"] == iteration
+    assert handoff["handoff"]["recovery"] == {
+        "mode": "HARD_CONTEXT_CAPACITY",
+        "conversation_state_complete": False,
+        "source_checkpoint_id": None,
+        "instruction": "reconstruct current work from authoritative run state",
+    }
+    assert handoff["handoff"]["current_strategy"] == {}
+    assert handoff["handoff"]["next_step_priorities"] == []
+
+    fresh = service.register_provider_session(
+        "session-checkpoint-0002", "codex", "gpt-test",
+    )
+    assert fresh["status"] == "ACTIVE"
+
+
+def test_hard_capacity_recovery_preserves_latest_checkpoint_strategy(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    first = service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state(),
+    )
+    service.retire_provider_session(SESSION, reason="CONTEXT_THRESHOLD")
+    second = "session-checkpoint-0002"
+    service.register_provider_session(second, "codex", "gpt-test")
+
+    service.retire_provider_session(second, reason="HARD_CONTEXT_CAPACITY")
+
+    handoff = service.get_current_handoff()["handoff"]
+    assert handoff["current_strategy"] == _state()["current_strategy"]
+    assert handoff["next_step_priorities"] == _state()["next_step_priorities"]
+    assert handoff["in_flight"] == {}
+    assert handoff["recovery"]["source_checkpoint_id"] == first["checkpoint_id"]
 
 
 def test_checkpoint_then_retire_then_fresh_session_continues_same_iteration(run_db, repo):
