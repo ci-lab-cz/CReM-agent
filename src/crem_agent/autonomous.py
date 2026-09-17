@@ -62,6 +62,7 @@ _MIN_LOCAL_COMMAND_RESULT_BYTES = 256
 # Hard context-capacity checks below use one byte per token instead.
 _LOCAL_CONTEXT_BYTES_PER_TOKEN = 2
 _LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN = 1
+_LOCAL_CHAT_TEMPLATE_RESERVE_TOKENS = 64
 
 
 def _projected_context_tokens(peak_context_tokens: int, *payload_bytes: int,
@@ -94,6 +95,37 @@ def _available_local_result_bytes(checkpoint_input_limit: int, peak_context_toke
     return (
         max(checkpoint_input_limit - used_tokens, 0)
         * _LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN
+    )
+
+
+def _projected_local_request_tokens(messages: list[dict], observed_tokens: int) -> int:
+    """Conservatively bound the next prompt from the last measured request."""
+    if (isinstance(observed_tokens, bool) or not isinstance(observed_tokens, int)
+            or observed_tokens < 0):
+        raise ValueError("observed_tokens must be a non-negative integer")
+    start = 0
+    if observed_tokens:
+        # A new invocation appends exactly one user prompt. If the preceding
+        # response was deliberately not replayed, there is no assistant marker;
+        # the existing messages were nevertheless part of the measured request.
+        start = max(len(messages) - 1, 0)
+        for index in range(len(messages) - 1, -1, -1):
+            if messages[index].get("role") == "assistant":
+                # The latest assistant message is output from the measured request,
+                # so it and everything after it are new input for the next request.
+                start = index
+                break
+    new_messages = messages[start:]
+    content_bytes = 0
+    for message in new_messages:
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise ValueError("local provider message content must be text")
+        content_bytes += len(content.encode("utf-8"))
+    return (
+        observed_tokens
+        + content_bytes // _LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN
+        + _LOCAL_CHAT_TEMPLATE_RESERVE_TOKENS * (len(new_messages) + 1)
     )
 
 
@@ -1468,6 +1500,34 @@ class AutonomousRunner:
             }) + "\n")
             log.flush()
             for sequence in request_sequences:
+                context_limit = getattr(self.config, "local_max_context_tokens", None)
+                output_limit = getattr(self.config, "local_max_output_tokens", None)
+                hard_input_limit = (
+                    context_limit - output_limit
+                    if isinstance(context_limit, int) and isinstance(output_limit, int)
+                    else None
+                )
+                observed_tokens = max(
+                    peak_context, int(state.get("observed_context_tokens", 0)),
+                )
+                projected_request_tokens = (
+                    _projected_local_request_tokens(messages, observed_tokens)
+                    if hard_input_limit is not None else None
+                )
+                if (projected_request_tokens is not None
+                        and projected_request_tokens > hard_input_limit):
+                    _mark_local_context_rollover(
+                        state, observed_tokens=observed_tokens,
+                        projected_tokens=projected_request_tokens,
+                        threshold_tokens=hard_input_limit,
+                        reason="hard-context-capacity",
+                    )
+                    state["local_messages"] = messages
+                    _atomic_json(self.state_path, state)
+                    raise StateError(
+                        "local prompt projection exceeds the configured hard input "
+                        "capacity; refusing to issue an oversized provider request"
+                    )
                 try:
                     result = self.local_provider.complete(messages)
                 except LocalProviderError as exc:
@@ -1513,8 +1573,6 @@ class AutonomousRunner:
                 }
                 action_content_bytes = len(result["content"].encode("utf-8"))
                 rollover_limit = self.config.rollover_context_tokens
-                context_limit = getattr(self.config, "local_max_context_tokens", None)
-                output_limit = getattr(self.config, "local_max_output_tokens", None)
                 checkpoint_input_limit = (
                     context_limit - output_limit
                     if (rollover_limit and isinstance(context_limit, int)

@@ -14,9 +14,10 @@ import pytest
 from crem_agent.cli import _rollover_context_tokens, build_parser
 from crem_agent.autonomous import (AutonomousConfig, AutonomousRunner,
                                    _available_local_result_bytes,
-                                   _projected_context_tokens)
+                                   _projected_context_tokens,
+                                   _projected_local_request_tokens)
 from crem_agent.config import RunConfig
-from crem_agent.errors import ConfigurationError, LocalProviderError
+from crem_agent.errors import ConfigurationError, LocalProviderError, StateError
 from crem_agent.local_provider import (LocalHTTPProvider, LocalProviderConfig,
                                        validate_local_base_url)
 from crem_agent.provider_usage import summarize_provider_events
@@ -605,6 +606,62 @@ def test_context_capacity_guard_uses_strict_one_byte_per_token_bound():
     available = _available_local_result_bytes(1_000, 100, 400)
 
     assert available == 0
+
+
+def test_hard_request_projection_charges_only_growth_after_measured_prompt():
+    messages = [
+        {"role": "system", "content": "s" * 20_000},
+        {"role": "user", "content": "contract"},
+        {"role": "assistant", "content": "a" * 100},
+        {"role": "user", "content": "result"},
+    ]
+
+    projected = _projected_local_request_tokens(messages, 10_000)
+
+    assert projected == 10_000 + 100 + len("result") + 64 * 3
+
+    without_replayed_action = _projected_local_request_tokens([
+        {"role": "system", "content": "s" * 20_000},
+        {"role": "user", "content": "contract"},
+        {"role": "user", "content": "checkpoint"},
+    ], 10_000)
+    assert without_replayed_action == 10_000 + len("checkpoint") + 64 * 2
+
+
+def test_local_runner_refuses_request_beyond_hard_context_capacity(tmp_path, capsys):
+    class Provider:
+        calls = 0
+
+        def complete(self, _messages):
+            self.calls += 1
+            raise AssertionError("oversized request reached provider")
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.local_provider = Provider()
+    runner.config = SimpleNamespace(
+        rollover_provider_requests=20, rollover_context_tokens=20_480,
+        local_max_context_tokens=32_768, local_max_output_tokens=8_192,
+    )
+    runner.workspace = tmp_path
+    runner.state_path = tmp_path / "orchestrator.json"
+    runner.event_log = tmp_path / "local-events.jsonl"
+    runner.environment = {"PATH": "/usr/bin:/bin"}
+    runner._archive_provider_event = lambda *_args, **_kwargs: None
+    state = {
+        "observed_context_tokens": 24_500,
+        "local_messages": [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "prior"},
+            {"role": "assistant", "content": "x" * 100},
+        ],
+    }
+
+    with pytest.raises(StateError, match="hard input capacity"):
+        runner._run_local_turn(state, "checkpoint", lambda *_args: None)
+
+    assert runner.local_provider.calls == 0
+    assert state["last_rollover_projection"]["reason"] == "hard-context-capacity"
+    assert "reason=hard-context-capacity" in capsys.readouterr().out
 
 
 def test_local_usage_deduplicates_request_ids_and_detects_conflicts():

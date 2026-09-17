@@ -778,20 +778,21 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
 
 
 def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, monkeypatch):
-    prefix, codex, client = _environment(tmp_path)
+    prefix, _codex, client = _environment(tmp_path)
+    monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     retired = "0199aabb-1234-5678-9abc-0123456789ab"
     replacement = "0299aabb-1234-5678-9abc-0123456789ab"
     (workspace / "orchestrator.json").write_text(json.dumps({
-        "run_id": "run-1", "agent": "codex", "model": "gpt-test",
+        "run_id": "run-1", "agent": "local", "model": "gpt-test",
         "session_id": retired, "turn_count": 1, "created_at": "now",
     }))
     states = iter([
-        {**_active_state(), "active_provider_session": None,
+        {**_active_state(), "agent_provider": "local", "active_provider_session": None,
          "last_retired_session": {"session_id": retired},
          "current_handoff": {"available": False}},
-        {**_active_state(), "stopped": True},
+        {**_active_state(), "agent_provider": "local", "stopped": True},
     ])
     calls = []
 
@@ -808,8 +809,8 @@ def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, m
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
     runner = AutonomousRunner(AutonomousConfig(
-        run_id="run-1", model="gpt-test", workspace=workspace,
-        analysis_prefix=prefix, codex_executable=codex,
+        run_id="run-1", agent="local", model="gpt-test", workspace=workspace,
+        analysis_prefix=prefix, local_base_url="http://127.0.0.1:8080/v1",
     ))
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
     prompts = []
@@ -830,9 +831,11 @@ def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, m
         "CALL_PREFIX": runner._call_prefix(),
         "MANIFEST_PATH": str((runner.workspace / "tool-manifest.json").resolve()),
     })]
-    assert ("register_provider_session", {
-        "session_id": replacement, "provider": "codex", "model": "gpt-test",
-    }) in calls
+    registration = next(params for tool, params in calls
+                        if tool == "register_provider_session")
+    assert registration["session_id"] == replacement
+    assert registration["provider"] == "local"
+    assert registration["model"] == "gpt-test"
 
 
 def test_rollover_removes_direct_transcript_and_preserves_usage_totals(tmp_path, monkeypatch):
