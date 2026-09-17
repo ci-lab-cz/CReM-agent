@@ -7,7 +7,7 @@ from .analysis import get_pose_atoms, inspect_pose, inspect_target
 from .chemistry import canonical_smiles, filter_reasons, properties
 from .errors import ConfigurationError, InvalidArgumentsError
 from .repository import validate_rejection_reason
-from .service import AgentService
+from .service import AgentService, validate_checkpoint_state
 from .util import file_sha256, resolve_run_path
 
 
@@ -111,7 +111,10 @@ TOOL_PARAM_SCHEMAS = {
     "record_open_iteration_checkpoint": _schema(
         "iteration trigger state", "observed_context_tokens provider_requests"
     ),
-    "retire_provider_session": _schema("session_id reason"),
+    "retire_provider_session": _schema(
+        "session_id reason",
+        "observed_context_tokens projected_context_tokens threshold_tokens provider_requests",
+    ),
     "stop_run": _schema("reason", "detail"),
 }
 
@@ -158,7 +161,11 @@ TOOL_PARAM_TYPES = {
     "search_session_history": {"query": "string", "session_id": "string_or_null", "iteration": "integer_or_null", "tool": "string_or_null", "mol_id": "string_or_null", "hypothesis_id": "integer_or_null", "limit": "integer", "cursor": "string_or_null"},
     "get_session_history_page": {"session_id": "string", "cursor": "string_or_null", "limit": "integer", "max_bytes": "integer"},
     "record_open_iteration_checkpoint": {"iteration": "integer", "trigger": "string", "state": "object", "observed_context_tokens": "integer_or_null", "provider_requests": "integer_or_null"},
-    "retire_provider_session": {"session_id": "string", "reason": "string"},
+    "retire_provider_session": {
+        "session_id": "string", "reason": "string",
+        "observed_context_tokens": "integer", "projected_context_tokens": "integer",
+        "threshold_tokens": "integer", "provider_requests": "integer",
+    },
     "stop_run": {"reason": "string", "detail": "string_or_null"},
 }
 
@@ -283,6 +290,8 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         validate_rejection_reason(params["reason"])
     if tool == "reject_candidate_token":
         validate_rejection_reason(params["reason"])
+    if tool == "record_open_iteration_checkpoint":
+        validate_checkpoint_state(params["state"])
     if isolated:
         if tool in {"apply_crem_operation", "apply_multistep_path"} and not params.get("event_key"):
             raise ConfigurationError(f"{tool} requires event_key in isolated production mode")
@@ -407,7 +416,7 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
     if tool == "record_open_iteration_checkpoint":
         return service.record_open_iteration_checkpoint(**p)
     if tool == "retire_provider_session":
-        return service.retire_provider_session(p["session_id"], reason=p["reason"])
+        return service.retire_provider_session(**p)
     if tool == "register_provider_session":
         return service.register_provider_session(**p)
     if tool == "archive_provider_event":

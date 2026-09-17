@@ -9,7 +9,8 @@ from crem_agent.autonomous import AutonomousConfig, observed_context_tokens
 from crem_agent.errors import ConfigurationError, ImmutableProtocolDriftError, StateError
 from crem_agent.schema import connect
 from crem_agent.service import AgentService
-from crem_agent.tool_api import ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, dispatch_tool
+from crem_agent.tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, dispatch_tool,
+                                 validate_tool_params)
 
 
 SESSION = "session-checkpoint-0001"
@@ -32,6 +33,15 @@ def _state():
     return {"current_strategy": {"focus": "polar subpocket"},
             "next_step_priorities": ["grow at atom 7"],
             "in_flight": {"tool": "apply_multistep_path", "parent": "seed-01"}}
+
+
+def _hard_capacity_evidence():
+    return {
+        "observed_context_tokens": 21_352,
+        "projected_context_tokens": 24_810,
+        "threshold_tokens": 24_576,
+        "provider_requests": 20,
+    }
 
 
 # --- observed context ------------------------------------------------------
@@ -117,6 +127,12 @@ def test_rollover_retires_when_current_session_already_checkpointed(tmp_path, mo
         "observed_context_tokens": 22_261,
         "provider_requests_since_rollover": 20,
         "context_rollover_required": True,
+        "last_rollover_projection": {
+            "reason": "hard-context-capacity",
+            "observed_context_tokens": 22_261,
+            "projected_context_tokens": 24_810,
+            "threshold_tokens": 24_576,
+        },
     }
     run_state = {"latest_iteration": {"iteration_id": 2, "status": "DOCKING"}}
     monkeypatch.setattr(runner, "_checkpoint_record", lambda _iteration: {
@@ -176,6 +192,7 @@ def test_hard_capacity_retires_without_another_provider_request(tmp_path, monkey
             "hard-cap recovery must not issue another provider request"
         ),
     )
+    monkeypatch.setattr(runner, "_checkpoint_record", lambda _iteration: None)
     retirement = {}
 
     def tool_call(tool, params):
@@ -191,6 +208,7 @@ def test_hard_capacity_retires_without_another_provider_request(tmp_path, monkey
     ) is True
     assert retirement == {
         "session_id": SESSION, "reason": "HARD_CONTEXT_CAPACITY",
+        **_hard_capacity_evidence(),
     }
     assert state["session_id"] is None
     assert "last_rollover_projection" not in state
@@ -372,6 +390,28 @@ def test_checkpoint_requires_strategy_and_priorities(run_db, repo):
             iteration=iteration, trigger="CONTEXT_THRESHOLD", state={"current_strategy": {}})
 
 
+@pytest.mark.parametrize(("field", "value", "message"), (
+    ("current_strategy", "grow", "current_strategy.*object"),
+    ("next_step_priorities", {}, "next_step_priorities.*list"),
+    ("important_evidence", {}, "important_evidence.*list"),
+    ("in_flight", [], "in_flight.*object"),
+))
+def test_checkpoint_rejects_invalid_nested_state_at_boundary_and_service(
+        run_db, repo, field, value, message):
+    service, iteration = _open_run(run_db, repo)
+    state = _state()
+    state[field] = value
+    params = {"iteration": iteration, "trigger": "CONTEXT_THRESHOLD", "state": state}
+
+    with pytest.raises(ConfigurationError, match=message):
+        validate_tool_params("record_open_iteration_checkpoint", params, isolated=True)
+    with pytest.raises(ConfigurationError, match=message):
+        service.record_open_iteration_checkpoint(**params)
+
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_session_checkpoints").fetchone()[0] == 0
+
+
 def test_checkpoint_requires_an_open_iteration_and_active_session(run_db, repo):
     service, iteration = _open_run(run_db, repo)
     with pytest.raises(StateError, match="unknown or already complete"):
@@ -394,7 +434,9 @@ def test_hard_capacity_retirement_synthesizes_audited_checkpoint(run_db, repo):
     """The hard-cap escape preserves authoritative state and marks policy loss."""
     service, iteration = _open_run(run_db, repo)
 
-    retired = service.retire_provider_session(SESSION, reason="HARD_CONTEXT_CAPACITY")
+    retired = service.retire_provider_session(
+        SESSION, reason="HARD_CONTEXT_CAPACITY", **_hard_capacity_evidence(),
+    )
 
     assert retired["status"] == "RETIRED"
     assert retired["retirement_reason"] == "HARD_CONTEXT_CAPACITY"
@@ -406,10 +448,13 @@ def test_hard_capacity_retirement_synthesizes_audited_checkpoint(run_db, repo):
         "mode": "HARD_CONTEXT_CAPACITY",
         "conversation_state_complete": False,
         "source_checkpoint_id": None,
+        "capacity_evidence": _hard_capacity_evidence(),
         "instruction": "reconstruct current work from authoritative run state",
     }
     assert handoff["handoff"]["current_strategy"] == {}
     assert handoff["handoff"]["next_step_priorities"] == []
+    assert handoff["observed_context_tokens"] == 21_352
+    assert handoff["provider_requests"] == 20
 
     fresh = service.register_provider_session(
         "session-checkpoint-0002", "codex", "gpt-test",
@@ -426,13 +471,88 @@ def test_hard_capacity_recovery_preserves_latest_checkpoint_strategy(run_db, rep
     second = "session-checkpoint-0002"
     service.register_provider_session(second, "codex", "gpt-test")
 
-    service.retire_provider_session(second, reason="HARD_CONTEXT_CAPACITY")
+    service.retire_provider_session(
+        second, reason="HARD_CONTEXT_CAPACITY", **_hard_capacity_evidence(),
+    )
 
     handoff = service.get_current_handoff()["handoff"]
     assert handoff["current_strategy"] == _state()["current_strategy"]
     assert handoff["next_step_priorities"] == _state()["next_step_priorities"]
     assert handoff["in_flight"] == {}
     assert handoff["recovery"]["source_checkpoint_id"] == first["checkpoint_id"]
+
+
+def test_hard_capacity_recovery_sanitizes_legacy_malformed_strategy(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    first = service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state(),
+    )
+    with connect(run_db) as conn:
+        row = conn.execute(
+            "SELECT checkpoint_json FROM agent_session_checkpoints WHERE checkpoint_id=?",
+            (first["checkpoint_id"],),
+        ).fetchone()
+        payload = json.loads(row["checkpoint_json"])
+        payload["current_strategy"] = "legacy malformed strategy"
+        payload["next_step_priorities"] = {}
+        payload["important_evidence"] = {}
+        serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        conn.execute(
+            """UPDATE agent_session_checkpoints
+               SET checkpoint_json=?,checkpoint_sha256=? WHERE checkpoint_id=?""",
+            (serialized, hashlib.sha256(serialized.encode()).hexdigest(), first["checkpoint_id"]),
+        )
+    service.retire_provider_session(SESSION, reason="CONTEXT_THRESHOLD")
+    second = "session-checkpoint-0002"
+    service.register_provider_session(second, "codex", "gpt-test")
+
+    service.retire_provider_session(
+        second, reason="HARD_CONTEXT_CAPACITY", **_hard_capacity_evidence(),
+    )
+
+    handoff = service.get_current_handoff()["handoff"]
+    assert handoff["current_strategy"] == {}
+    assert handoff["next_step_priorities"] == []
+    assert handoff["important_evidence"] == []
+
+
+def test_hard_capacity_retirement_requires_consistent_evidence(run_db, repo):
+    service, _iteration = _open_run(run_db, repo)
+
+    with pytest.raises(ConfigurationError, match="observed_context_tokens"):
+        service.retire_provider_session(SESSION, reason="HARD_CONTEXT_CAPACITY")
+    with pytest.raises(ConfigurationError, match="must exceed threshold_tokens"):
+        service.retire_provider_session(
+            SESSION, reason="HARD_CONTEXT_CAPACITY",
+            observed_context_tokens=100, projected_context_tokens=200,
+            threshold_tokens=200, provider_requests=1,
+        )
+    with pytest.raises(ConfigurationError, match="only valid"):
+        service.retire_provider_session(
+            SESSION, reason="CONTEXT_THRESHOLD", **_hard_capacity_evidence(),
+        )
+
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT status FROM agent_provider_sessions WHERE session_id=?", (SESSION,)
+        ).fetchone()[0] == "ACTIVE"
+
+
+def test_hard_capacity_reason_is_rejected_when_checkpoint_already_exists(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state(),
+    )
+
+    with pytest.raises(StateError, match="unnecessary"):
+        service.retire_provider_session(
+            SESSION, reason="HARD_CONTEXT_CAPACITY", **_hard_capacity_evidence(),
+        )
+
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT status FROM agent_provider_sessions WHERE session_id=?", (SESSION,)
+        ).fetchone()[0] == "ACTIVE"
 
 
 def test_checkpoint_then_retire_then_fresh_session_continues_same_iteration(run_db, repo):

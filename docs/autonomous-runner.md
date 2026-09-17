@@ -295,9 +295,10 @@ next invocation the runner retires with `HARD_CONTEXT_CAPACITY`; the service cre
 audited recovery checkpoint for that exact session, rebuilding authoritative state from
 SQLite and carrying forward the newest previously checkpointed strategy when one
 exists. The checkpoint marks `conversation_state_complete: false`, clears potentially
-stale in-flight intent, and tells the successor to reconstruct current work from
-`inspect_run_state`. Normal context- and turn-threshold retirement still requires a
-checkpoint written by the retiring session.
+stale in-flight intent, records the capacity projection that justified emergency
+retirement, and tells the successor to reconstruct current work from `inspect_run_state`.
+Normal context- and turn-threshold retirement still requires a checkpoint written by
+the retiring session.
 
 `get_current_handoff` returns whichever continuation is newer and reports its `kind`,
 so one prompt serves both rollover paths. A checkpoint is only offered while its

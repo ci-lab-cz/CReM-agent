@@ -368,9 +368,10 @@ _TOOL_NOTES = {
         "contacts; optional limit defaults to 25 and is capped at 100"
     ),
     "record_open_iteration_checkpoint": (
-        "runner-requested bounded continuation for the open iteration; state requires current_strategy and "
-        "next_step_priorities and may add important_evidence and in_flight; database-derivable context is added "
-        "automatically, and the retiring session keeps authority until this succeeds"
+        "runner-requested bounded continuation for the open iteration; state requires a current_strategy object "
+        "and next_step_priorities list and may add an important_evidence list and in_flight object; "
+        "database-derivable context is added automatically, and the retiring session keeps authority until this "
+        "succeeds"
     ),
     "stop_run": (
         "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
@@ -1082,12 +1083,12 @@ class AutonomousRunner:
             value.pop(key, None)
         return canonical_json(value)
 
-    def _retire_current_session(self, state: dict, reason: str) -> bool:
+    def _retire_current_session(self, state: dict, reason: str, **telemetry: int) -> bool:
         session_id = state.get("session_id")
         if session_id is None:
             return False
         self._tool_call("retire_provider_session", {
-            "session_id": session_id, "reason": reason,
+            "session_id": session_id, "reason": reason, **telemetry,
         })
         self._retire_local_event_log(state)
         state["session_id"] = None
@@ -1128,13 +1129,6 @@ class AutonomousRunner:
         session_id = state.get("session_id")
         if session_id is None:
             return False
-        projection = state.get("last_rollover_projection")
-        if (isinstance(projection, dict)
-                and projection.get("reason") == "hard-context-capacity"):
-            # No provider request can fit, including the checkpoint prompt. Ask the
-            # service for its explicit audited recovery checkpoint instead of
-            # repeating the same refused request forever.
-            return self._retire_current_session(state, "HARD_CONTEXT_CAPACITY")
         before = self._checkpoint_record(iteration_id)
         if before is not None and before.get("session_id") == session_id:
             # The agent may have persisted the requested checkpoint during its
@@ -1143,6 +1137,19 @@ class AutonomousRunner:
             # second time cannot advance the checkpoint id and can deadlock at the
             # hard input cap.
             return self._retire_current_session(state, reason)
+        projection = state.get("last_rollover_projection")
+        if (isinstance(projection, dict)
+                and projection.get("reason") == "hard-context-capacity"):
+            # No provider request can fit, including the checkpoint prompt. Ask the
+            # service for its explicit audited recovery checkpoint instead of
+            # repeating the same refused request forever.
+            return self._retire_current_session(
+                state, "HARD_CONTEXT_CAPACITY",
+                observed_context_tokens=projection.get("observed_context_tokens"),
+                projected_context_tokens=projection.get("projected_context_tokens"),
+                threshold_tokens=projection.get("threshold_tokens"),
+                provider_requests=int(state.get("provider_requests_since_rollover", 0)),
+            )
         token = secrets.token_urlsafe(32) if self.management_token is not None else None
         if token is not None:
             self._register_provider_session(session_id, model, token)

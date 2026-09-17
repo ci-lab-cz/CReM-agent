@@ -57,7 +57,8 @@ finalizing an iteration.
 runner may end a session's mutation authority. Normal retirement requires its checkpoint
 to be stored. If even the checkpoint request exceeds the hard input cap, the runner may
 use `HARD_CONTEXT_CAPACITY`; the service first creates an audited recovery checkpoint
-that marks incomplete conversation state, then retires the session.
+that marks incomplete conversation state, records the observed, projected and threshold
+token counts plus the provider-request count, then retires the session.
 
 `import_artifact` and `export_readonly_snapshot` are RPC-boundary operations owned by the
 service process. They appear in the manifest only for socket-based runs, and

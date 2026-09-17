@@ -124,6 +124,28 @@ def _bounded_state_section(value: Any, name: str) -> Any:
     return bounded
 
 
+def validate_checkpoint_state(state: Any) -> None:
+    """Validate conversation-only checkpoint sections before persisting a handoff."""
+    if not isinstance(state, dict):
+        raise ConfigurationError("checkpoint state must be a JSON object")
+    missing = {"current_strategy", "next_step_priorities"} - state.keys()
+    if missing:
+        raise ConfigurationError(
+            f"checkpoint state is missing required fields: {sorted(missing)}"
+        )
+    expected_types = {
+        "current_strategy": (dict, "an object"),
+        "next_step_priorities": (list, "a list"),
+        "important_evidence": (list, "a list"),
+        "in_flight": (dict, "an object"),
+    }
+    for name, (expected, description) in expected_types.items():
+        if name in state and not isinstance(state[name], expected):
+            raise ConfigurationError(
+                f"checkpoint state field {name!r} must be {description}"
+            )
+
+
 def _history_cursor(kind: str, position: Any) -> str:
     raw = canonical_json({"kind": kind, "position": position}).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -1170,18 +1192,12 @@ class AgentService:
         self.require_active_run()
         if trigger not in {"CONTEXT_THRESHOLD", "TURN_THRESHOLD"}:
             raise ConfigurationError("trigger must be CONTEXT_THRESHOLD or TURN_THRESHOLD")
-        if not isinstance(state, dict):
-            raise ConfigurationError("checkpoint state must be a JSON object")
+        validate_checkpoint_state(state)
         for name, value in (("observed_context_tokens", observed_context_tokens),
                             ("provider_requests", provider_requests)):
             if value is not None and (isinstance(value, bool)
                                       or not isinstance(value, int) or value < 0):
                 raise ConfigurationError(f"{name} must be a non-negative integer or null")
-        missing = {"current_strategy", "next_step_priorities"} - state.keys()
-        if missing:
-            raise ConfigurationError(
-                f"checkpoint state is missing required fields: {sorted(missing)}"
-            )
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
@@ -1208,7 +1224,9 @@ class AgentService:
                 "session_id": active[0], "checkpoint_sha256": digest,
                 "bytes": len(serialized.encode())}
 
-    def _hard_capacity_recovery_checkpoint(self, conn, iteration: int) -> tuple[str, str]:
+    def _hard_capacity_recovery_checkpoint(
+        self, conn, iteration: int, capacity_evidence: dict,
+    ) -> tuple[str, str]:
         """Rebuild an auditable continuation when no provider request can fit."""
         previous = conn.execute(
             """SELECT checkpoint_id,checkpoint_json,checkpoint_sha256
@@ -1232,22 +1250,37 @@ class AgentService:
                 raise StateError("cannot recover hard-cap rollover from an invalid checkpoint")
             previous_state = parsed
             source_checkpoint_id = int(previous["checkpoint_id"])
+        previous_strategy = previous_state.get("current_strategy", {})
+        previous_priorities = previous_state.get("next_step_priorities", [])
+        previous_evidence = previous_state.get("important_evidence", [])
         recovery_state = {
-            "current_strategy": previous_state.get("current_strategy", {}),
-            "next_step_priorities": previous_state.get("next_step_priorities", []),
-            "important_evidence": previous_state.get("important_evidence", []),
+            "current_strategy": previous_strategy if isinstance(previous_strategy, dict) else {},
+            "next_step_priorities": (
+                previous_priorities if isinstance(previous_priorities, list) else []
+            ),
+            "important_evidence": (
+                previous_evidence if isinstance(previous_evidence, list) else []
+            ),
             "in_flight": {},
             "recovery": {
                 "mode": "HARD_CONTEXT_CAPACITY",
                 "conversation_state_complete": False,
                 "source_checkpoint_id": source_checkpoint_id,
+                "capacity_evidence": capacity_evidence,
                 "instruction": "reconstruct current work from authoritative run state",
             },
         }
+        validate_checkpoint_state(recovery_state)
         serialized = self._build_open_iteration_checkpoint(conn, iteration, recovery_state)
         return serialized, hashlib.sha256(serialized.encode()).hexdigest()
 
-    def retire_provider_session(self, session_id: str, *, reason: str) -> dict:
+    def retire_provider_session(
+        self, session_id: str, *, reason: str,
+        observed_context_tokens: int | None = None,
+        projected_context_tokens: int | None = None,
+        threshold_tokens: int | None = None,
+        provider_requests: int | None = None,
+    ) -> dict:
         """Retire after a persisted or explicitly synthesized continuation."""
         if reason not in {
             "CONTEXT_THRESHOLD", "TURN_THRESHOLD", "HARD_CONTEXT_CAPACITY",
@@ -1255,6 +1288,33 @@ class AgentService:
             raise ConfigurationError(
                 "retirement reason must be CONTEXT_THRESHOLD, TURN_THRESHOLD, "
                 "or HARD_CONTEXT_CAPACITY"
+            )
+        capacity_values = {
+            "observed_context_tokens": observed_context_tokens,
+            "projected_context_tokens": projected_context_tokens,
+            "threshold_tokens": threshold_tokens,
+            "provider_requests": provider_requests,
+        }
+        supplied_capacity = any(value is not None for value in capacity_values.values())
+        if reason == "HARD_CONTEXT_CAPACITY":
+            for name, value in capacity_values.items():
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ConfigurationError(
+                        f"{name} must be a non-negative integer for hard-cap retirement"
+                    )
+            if threshold_tokens == 0:
+                raise ConfigurationError("threshold_tokens must be positive for hard-cap retirement")
+            if observed_context_tokens > projected_context_tokens:
+                raise ConfigurationError(
+                    "observed_context_tokens cannot exceed projected_context_tokens"
+                )
+            if projected_context_tokens <= threshold_tokens:
+                raise ConfigurationError(
+                    "projected_context_tokens must exceed threshold_tokens for hard-cap retirement"
+                )
+        elif supplied_capacity:
+            raise ConfigurationError(
+                "hard-capacity telemetry is only valid for HARD_CONTEXT_CAPACITY retirement"
             )
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1278,6 +1338,12 @@ class AgentService:
                 ).fetchone()
                 if iteration is not None else None
             )
+            if reason == "HARD_CONTEXT_CAPACITY" and iteration is None:
+                raise StateError("hard-cap retirement requires an open iteration")
+            if reason == "HARD_CONTEXT_CAPACITY" and checkpoint is not None:
+                raise StateError(
+                    "hard-cap retirement is unnecessary when the current session has a checkpoint"
+                )
             if iteration is not None and checkpoint is None:
                 if reason != "HARD_CONTEXT_CAPACITY":
                     raise StateError(
@@ -1290,14 +1356,15 @@ class AgentService:
                 # conversation-only state explicitly. This is the only retirement
                 # path allowed to synthesize a checkpoint.
                 serialized, digest = self._hard_capacity_recovery_checkpoint(
-                    conn, int(iteration[0]),
+                    conn, int(iteration[0]), capacity_values,
                 )
                 conn.execute(
                     """INSERT INTO agent_session_checkpoints(
                        iteration_id,session_id,trigger,observed_context_tokens,
                        provider_requests,checkpoint_json,checkpoint_sha256,created_at)
-                       VALUES (?,?, 'CONTEXT_THRESHOLD',NULL,NULL,?,?,?)""",
-                    (iteration[0], session_id, serialized, digest, utcnow()),
+                       VALUES (?,?,'CONTEXT_THRESHOLD',?,?,?,?,?)""",
+                    (iteration[0], session_id, observed_context_tokens, provider_requests,
+                     serialized, digest, utcnow()),
                 )
             now = utcnow()
             conn.execute(
