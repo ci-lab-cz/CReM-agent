@@ -56,7 +56,7 @@ _AGENT_SESSION_TOKEN_ENV = "CREM_AGENT_SESSION_TOKEN"
 # checkpoint instruction before rollover. Keep a deterministic reserve for that
 # unmeasured growth instead of treating max_output_tokens as the only headroom.
 LOCAL_ROLLOVER_RESERVE_TOKENS = 4_096
-_LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES = 1_024
+_LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES = 2_048
 _MIN_LOCAL_COMMAND_RESULT_BYTES = 256
 # A practical estimate for deciding when to cross the soft rollover threshold.
 # Hard context-capacity checks below use one byte per token instead.
@@ -1485,6 +1485,43 @@ class AutonomousRunner:
         request_sequences = (
             range(1, max_requests + 1) if max_requests else itertools.count(1)
         )
+        context_limit = getattr(self.config, "local_max_context_tokens", None)
+        output_limit = getattr(self.config, "local_max_output_tokens", None)
+        hard_input_limit = (
+            context_limit - output_limit
+            if isinstance(context_limit, int) and isinstance(output_limit, int)
+            else None
+        )
+
+        def enforce_hard_input_capacity(*, remove_unsent_prompt: bool = False) -> None:
+            if hard_input_limit is None:
+                return
+            observed_tokens = max(
+                peak_context, int(state.get("observed_context_tokens", 0)),
+            )
+            projected_request_tokens = _projected_local_request_tokens(
+                messages, observed_tokens,
+            )
+            if projected_request_tokens <= hard_input_limit:
+                return
+            if remove_unsent_prompt:
+                messages.pop()
+            _mark_local_context_rollover(
+                state, observed_tokens=observed_tokens,
+                projected_tokens=projected_request_tokens,
+                threshold_tokens=hard_input_limit,
+                reason="hard-context-capacity",
+            )
+            state["local_messages"] = messages
+            _atomic_json(self.state_path, state)
+            raise StateError(
+                "local prompt projection exceeds the configured hard input "
+                "capacity; refusing to issue an oversized provider request"
+            )
+
+        # A refused first request never reached the provider. Do not archive or
+        # persist its prompt as replayable context, or retries grow forever.
+        enforce_hard_input_capacity(remove_unsent_prompt=True)
         with self.event_log.open("a", encoding="utf-8") as log:
             prompt_event = {"type": "local.prompt", "content": prompt}
             prompt_at = utcnow()
@@ -1500,34 +1537,8 @@ class AutonomousRunner:
             }) + "\n")
             log.flush()
             for sequence in request_sequences:
-                context_limit = getattr(self.config, "local_max_context_tokens", None)
-                output_limit = getattr(self.config, "local_max_output_tokens", None)
-                hard_input_limit = (
-                    context_limit - output_limit
-                    if isinstance(context_limit, int) and isinstance(output_limit, int)
-                    else None
-                )
-                observed_tokens = max(
-                    peak_context, int(state.get("observed_context_tokens", 0)),
-                )
-                projected_request_tokens = (
-                    _projected_local_request_tokens(messages, observed_tokens)
-                    if hard_input_limit is not None else None
-                )
-                if (projected_request_tokens is not None
-                        and projected_request_tokens > hard_input_limit):
-                    _mark_local_context_rollover(
-                        state, observed_tokens=observed_tokens,
-                        projected_tokens=projected_request_tokens,
-                        threshold_tokens=hard_input_limit,
-                        reason="hard-context-capacity",
-                    )
-                    state["local_messages"] = messages
-                    _atomic_json(self.state_path, state)
-                    raise StateError(
-                        "local prompt projection exceeds the configured hard input "
-                        "capacity; refusing to issue an oversized provider request"
-                    )
+                if sequence > 1:
+                    enforce_hard_input_capacity()
                 try:
                     result = self.local_provider.complete(messages)
                 except LocalProviderError as exc:

@@ -590,9 +590,9 @@ def test_local_rollover_threshold_reserves_output_context(tmp_path):
 
 
 def test_context_projection_uses_tokens_for_archived_run_five_case():
-    projected = _projected_context_tokens(299, 108, 20_655, 1_024)
+    projected = _projected_context_tokens(299, 108, 20_655, 2_048)
 
-    assert projected == 11_193
+    assert projected == 11_705
     assert projected < 20_480
 
 
@@ -600,6 +600,16 @@ def test_context_projection_discards_action_when_checkpoint_has_no_result_room()
     available = _available_local_result_bytes(24_576, 24_000, 4_108)
 
     assert available < 256
+
+
+def test_checkpoint_reserve_covers_archived_run_twelve_projection():
+    available = _available_local_result_bytes(24_576, 18_877, 262)
+    projected_checkpoint = _projected_context_tokens(
+        18_877, 262, available, 802, 64 * 4, bytes_per_token=1,
+    )
+
+    assert available == 3_389
+    assert projected_checkpoint <= 24_576
 
 
 def test_context_capacity_guard_uses_strict_one_byte_per_token_bound():
@@ -629,6 +639,8 @@ def test_hard_request_projection_charges_only_growth_after_measured_prompt():
 
 
 def test_local_runner_refuses_request_beyond_hard_context_capacity(tmp_path, capsys):
+    archived = []
+
     class Provider:
         calls = 0
 
@@ -646,7 +658,7 @@ def test_local_runner_refuses_request_beyond_hard_context_capacity(tmp_path, cap
     runner.state_path = tmp_path / "orchestrator.json"
     runner.event_log = tmp_path / "local-events.jsonl"
     runner.environment = {"PATH": "/usr/bin:/bin"}
-    runner._archive_provider_event = lambda *_args, **_kwargs: None
+    runner._archive_provider_event = lambda *_args, **_kwargs: archived.append(True)
     state = {
         "observed_context_tokens": 24_500,
         "local_messages": [
@@ -660,6 +672,8 @@ def test_local_runner_refuses_request_beyond_hard_context_capacity(tmp_path, cap
         runner._run_local_turn(state, "checkpoint", lambda *_args: None)
 
     assert runner.local_provider.calls == 0
+    assert archived == []
+    assert state["local_messages"][-1]["content"] == "x" * 100
     assert state["last_rollover_projection"]["reason"] == "hard-context-capacity"
     assert "reason=hard-context-capacity" in capsys.readouterr().out
 

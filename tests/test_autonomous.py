@@ -319,6 +319,16 @@ def test_rollover_prompt_is_bounded_and_does_not_reload_full_contract():
     assert len(prompt.encode("utf-8")) < 4_096
 
 
+def test_checkpoint_prompt_fits_the_reserved_hard_context_capacity():
+    prompt = _render_template(_load_template("checkpoint_prompt"), {})
+
+    assert (
+        len(prompt.encode("utf-8"))
+        + autonomous._LOCAL_CHAT_TEMPLATE_RESERVE_TOKENS * 4
+        <= autonomous._LOCAL_CHECKPOINT_PROMPT_RESERVE_BYTES
+    )
+
+
 def _mount_analysis_inputs(tmp_path, monkeypatch, *names) -> str:
     """Emulate the read-only sandbox analysis mount and its advertised environment."""
     root = tmp_path / "inputs" / "analysis"
