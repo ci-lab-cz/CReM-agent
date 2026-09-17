@@ -1126,7 +1126,14 @@ class AutonomousRunner:
         session_id = state.get("session_id")
         if session_id is None:
             return False
-        before = self._checkpoint_id(iteration_id)
+        before = self._checkpoint_record(iteration_id)
+        if before is not None and before.get("session_id") == session_id:
+            # The agent may have persisted the requested checkpoint during its
+            # ordinary turn, before the runner reaches the rollover boundary. It is
+            # already safe to retire this exact session; asking it to checkpoint a
+            # second time cannot advance the checkpoint id and can deadlock at the
+            # hard input cap.
+            return self._retire_current_session(state, reason)
         token = secrets.token_urlsafe(32) if self.management_token is not None else None
         if token is not None:
             self._register_provider_session(session_id, model, token)
@@ -1144,7 +1151,12 @@ class AutonomousRunner:
             int(state.get("observed_context_tokens", 0)),
             int(telemetry["observed_context_tokens"]),
         )
-        if exit_code != 0 or self._checkpoint_id(iteration_id) == before:
+        after = self._checkpoint_record(iteration_id)
+        if (exit_code != 0 or after is None
+                or after.get("checkpoint_id") == (
+                    before.get("checkpoint_id") if before is not None else None
+                )
+                or after.get("session_id") != session_id):
             LOGGER.warning(
                 "open-iteration checkpoint was not persisted for iteration %s; "
                 "keeping the current provider session", iteration_id,
@@ -1154,7 +1166,7 @@ class AutonomousRunner:
             return False
         return self._retire_current_session(state, reason)
 
-    def _checkpoint_id(self, iteration: int) -> int | None:
+    def _checkpoint_record(self, iteration: int) -> dict | None:
         handoff = self._tool_call("get_current_handoff", {})
         if not isinstance(handoff, dict):
             return None
@@ -1162,7 +1174,12 @@ class AutonomousRunner:
             return None
         if handoff.get("open_iteration") != iteration:
             return None
-        return handoff.get("checkpoint_id")
+        checkpoint_id = handoff.get("checkpoint_id")
+        if not isinstance(checkpoint_id, int) or isinstance(checkpoint_id, bool):
+            return None
+        if not isinstance(handoff.get("session_id"), str):
+            return None
+        return handoff
 
     def _preflight_subscription(self) -> None:
         if self.config.agent == "local":

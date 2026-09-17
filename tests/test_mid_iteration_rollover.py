@@ -79,8 +79,12 @@ def test_checkpoint_retirement_preserves_context_trigger_after_small_checkpoint_
         "provider_requests_since_rollover": 1,
     }
     run_state = {"latest_iteration": {"iteration_id": 1, "status": "STARTED"}}
-    checkpoint_ids = iter((None, 42))
-    monkeypatch.setattr(runner, "_checkpoint_id", lambda _iteration: next(checkpoint_ids))
+    checkpoints = iter((None, {
+        "checkpoint_id": 42, "session_id": "session-checkpoint-0001",
+    }))
+    monkeypatch.setattr(
+        runner, "_checkpoint_record", lambda _iteration: next(checkpoints),
+    )
     monkeypatch.setattr(
         runner, "_run_turn",
         lambda *_args, **_kwargs: (0, None, {"observed_context_tokens": 100, "provider_requests": 1}),
@@ -98,6 +102,97 @@ def test_checkpoint_retirement_preserves_context_trigger_after_small_checkpoint_
 
     assert runner._checkpoint_and_retire(state, run_state, "gpt-test", "checkpoint") is True
     assert retirement["reason"] == "CONTEXT_THRESHOLD"
+
+
+def test_rollover_retires_when_current_session_already_checkpointed(tmp_path, monkeypatch):
+    """A checkpoint created in the ordinary turn must not be requested twice."""
+    from crem_agent.autonomous import AutonomousRunner
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path))
+    runner.management_token = None
+    runner.state_path = tmp_path / "state.json"
+    state = {
+        "session_id": "session-checkpoint-0001",
+        "observed_context_tokens": 22_261,
+        "provider_requests_since_rollover": 20,
+        "context_rollover_required": True,
+    }
+    run_state = {"latest_iteration": {"iteration_id": 2, "status": "DOCKING"}}
+    monkeypatch.setattr(runner, "_checkpoint_record", lambda _iteration: {
+        "checkpoint_id": 7,
+        "kind": "OPEN_ITERATION_CHECKPOINT",
+        "open_iteration": 2,
+        "session_id": "session-checkpoint-0001",
+    })
+    monkeypatch.setattr(
+        runner, "_run_turn",
+        lambda *_args, **_kwargs: pytest.fail("an existing checkpoint must not be repeated"),
+    )
+    retirement = {}
+
+    def tool_call(tool, params):
+        assert tool == "retire_provider_session"
+        retirement.update(params)
+        return {}
+
+    monkeypatch.setattr(runner, "_tool_call", tool_call)
+    monkeypatch.setattr(runner, "_retire_local_event_log", lambda _state: None)
+
+    assert runner._checkpoint_and_retire(
+        state, run_state, "gpt-test", "checkpoint",
+    ) is True
+    assert retirement == {
+        "session_id": "session-checkpoint-0001", "reason": "CONTEXT_THRESHOLD",
+    }
+    assert state["session_id"] is None
+    assert state["last_retired_session_id"] == "session-checkpoint-0001"
+
+
+def test_rollover_does_not_trust_checkpoint_from_older_session(tmp_path, monkeypatch):
+    """Only a checkpoint owned by the active provider session permits retirement."""
+    from crem_agent.autonomous import AutonomousRunner
+
+    runner = AutonomousRunner.__new__(AutonomousRunner)
+    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path))
+    runner.management_token = None
+    runner.state_path = tmp_path / "state.json"
+    state = {
+        "session_id": "session-current",
+        "observed_context_tokens": 22_261,
+        "provider_requests_since_rollover": 20,
+    }
+    run_state = {"latest_iteration": {"iteration_id": 2, "status": "DOCKING"}}
+    checkpoints = iter((
+        {"checkpoint_id": 6, "session_id": "session-older"},
+        {"checkpoint_id": 7, "session_id": "session-current"},
+    ))
+    monkeypatch.setattr(
+        runner, "_checkpoint_record", lambda _iteration: next(checkpoints),
+    )
+    checkpoint_turns = []
+    monkeypatch.setattr(
+        runner, "_run_turn",
+        lambda *_args, **_kwargs: (
+            checkpoint_turns.append(True) or
+            (0, None, {"observed_context_tokens": 22_300, "provider_requests": 1})
+        ),
+    )
+    retirement = {}
+
+    def tool_call(tool, params):
+        assert tool == "retire_provider_session"
+        retirement.update(params)
+        return {}
+
+    monkeypatch.setattr(runner, "_tool_call", tool_call)
+    monkeypatch.setattr(runner, "_retire_local_event_log", lambda _state: None)
+
+    assert runner._checkpoint_and_retire(
+        state, run_state, "gpt-test", "checkpoint",
+    ) is True
+    assert checkpoint_turns == [True]
+    assert retirement["session_id"] == "session-current"
 
 
 def test_rollover_retires_session_when_no_iteration_is_open(tmp_path, monkeypatch):
