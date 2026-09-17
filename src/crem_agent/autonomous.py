@@ -826,6 +826,17 @@ class AutonomousRunner:
             result["records"] += usage_value(value.get("records"))
             for field in _USAGE_FIELDS:
                 result[field] += usage_value(value.get(field))
+        if result["provider"] == "local":
+            reasoning_sources = set()
+            for value in values:
+                source = value.get("reasoning_output_tokens_source", "unreported")
+                if source not in {"reported", "reported_zero", "unreported", "mixed"}:
+                    source = "unreported"
+                reasoning_sources.add(source)
+            result["reasoning_output_tokens_source"] = (
+                next(iter(reasoning_sources))
+                if len(reasoning_sources) == 1 else "mixed"
+            )
         if any("complete" in value for value in values):
             result["sessions_count"] = sum(
                 usage_value(value.get("sessions_count")) for value in values

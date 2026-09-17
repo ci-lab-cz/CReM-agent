@@ -1071,6 +1071,7 @@ def test_provider_usage_is_appended_to_persistent_progress_log(tmp_path):
             "sessions_count": 2, "records": 2, "input_tokens": 13,
             "cache_write_tokens": 16, "cache_read_tokens": 22, "output_tokens": 26,
             "reasoning_output_tokens": 0, "listed_cost_usd": 1.25,
+            "reasoning_output_tokens_source": "unreported",
             "missing_terminal_sessions": 0, "conflicting_terminal_sessions": 0,
         }, progress_path=progress_path, provider="claude", session_state=session_state,
     )
@@ -1079,6 +1080,7 @@ def test_provider_usage_is_appended_to_persistent_progress_log(tmp_path):
     assert "stage=provider-usage usage_scope=run-total usage_status=COMPLETE" in line
     assert "usage_sessions=2 usage_records=2" in line
     assert "tokens_input=13 tokens_cache_write=16 tokens_cache_read=22 tokens_output=26" in line
+    assert "reasoning_output_tokens_source=unreported" in line
     assert "listed_cost_usd=1.250000" in line
     assert "provider=claude session=session-1234" in line
 

@@ -829,6 +829,9 @@ def _report_provider_usage(run_id: str, usage: dict, *, progress_path: Path | No
     reasoning = usage.get("reasoning_output_tokens")
     if isinstance(reasoning, int) and reasoning:
         fields.append(f"tokens_reasoning_output={reasoning}")
+    reasoning_source = usage.get("reasoning_output_tokens_source")
+    if isinstance(reasoning_source, str):
+        fields.append(f"reasoning_output_tokens_source={reasoning_source}")
     if isinstance(usage.get("listed_cost_usd"), (int, float)):
         fields.append(f"listed_cost_usd={usage['listed_cost_usd']:.6f}")
     missing = usage.get("missing_terminal_sessions")

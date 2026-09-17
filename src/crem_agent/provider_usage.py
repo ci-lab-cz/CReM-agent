@@ -218,10 +218,14 @@ def _summarize_local_events(events: list[object]) -> dict | None:
         if not isinstance(request_id, str) or not request_id:
             request_id = f"__event_{index}"
         usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+        reasoning_source = usage.get("reasoning_output_tokens_source")
+        if reasoning_source not in {"reported", "reported_zero", "unreported"}:
+            reasoning_source = "unreported"
         requests.setdefault((session_id, request_id), set()).add((
             usage_value(usage.get("prompt_tokens")),
             usage_value(usage.get("completion_tokens")),
             usage_value(usage.get("reasoning_output_tokens")),
+            reasoning_source,
         ))
     if not requests and not failed_requests:
         return None
@@ -231,6 +235,11 @@ def _summarize_local_events(events: list[object]) -> dict | None:
         for identity, values in requests.items() if identity not in conflicting
     }
     status = "INCONSISTENT" if conflicting else "INCOMPLETE" if failed_requests else "COMPLETE"
+    reasoning_sources = {value[3] for value in valid.values()}
+    reasoning_source = (
+        next(iter(reasoning_sources)) if len(reasoning_sources) == 1
+        else "mixed" if reasoning_sources else "unreported"
+    )
     return {
         "provider": "local", "status": status, "complete": status == "COMPLETE",
         "sessions_count": len(observed_sessions), "records": len(valid),
@@ -243,6 +252,7 @@ def _summarize_local_events(events: list[object]) -> dict | None:
         "cache_write_tokens": 0, "cache_read_tokens": 0,
         "output_tokens": sum(value[1] for value in valid.values()),
         "reasoning_output_tokens": sum(value[2] for value in valid.values()),
+        "reasoning_output_tokens_source": reasoning_source,
     }
 
 

@@ -293,6 +293,12 @@ class LocalHTTPProvider:
             _required_usage_int(completion_details, "reasoning_tokens")
             if reasoning_tokens_reported else 0
         )
+        reasoning_tokens_source = (
+            "reported_zero"
+            if reasoning_tokens_reported and reasoning_tokens == 0
+            and self.config.reasoning_effort is not None
+            else "reported" if reasoning_tokens_reported else "unreported"
+        )
         total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
         if (isinstance(total_tokens, bool) or not isinstance(total_tokens, int)
                 or total_tokens < 0):
@@ -319,9 +325,7 @@ class LocalHTTPProvider:
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "reasoning_output_tokens": reasoning_tokens,
-                "reasoning_output_tokens_source": (
-                    "reported" if reasoning_tokens_reported else "unreported"
-                ),
+                "reasoning_output_tokens_source": reasoning_tokens_source,
                 "total_tokens": total_tokens,
             },
         }

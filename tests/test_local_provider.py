@@ -316,12 +316,12 @@ def test_local_provider_marks_missing_reasoning_usage_as_unreported(details):
     assert result["usage"]["reasoning_output_tokens_source"] == "unreported"
 
 
-def test_local_provider_preserves_reported_zero_reasoning_usage():
+def test_local_provider_marks_reasoning_enabled_reported_zero_as_untrusted():
     action = json.dumps({
         "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
     })
-    provider = _provider({
-        "id": "req-1", "model": "qwen-test",
+    provider = _reasoning_provider({
+        "id": "req-1", "model": "gpt-oss-120b",
         "choices": [{"message": {"content": action}}],
         "usage": {
             "prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
@@ -332,7 +332,7 @@ def test_local_provider_preserves_reported_zero_reasoning_usage():
     result = provider.complete([{"role": "user", "content": "go"}])
 
     assert result["usage"]["reasoning_output_tokens"] == 0
-    assert result["usage"]["reasoning_output_tokens_source"] == "reported"
+    assert result["usage"]["reasoning_output_tokens_source"] == "reported_zero"
 
 
 def test_local_provider_rejects_invalid_reported_reasoning_usage():
@@ -619,6 +619,7 @@ def test_local_usage_deduplicates_request_ids_and_detects_conflicts():
     assert summary["input_tokens"] == 10
     assert summary["output_tokens"] == 4
     assert summary["reasoning_output_tokens"] == 3
+    assert summary["reasoning_output_tokens_source"] == "unreported"
     conflicting = json.loads(json.dumps(base))
     conflicting["event"]["usage"]["completion_tokens"] = 5
     assert summarize_provider_events([base, conflicting], "local")["status"] == "INCONSISTENT"
@@ -630,6 +631,30 @@ def test_local_usage_deduplicates_request_ids_and_detects_conflicts():
     incomplete = summarize_provider_events([base, failed], "local")
     assert incomplete["status"] == "INCOMPLETE"
     assert incomplete["missing_terminal_turns"] == 1
+
+
+def test_local_usage_preserves_and_aggregates_reasoning_source():
+    def event(request_id, source):
+        return {
+            "provider_session_id": "local-session",
+            "event": {
+                "type": "local.request.completed", "request_id": request_id,
+                "usage": {
+                    "prompt_tokens": 10, "completion_tokens": 4,
+                    "reasoning_output_tokens": 0,
+                    "reasoning_output_tokens_source": source,
+                },
+            },
+        }
+
+    reported_zero = summarize_provider_events(
+        [event("req-1", "reported_zero")], "local"
+    )
+    assert reported_zero["reasoning_output_tokens_source"] == "reported_zero"
+    mixed = summarize_provider_events([
+        event("req-1", "reported_zero"), event("req-2", "unreported"),
+    ], "local")
+    assert mixed["reasoning_output_tokens_source"] == "mixed"
 
 
 def test_local_provider_session_and_metadata_are_authoritative(run_db):
