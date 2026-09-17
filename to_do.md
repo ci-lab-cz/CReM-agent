@@ -45,8 +45,8 @@ recovering unaided from a typed `ConfigurationError`), the candidate-token submi
 flow from `cdf2c3c`/`bc53b6e` (validated by run `lta4h-gptoss-70-bc53b6e-nr2`:
 `apply_multistep_path` with `product_index`, submit and dock ok, **11 molecules, 11
 docked, 1 generated**), and the original byte-versus-token rollover projection from
-`aa79dfc`/`88a7715` (the bounded continuation prompt works where it is reached; only
-the fallback path in C0 below remains).
+`aa79dfc`/`88a7715` (the bounded continuation prompt works where it is reached; the
+previous C0 fallback was validated by the `942d6a0` runs).
 
 Numbering is left as-is rather than compacted, because `RUN_ANALYSIS.md` refers to
 these items by label.

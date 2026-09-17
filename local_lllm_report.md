@@ -274,7 +274,8 @@ one in a fresh real run; do not call the campaign blocker closed from unit tests
 
 ### C15 — `394d12a`'s early-return path is untested
 
-The only CReM-agent item open, and it is a *testing* gap, not a defect. The commit adds:
+The other open CReM-agent validation item, and a *testing* gap rather than a defect. The
+commit adds:
 when the current iteration's checkpoint is already owned by the current session, retire
 immediately rather than requesting another. Its comment notes that asking twice "can
 deadlock at the hard input cap" — the C13 failure generalised.
