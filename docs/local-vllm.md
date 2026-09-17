@@ -16,7 +16,7 @@ Use this initial agent configuration:
 ```text
 model:             gpt-oss-120b
 backend:           vllm
-reasoning effort:  high
+reasoning effort:  low
 temperature:       1.0
 top-p:             1.0
 context:           32768
@@ -46,7 +46,7 @@ crem-agent isolated-run \
   --model gpt-oss-120b \
   --local-base-url http://127.0.0.1:8000/v1 \
   --local-backend vllm \
-  --effort high \
+  --effort low \
   --local-max-context-tokens 32768 \
   --local-max-output-tokens 8192 \
   --local-temperature 1.0 \
@@ -59,13 +59,19 @@ effort, context/output limits, sampling values, seed, tool mode, preflight sampl
 the initial structured-output sample result, and optional model hash and backend version.
 Resuming with a different effort or any other provider setting is rejected.
 
+Use `low` for the current molecular-search workload. It reached every local campaign
+milestone observed in validation while avoiding the substantially larger and more
+variable reasoning latency seen with `high`. Reserve `high` for controlled comparisons
+or workloads where measurements demonstrate a benefit; the selected effort remains
+immutable run provenance.
+
 ## Request behavior
 
 For `backend=vllm` with reasoning effort enabled, each Chat Completions request adds:
 
 ```json
 {
-  "reasoning_effort": "high",
+  "reasoning_effort": "low",
   "include_reasoning": false
 }
 ```
