@@ -293,6 +293,63 @@ def test_local_provider_preserves_reasoning_token_usage():
     result = provider.complete([{"role": "user", "content": "go"}])
 
     assert result["usage"]["reasoning_output_tokens"] == 3
+    assert result["usage"]["reasoning_output_tokens_source"] == "reported"
+
+
+@pytest.mark.parametrize("details", [None, {}])
+def test_local_provider_marks_missing_reasoning_usage_as_unreported(details):
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+    if details is not None:
+        usage["completion_tokens_details"] = details
+    provider = _provider({
+        "id": "req-1", "model": "qwen-test",
+        "choices": [{"message": {"content": action}}],
+        "usage": usage,
+    })
+
+    result = provider.complete([{"role": "user", "content": "go"}])
+
+    assert result["usage"]["reasoning_output_tokens"] == 0
+    assert result["usage"]["reasoning_output_tokens_source"] == "unreported"
+
+
+def test_local_provider_preserves_reported_zero_reasoning_usage():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _provider({
+        "id": "req-1", "model": "qwen-test",
+        "choices": [{"message": {"content": action}}],
+        "usage": {
+            "prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+        },
+    })
+
+    result = provider.complete([{"role": "user", "content": "go"}])
+
+    assert result["usage"]["reasoning_output_tokens"] == 0
+    assert result["usage"]["reasoning_output_tokens_source"] == "reported"
+
+
+def test_local_provider_rejects_invalid_reported_reasoning_usage():
+    action = json.dumps({
+        "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+    })
+    provider = _provider({
+        "id": "req-1", "model": "qwen-test",
+        "choices": [{"message": {"content": action}}],
+        "usage": {
+            "prompt_tokens": 11, "completion_tokens": 7,
+            "completion_tokens_details": {"reasoning_tokens": "unknown"},
+        },
+    })
+
+    with pytest.raises(LocalProviderError, match="invalid usage"):
+        provider.complete([{"role": "user", "content": "go"}])
 
 
 def test_local_provider_canonicalizes_action_content():

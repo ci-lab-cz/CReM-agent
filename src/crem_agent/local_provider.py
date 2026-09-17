@@ -285,9 +285,13 @@ class LocalHTTPProvider:
         prompt_tokens = _required_usage_int(usage, "prompt_tokens")
         completion_tokens = _required_usage_int(usage, "completion_tokens")
         completion_details = usage.get("completion_tokens_details")
+        reasoning_tokens_reported = (
+            isinstance(completion_details, dict)
+            and "reasoning_tokens" in completion_details
+        )
         reasoning_tokens = (
-            _optional_usage_int(completion_details.get("reasoning_tokens"))
-            if isinstance(completion_details, dict) else 0
+            _required_usage_int(completion_details, "reasoning_tokens")
+            if reasoning_tokens_reported else 0
         )
         total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
         if (isinstance(total_tokens, bool) or not isinstance(total_tokens, int)
@@ -315,6 +319,9 @@ class LocalHTTPProvider:
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "reasoning_output_tokens": reasoning_tokens,
+                "reasoning_output_tokens_source": (
+                    "reported" if reasoning_tokens_reported else "unreported"
+                ),
                 "total_tokens": total_tokens,
             },
         }
@@ -462,7 +469,3 @@ def _required_usage_int(usage: dict, field: str) -> int:
             "local chat response has invalid usage", category="MALFORMED_RESPONSE"
         )
     return value
-
-
-def _optional_usage_int(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
