@@ -1017,6 +1017,18 @@ class AutonomousRunner:
         return isinstance(handoff, dict) and handoff.get("available") is True
 
     @staticmethod
+    def _needs_bounded_continuation(state: dict, run_state: dict) -> bool:
+        """Use the small continuation prompt after any authoritative retirement."""
+        retired = run_state.get("last_retired_session")
+        retired_id = retired.get("session_id") if isinstance(retired, dict) else None
+        local_retired_id = state.get("last_retired_session_id")
+        return bool(
+            AutonomousRunner._has_authoritative_handoff(run_state)
+            or (isinstance(retired_id, str) and retired_id)
+            or (isinstance(local_retired_id, str) and local_retired_id)
+        )
+
+    @staticmethod
     def _progress_fingerprint(run_state: dict) -> str:
         """Fingerprint scientific state without provider-session bookkeeping."""
         value = dict(run_state)
@@ -1734,7 +1746,7 @@ class AutonomousRunner:
                     raise StateError("maximum agent turn count reached while the run is still active")
                 if state.get("session_id"):
                     prompt = resume_prompt
-                elif self._has_authoritative_handoff(current_state):
+                elif self._needs_bounded_continuation(state, current_state):
                     prompt = rollover_prompt
                 else:
                     prompt = contract

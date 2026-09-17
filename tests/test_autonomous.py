@@ -314,6 +314,8 @@ def test_rollover_prompt_is_bounded_and_does_not_reload_full_contract():
     assert "/workspace/tool/bin/crem-agent call --run run-1" in prompt
     assert "/workspace/work/tool-manifest.json" in prompt
     assert "inspect_run_state" in prompt and "get_current_handoff" in prompt
+    assert "If no\nhandoff is available" in prompt
+    assert "primary_parent_id" in prompt and "CONTEXT_THRESHOLD" in prompt
     assert len(prompt.encode("utf-8")) < 4_096
 
 
@@ -775,7 +777,7 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
     assert json.loads((workspace / "orchestrator.json").read_text())["turn_count"] == 2
 
 
-def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypatch):
+def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, monkeypatch):
     prefix, codex, client = _environment(tmp_path)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -787,14 +789,8 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
     }))
     states = iter([
         {**_active_state(), "active_provider_session": None,
-         "current_session_rollover": {
-             "completed_iteration": 1, "retired_session_id": retired,
-             "handoff_sha256": "a" * 64,
-         },
-         "current_handoff": {
-             "available": True, "completed_iteration": 1,
-             "handoff_sha256": "a" * 64,
-         }},
+         "last_retired_session": {"session_id": retired},
+         "current_handoff": {"available": False}},
         {**_active_state(), "stopped": True},
     ])
     calls = []

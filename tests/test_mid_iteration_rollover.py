@@ -148,6 +148,25 @@ def test_handoff_detection_uses_authoritative_summary():
     }) is True
 
 
+def test_bounded_continuation_is_used_after_retirement_without_handoff():
+    from crem_agent.autonomous import AutonomousRunner
+
+    assert AutonomousRunner._needs_bounded_continuation({}, {}) is False
+    assert AutonomousRunner._needs_bounded_continuation({}, {
+        "current_handoff": {"available": True},
+    }) is True
+    assert AutonomousRunner._needs_bounded_continuation({}, {
+        "current_handoff": {"available": False},
+        "last_retired_session": {"session_id": "retired-session"},
+    }) is True
+    assert AutonomousRunner._needs_bounded_continuation({
+        "last_retired_session_id": "retired-session",
+    }, {}) is True
+    assert AutonomousRunner._needs_bounded_continuation({}, {
+        "last_retired_session": {},
+    }) is False
+
+
 def test_progress_fingerprint_ignores_provider_session_rollover():
     from crem_agent.autonomous import AutonomousRunner
 
