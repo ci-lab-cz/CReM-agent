@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import logging
 import math
@@ -39,7 +40,7 @@ from .util import file_sha256, utcnow
 
 
 SANDBOX_ROOT = Path("/workspace")
-ISOLATION_POLICY_VERSION = 2
+ISOLATION_POLICY_VERSION = 3
 LOGGER = logging.getLogger(__name__)
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
@@ -448,23 +449,126 @@ def _prepare_provider_directory(path: Path) -> None:
     path.mkdir(mode=0o700, exist_ok=True)
 
 
-def prepare_provider_home(agent: str, destination: Path) -> None:
+def prepare_provider_home(agent: str, destination: Path, *,
+                          credential_source_home: Path | None = None) -> None:
+    if agent not in {"claude", "codex"}:
+        raise ConfigurationError("provider home requires Claude or Codex")
     if destination.parent.is_symlink() or not destination.parent.is_dir():
         raise ConfigurationError("provider-home parent must be a real directory")
-    _prepare_provider_directory(destination)
-    host_home = Path.home()
+    if destination.exists() or destination.is_symlink():
+        raise ConfigurationError("a new run requires a fresh provider home")
+    source_home = credential_source_home if credential_source_home is not None else Path.home()
+    state_directory = source_home / (".codex" if agent == "codex" else ".claude")
+    if credential_source_home is not None and (
+        source_home.is_symlink() or not source_home.is_dir()
+        or state_directory.is_symlink() or not state_directory.is_dir()
+    ):
+        raise ConfigurationError("preflight credential source must be a real provider directory")
+    destination.mkdir(mode=0o700)
     if agent == "codex":
         _prepare_provider_directory(destination / ".codex")
-        _copy_auth_file(host_home / ".codex" / "auth.json", destination / ".codex" / "auth.json")
+        _copy_auth_file(state_directory / "auth.json", destination / ".codex" / "auth.json")
         return
     _prepare_provider_directory(destination / ".claude")
     _copy_auth_file(
-        host_home / ".claude" / ".credentials.json",
+        state_directory / ".credentials.json",
         destination / ".claude" / ".credentials.json",
     )
-    root_state = host_home / ".claude.json"
-    if root_state.is_file():
-        _copy_auth_file(root_state, destination / ".claude.json")
+
+
+def _claim_sandbox(sandbox: Path, run_id: str, state_root: Path) -> None:
+    """Prevent a disposable workspace from being selected by another run root."""
+    if sandbox.is_symlink() or (sandbox / "runtime").is_symlink():
+        raise ConfigurationError("sandbox workspace and runtime must be real directories")
+    if sandbox.exists() and not sandbox.is_dir():
+        raise ConfigurationError("sandbox workspace must be a directory")
+    marker = sandbox / "runtime" / "owner.json"
+    expected = {"run_id": run_id, "state_root": str(state_root)}
+    if sandbox.exists() and any(sandbox.iterdir()):
+        try:
+            recorded = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ConfigurationError("existing sandbox has no valid run owner; choose a fresh workspace") from exc
+        if recorded != expected:
+            raise ConfigurationError("sandbox workspace belongs to another run")
+        return
+    sandbox.mkdir(mode=0o700, exist_ok=True)
+    (sandbox / "runtime").mkdir(mode=0o700)
+    with marker.open("x", encoding="utf-8") as stream:
+        json.dump(expected, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _reject_stale_scratch(sandbox: Path) -> None:
+    if sandbox.is_symlink() or (sandbox.exists() and (
+        not sandbox.is_dir() or any(sandbox.iterdir())
+    )):
+        raise ConfigurationError(
+            "stale scratch exists for a new run; preserve it and choose a fresh workspace"
+        )
+
+
+def _publish_scratch(staging: Path, sandbox: Path) -> None:
+    _reject_stale_scratch(sandbox)
+    try:
+        os.replace(staging, sandbox)
+    except OSError as exc:
+        raise ConfigurationError("could not publish isolated run scratch") from exc
+
+
+def _provider_home_manifest_path(run_dir: Path) -> Path:
+    return run_dir / "metadata" / "provider-home.json"
+
+
+def _record_provider_home(run_dir: Path, config: IsolatedRunConfig,
+                          home: Path, preflight: dict) -> None:
+    record = {
+        "run_id": config.run_id,
+        "provider": config.agent,
+        "model": config.model,
+        "provider_home_path": str(home),
+        "provider_home_created_fresh": True,
+        "provider_home_source": "fresh-with-private-auth-copy" if config.agent != "local" else "fresh",
+        "provider_home_reused_from_other_run": False,
+        "reusable_for_other_runs": False,
+        "auth_mode": "run-private-credential-copy" if config.agent != "local" else "none",
+        "sandbox_mode": "same-user-bubblewrap",
+        "provider_cli_version": preflight.get("provider_cli_version"),
+        "config_sha256": hashlib.sha256(json.dumps(
+            config.run_config.serializable(), sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest(),
+        "created_at": utcnow(),
+    }
+    path = _provider_home_manifest_path(run_dir)
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(record, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _verify_provider_home(run_dir: Path, config: IsolatedRunConfig) -> Path:
+    home = run_dir / "provider-home"
+    manifest = _provider_home_manifest_path(run_dir)
+    if manifest.is_symlink() or manifest.parent.is_symlink():
+        raise ConfigurationError("provider-home ownership metadata may not be a symlink")
+    try:
+        record = json.loads(manifest.read_text(encoding="utf-8"))
+        info = home.lstat()
+    except (OSError, ValueError) as exc:
+        raise ConfigurationError("run has no verified persistent provider home; use a fresh run ID") from exc
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        raise ConfigurationError("persistent provider home is not a private real directory")
+    if (not isinstance(record, dict) or record.get("run_id") != config.run_id
+            or record.get("provider") != config.agent or record.get("model") != config.model
+            or record.get("provider_home_path") != str(home)
+            or record.get("provider_home_created_fresh") is not True
+            or record.get("provider_home_reused_from_other_run") is not False
+            or record.get("reusable_for_other_runs") is not False
+            or record.get("sandbox_mode") != "same-user-bubblewrap"):
+        raise ConfigurationError("persistent provider home ownership does not match this run")
+    return home
 
 
 def _read_local_api_key(path: Path | None) -> str | None:
@@ -1476,7 +1580,7 @@ print(json.dumps({"ok": True, "result": result}, sort_keys=True))
                 raise ConfigurationError("local provider preflight metadata is malformed")
             return metadata
         provider_command = f"/workspace/tool/provider/{config.agent}"
-        _run_sandbox_preflight_command(
+        version = _run_sandbox_preflight_command(
             build_bwrap_command(*base, child=[provider_command, "--version"]),
             f"{config.agent}-runtime",
         )
@@ -1495,7 +1599,7 @@ print(json.dumps({"ok": True, "result": result}, sort_keys=True))
             f"{config.agent}-authentication",
         )
         validate_subscription_status(config.agent, auth.returncode, auth.stdout or "")
-        return {}
+        return {"provider_cli_version": (version.stdout or "").strip()[:200]}
     finally:
         if temporary.is_dir() and not temporary.is_symlink():
             _remove_private_directory(temporary)
@@ -1513,78 +1617,124 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         provider_runtime = discover_provider_runtime(config.agent, provider)
 
     workspace_root = _ensure_directory(config.workspace_root)
-    sandbox = _ensure_directory(workspace_root / f"crem-agent-{config.run_id}")
-    for name in (
-        "work", "state", "analysis-env", "provider-home", "runtime",
-    ):
-        _ensure_directory(sandbox / name)
-    _reset_private_directory(sandbox / "tmp")
-    _reset_private_directory(sandbox / "tool-bin")
-    _prepare_analysis_environment(sandbox / "analysis-env")
-    _write_client(sandbox / "tool-bin")
-    _write_runtime_identity(sandbox / "runtime")
-    provider_home = sandbox / "provider-home" / config.agent
-    if config.agent == "local":
-        _prepare_provider_directory(provider_home)
+    state_root = config.state_root.resolve(strict=False)
+    run_dir = state_root / config.run_id
+    if run_dir.is_symlink():
+        raise ConfigurationError("authoritative run directory may not be a symlink")
+    fresh_run = not run_dir.exists()
+    published_sandbox = workspace_root / f"crem-agent-{config.run_id}"
+    if fresh_run:
+        _reject_stale_scratch(published_sandbox)
+        sandbox = Path(tempfile.mkdtemp(
+            prefix=f".init-crem-agent-{config.run_id}-", dir=workspace_root,
+        ))
     else:
-        prepare_provider_home(config.agent, provider_home)
-    local_api_key = (
-        _read_local_api_key(config.local_api_key_file) if config.agent == "local" else None
-    )
-    local_preflight_metadata = {}
-    if config.agent == "local":
-        local_preflight_metadata = preflight_isolated_provider(
-            config, sandbox, provider_home, provider_runtime, bwrap,
-            local_api_key=local_api_key,
+        sandbox = published_sandbox
+    try:
+        _claim_sandbox(sandbox, config.run_id, state_root)
+        for name in (
+            "work", "state", "analysis-env", "provider-home", "runtime",
+        ):
+            _ensure_directory(sandbox / name)
+        _reset_private_directory(sandbox / "tmp")
+        _reset_private_directory(sandbox / "tool-bin")
+        _prepare_analysis_environment(sandbox / "analysis-env")
+        _write_client(sandbox / "tool-bin")
+        _write_runtime_identity(sandbox / "runtime")
+        provider_home = (sandbox / "provider-home" / config.agent if fresh_run
+                         else _verify_provider_home(run_dir, config))
+        if fresh_run:
+            if provider_home.is_symlink():
+                raise ConfigurationError("provider home may not be a symlink")
+            if config.agent == "local":
+                provider_home.mkdir(mode=0o700)
+            else:
+                prepare_provider_home(config.agent, provider_home)
+        local_api_key = (
+            _read_local_api_key(config.local_api_key_file) if config.agent == "local" else None
         )
-    else:
-        preflight_isolated_provider(
-            config, sandbox, provider_home, provider_runtime, bwrap,
-        )
-    _print_lifecycle(config.run_id, "preflight-complete")
-
-    state_root = _ensure_directory(config.state_root)
-    store = RunStore(
-        state_root, state_root / ".exports", administrator_input_uids={os.getuid()},
-        strict_external_inputs=False,
-        manage_permissions=False,
-    )
-    run_dir = store.run_dir(config.run_id, require_exists=False)
-    if run_dir.exists():
-        state_action = "resume"
-        _print_lifecycle(config.run_id, "resume-run")
-        _verify_requested_protein_h(run_dir, config.scientific_inputs)
-        active_site = _verify_active_site_policy(
-            run_dir, config.active_site_margin_angstrom
-        )
-        service = AgentService.resume(store.db_path(config.run_id), expected=config.run_config)
-        if service.metadata["agent_provider"] != config.agent or service.metadata["agent_model"] != config.model:
-            raise ConfigurationError("requested agent/model differs from the existing authoritative run")
-    else:
-        state_action = "initialize"
-        _print_lifecycle(config.run_id, "initialize-run")
+        local_preflight_metadata = {}
+        provider_preflight_metadata = {}
         if config.agent == "local":
-            provider_config = {
-                **config.run_config.agent_provider_config,
-                "structured_output_preflight": local_preflight_metadata[
-                    "structured_output_preflight"
-                ],
-            }
-            config = replace(
-                config,
-                run_config=replace(config.run_config, agent_provider_config=provider_config),
+            local_preflight_metadata = preflight_isolated_provider(
+                config, sandbox, provider_home, provider_runtime, bwrap,
+                local_api_key=local_api_key,
             )
-        store.initialize(
-            config.run_id, config.run_config, config.input_seeds,
-            additional_inputs=config.scientific_inputs or {},
-            isolation_mode="same-user-bubblewrap",
-            isolation_metadata=bwrap_provenance,
-            active_site_margin_angstrom=config.active_site_margin_angstrom,
+        else:
+            provider_preflight_metadata = preflight_isolated_provider(
+                config, sandbox, provider_home, provider_runtime, bwrap,
+            )
+    except BaseException:
+        if fresh_run:
+            _remove_private_directory(sandbox)
+        raise
+    try:
+        _print_lifecycle(config.run_id, "preflight-complete")
+        state_root = _ensure_directory(config.state_root)
+        store = RunStore(
+            state_root, state_root / ".exports", administrator_input_uids={os.getuid()},
+            strict_external_inputs=False,
+            manage_permissions=False,
         )
-        active_site = _verify_active_site_policy(
-            store.run_dir(config.run_id), config.active_site_margin_angstrom
-        )
-        service = AgentService(store.db_path(config.run_id))
+        run_dir = store.run_dir(config.run_id, require_exists=False)
+        if not fresh_run:
+            state_action = "resume"
+            _print_lifecycle(config.run_id, "resume-run")
+            _verify_requested_protein_h(run_dir, config.scientific_inputs)
+            active_site = _verify_active_site_policy(
+                run_dir, config.active_site_margin_angstrom
+            )
+            service = AgentService.resume(store.db_path(config.run_id), expected=config.run_config)
+            if service.metadata["agent_provider"] != config.agent or service.metadata["agent_model"] != config.model:
+                raise ConfigurationError("requested agent/model differs from the existing authoritative run")
+        else:
+            state_action = "initialize"
+            _print_lifecycle(config.run_id, "initialize-run")
+            if config.agent == "local":
+                provider_config = {
+                    **config.run_config.agent_provider_config,
+                    "structured_output_preflight": local_preflight_metadata[
+                        "structured_output_preflight"
+                    ],
+                }
+                config = replace(
+                    config,
+                    run_config=replace(config.run_config, agent_provider_config=provider_config),
+                )
+            final_home = run_dir / "provider-home"
+
+            def prepare_private_run(staging: Path) -> None:
+                staged_home = staging / "provider-home"
+                if config.agent == "local":
+                    staged_home.mkdir(mode=0o700)
+                else:
+                    prepare_provider_home(config.agent, staged_home,
+                                          credential_source_home=provider_home)
+                _record_provider_home(staging, config, final_home,
+                                      provider_preflight_metadata)
+
+            store.initialize(
+                config.run_id, config.run_config, config.input_seeds,
+                additional_inputs=config.scientific_inputs or {},
+                isolation_mode="same-user-bubblewrap",
+                isolation_metadata=bwrap_provenance,
+                active_site_margin_angstrom=config.active_site_margin_angstrom,
+                prepare_private_run=prepare_private_run,
+            )
+            # The published run already owns its provider home. Do not publish
+            # the disposable home used for subscription preflight.
+            _remove_private_directory(provider_home)
+            provider_home = _verify_provider_home(run_dir, config)
+            _publish_scratch(sandbox, published_sandbox)
+            sandbox = published_sandbox
+            active_site = _verify_active_site_policy(
+                store.run_dir(config.run_id), config.active_site_margin_angstrom
+            )
+            service = AgentService(store.db_path(config.run_id))
+    except BaseException:
+        if fresh_run and sandbox != published_sandbox:
+            _remove_private_directory(sandbox)
+        raise
     _verify_isolation_manifest(store.run_dir(config.run_id), bwrap_provenance)
     _verify_analysis_inputs(store.run_dir(config.run_id))
     run_dir = store.run_dir(config.run_id)

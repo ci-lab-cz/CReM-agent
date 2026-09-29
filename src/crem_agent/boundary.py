@@ -15,6 +15,7 @@ import tempfile
 import uuid
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from typing import Callable
 
 from .active_site import create_active_site_input
 from .config import RunConfig
@@ -285,7 +286,8 @@ class RunStore:
                    additional_inputs: dict[str, Path] | None = None, *,
                    isolation_mode: str = "unix-service",
                    isolation_metadata: dict | None = None,
-                   active_site_margin_angstrom: float | None = None) -> dict:
+                   active_site_margin_angstrom: float | None = None,
+                   prepare_private_run: Callable[[Path], None] | None = None) -> dict:
         """Trusted administrator entry point; it is deliberately not an RPC method."""
         run_id = validate_run_id(run_id)
         if isolation_mode not in {"unix-service", "same-user-bubblewrap"}:
@@ -411,6 +413,8 @@ class RunStore:
             _boundary_initialization_stage("after_boundary_metadata")
             _validate_initialized_run(owned.output_db)
             _assert_no_initialization_paths(staging)
+            if prepare_private_run is not None:
+                prepare_private_run(staging)
             _fsync_tree(staging)
             if final_dir.exists():
                 raise ConfigurationError(f"run appeared concurrently during initialization: {run_id}")

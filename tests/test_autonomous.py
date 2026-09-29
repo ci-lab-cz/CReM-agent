@@ -44,6 +44,7 @@ def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, mon
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "must-not-be-inherited")
     monkeypatch.setenv("ARBITRARY_PARENT_VALUE", "must-not-be-inherited")
     monkeypatch.setenv("CREM_AGENT_MANAGEMENT_TOKEN", "must-not-be-inherited")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/workspace/home/.claude")
     environment = _child_environment(prefix)
     assert "OPENAI_API_KEY" not in environment
     assert "ANTHROPIC_API_KEY" not in environment
@@ -52,6 +53,7 @@ def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, mon
     assert "CREM_AGENT_MANAGEMENT_TOKEN" not in environment
     assert environment["PATH"].split(":", 1)[0] == str(prefix / "bin")
     assert environment["CONDA_PREFIX"] == str(prefix)
+    assert environment["CLAUDE_CONFIG_DIR"] == "/workspace/home/.claude"
 
 
 def test_runner_capability_is_consumed_and_used_only_for_management_calls(

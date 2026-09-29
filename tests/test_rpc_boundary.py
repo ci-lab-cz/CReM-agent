@@ -117,13 +117,24 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
             info={"version": 2}, fragment_set=fragment_set
         ),
     )
-    result = store.initialize("abc123", RunConfig(
+    config = RunConfig(
         output_db=tmp_path / "agent-selected.db", crem_db=canonical,
         docking_config=docking, receptor=receptor,
-    ), additional_inputs={"protein_h.pdb": protein_h}, active_site_margin_angstrom=5.0)
+    )
+
+    def prepare_private_run(staging):
+        home = staging / "provider-home"
+        home.mkdir(mode=0o700)
+        (home / "owner").write_text("abc123")
+
+    result = store.initialize(
+        "abc123", config, additional_inputs={"protein_h.pdb": protein_h},
+        active_site_margin_angstrom=5.0, prepare_private_run=prepare_private_run,
+    )
     assert result["run_id"] == "abc123"
     run_dir = store.root / "abc123"
     assert store.db_path("abc123") == run_dir / "run.sqlite"
+    assert (run_dir / "provider-home" / "owner").read_text() == "abc123"
     boundary = json.loads((run_dir / "metadata" / "boundary.json").read_text())
     assert boundary["isolation_mode"] == "unix-service"
     assert boundary["isolation_metadata"] == {}
@@ -150,6 +161,13 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     assert dependency == str(executable.resolve())
     resumed = AgentService.resume(store.db_path("abc123"))
     assert resumed._real_docking_adapter().config_path == run_dir / "inputs" / "docking-config.yml"
+
+    def failed_private_run(_staging):
+        raise ConfigurationError("provider home preparation failed")
+
+    with pytest.raises(ConfigurationError, match="provider home preparation failed"):
+        store.initialize("abc124", config, prepare_private_run=failed_private_run)
+    assert not (store.root / "abc124").exists()
 
 
 def test_cli_requires_explicit_acknowledgement_for_same_user_database(capsys):

@@ -18,6 +18,7 @@ from crem_agent.errors import ConfigurationError, LocalProviderError, StateError
 from crem_agent.isolated import (
     IsolatedRunConfig,
     ProviderRuntime,
+    _claim_sandbox,
     _PathAliases,
     _create_service_socket_directory,
     _remove_private_directory,
@@ -25,6 +26,7 @@ from crem_agent.isolated import (
     _report_provider_usage,
     _report_diversity_feasibility,
     _report_service_progress,
+    _record_provider_home,
     _run_child,
     _terminate_process_group,
     _validate_claude_cli_capabilities,
@@ -33,6 +35,7 @@ from crem_agent.isolated import (
     _verify_analysis_inputs,
     _verify_active_site_policy,
     _verify_isolation_manifest,
+    _verify_provider_home,
     _verify_requested_protein_h,
     build_bwrap_command,
     preflight_bwrap,
@@ -451,20 +454,59 @@ def test_provider_home_copies_only_selected_provider_state(tmp_path, monkeypatch
     (host_home / ".codex" / "auth.json").write_text('{"token":"secret"}')
     (host_home / ".claude").mkdir()
     (host_home / ".claude" / ".credentials.json").write_text('{"token":"other"}')
+    (host_home / ".claude.json").write_text('{"projects":{"other-run":"history"}}')
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
 
     destination = tmp_path / "sandbox-home"
-    (destination / ".codex" / "sessions").mkdir(parents=True)
-    (destination / ".codex" / "sessions" / "resume.jsonl").write_text("session")
     prepare_provider_home("codex", destination)
 
     assert (destination / ".codex" / "auth.json").is_file()
     assert not (destination / ".claude").exists()
     assert not (destination / ".codex" / "config.toml").exists()
-    assert (destination / ".codex" / "sessions" / "resume.jsonl").read_text() == "session"
+    assert not (destination / ".codex" / "sessions").exists()
+    claude_home = tmp_path / "claude-home"
+    prepare_provider_home("claude", claude_home)
+    assert (claude_home / ".claude" / ".credentials.json").is_file()
+    assert not (claude_home / ".claude.json").exists()
+    assert not (claude_home / ".codex").exists()
 
 
-def test_provider_home_discards_agent_controlled_nested_symlinks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("agent, credential", [
+    ("codex", ".codex/auth.json"),
+    ("claude", ".claude/.credentials.json"),
+])
+def test_persistent_home_uses_refreshed_preflight_credential_only(
+        tmp_path, monkeypatch, agent, credential):
+    host_home = tmp_path / "host-home"
+    host_credential = host_home / credential
+    host_credential.parent.mkdir(parents=True)
+    host_credential.write_text('{"token":"old"}')
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+
+    preflight_home = tmp_path / "preflight-home"
+    prepare_provider_home(agent, preflight_home)
+
+    def successful_preflight():
+        (preflight_home / credential).write_text('{"token":"refreshed"}')
+        (preflight_home / "history.jsonl").write_text("prior context")
+        (preflight_home / ".cache").mkdir()
+        (preflight_home / ".cache" / "state").write_text("provider cache")
+
+    successful_preflight()
+    persistent_home = tmp_path / "persistent-home"
+    prepare_provider_home(agent, persistent_home,
+                          credential_source_home=preflight_home)
+
+    assert (persistent_home / credential).read_text() == '{"token":"refreshed"}'
+    assert host_credential.read_text() == '{"token":"old"}'
+    assert not (persistent_home / "history.jsonl").exists()
+    assert not (persistent_home / ".cache").exists()
+    assert sorted(path.name for path in persistent_home.iterdir()) == [
+        ".codex" if agent == "codex" else ".claude"
+    ]
+
+
+def test_provider_home_refuses_existing_state_instead_of_reusing_it(tmp_path, monkeypatch):
     host_home = tmp_path / "host-home"
     (host_home / ".codex").mkdir(parents=True)
     (host_home / ".codex" / "auth.json").write_text('{"token":"secret"}')
@@ -476,11 +518,62 @@ def test_provider_home_discards_agent_controlled_nested_symlinks(tmp_path, monke
     outside.mkdir()
     (destination / ".codex").symlink_to(outside, target_is_directory=True)
 
-    prepare_provider_home("codex", destination)
-
+    with pytest.raises(ConfigurationError, match="fresh provider home"):
+        prepare_provider_home("codex", destination)
     assert not (outside / "auth.json").exists()
-    assert not (destination / ".codex").is_symlink()
-    assert (destination / ".codex" / "auth.json").read_text() == '{"token":"secret"}'
+    assert (destination / ".codex").is_symlink()
+
+
+def test_provider_home_is_owned_by_one_persistent_run(tmp_path):
+    config_a = _isolated_config(tmp_path, agent="local")
+    config_b = replace(config_a, run_id="target-r1")
+    root = tmp_path / "persistent" / "service-runs"
+    homes = []
+    for config in (config_a, config_b):
+        run_dir = root / config.run_id
+        (run_dir / "metadata").mkdir(parents=True)
+        home = run_dir / "provider-home"
+        home.mkdir(mode=0o700)
+        _record_provider_home(run_dir, config, home, {})
+        assert _verify_provider_home(run_dir, config) == home
+        homes.append(home)
+    assert homes[0] != homes[1]
+    with pytest.raises(ConfigurationError, match="ownership"):
+        _verify_provider_home(root / config_a.run_id, config_b)
+    with pytest.raises(ConfigurationError, match="fresh provider home"):
+        prepare_provider_home("codex", homes[0])
+
+
+def test_disposable_workspace_rejects_another_state_root(tmp_path):
+    sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
+    sandbox.parent.mkdir()
+    first = tmp_path / "state-a"
+    _claim_sandbox(sandbox, "target-r0", first)
+    _claim_sandbox(sandbox, "target-r0", first)
+    with pytest.raises(ConfigurationError, match="another run"):
+        _claim_sandbox(sandbox, "target-r0", tmp_path / "state-b")
+    with pytest.raises(ConfigurationError, match="another run"):
+        _claim_sandbox(sandbox, "target-r1", first)
+    linked = tmp_path / "linked-sandbox"
+    linked.symlink_to(sandbox, target_is_directory=True)
+    with pytest.raises(ConfigurationError, match="real directories"):
+        _claim_sandbox(linked, "target-r0", first)
+
+
+def test_provider_home_rejects_linked_ownership_metadata(tmp_path):
+    config = _isolated_config(tmp_path, agent="local")
+    run_dir = tmp_path / "persistent" / config.run_id
+    metadata = run_dir / "metadata"
+    metadata.mkdir(parents=True)
+    home = run_dir / "provider-home"
+    home.mkdir(mode=0o700)
+    _record_provider_home(run_dir, config, home, {})
+    record = metadata / "provider-home.json"
+    copy = metadata / "record-copy.json"
+    record.rename(copy)
+    record.symlink_to(copy)
+    with pytest.raises(ConfigurationError, match="may not be a symlink"):
+        _verify_provider_home(run_dir, config)
 
 
 def test_bwrap_preflight_reports_disabled_user_namespaces(monkeypatch):
@@ -711,6 +804,97 @@ def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
         run_isolated(config)
     assert not config.workspace_root.exists()
     assert not config.state_root.exists()
+
+
+def test_new_run_rejects_stale_scratch_without_touching_it(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="local")
+    stale = config.workspace_root / f"crem-agent-{config.run_id}" / "work" / "analysis.txt"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("OLD_RUN")
+    executable = tmp_path / "bwrap"
+    executable.write_text("test")
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: executable)
+    monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda _path: {})
+
+    with pytest.raises(ConfigurationError, match="stale scratch exists for a new run"):
+        run_isolated(config)
+
+    assert stale.read_text() == "OLD_RUN"
+    assert not config.state_root.exists()
+
+
+def test_unpublished_scratch_retries_then_publishes_and_resumes(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="local")
+    executable = tmp_path / "bwrap"
+    executable.write_text("test")
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: executable)
+    monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda _path: {})
+    monkeypatch.setattr("crem_agent.isolated._prepare_analysis_environment", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._verify_active_site_policy", lambda *_args: {})
+    monkeypatch.setattr("crem_agent.isolated._verify_requested_protein_h", lambda *_args: None)
+
+    class Published(Exception):
+        pass
+
+    monkeypatch.setattr(
+        "crem_agent.isolated._verify_isolation_manifest",
+        lambda *_args: (_ for _ in ()).throw(Published()),
+    )
+
+    attempts = []
+
+    def fake_preflight(_config, sandbox, *_args, **_kwargs):
+        attempts.append(sandbox)
+        if len(attempts) == 1:
+            raise ConfigurationError("temporary preflight failure")
+        return {"structured_output_preflight": {}}
+
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider", fake_preflight)
+    published = config.workspace_root / f"crem-agent-{config.run_id}"
+
+    with pytest.raises(ConfigurationError, match="temporary preflight failure"):
+        run_isolated(config)
+    assert not published.exists()
+    assert not attempts[0].exists()
+    assert not config.state_root.exists()
+
+    def fake_initialize(store, run_id, _config, _seeds, **kwargs):
+        staging = store.root / ".test-initialization"
+        staging.mkdir(mode=0o700)
+        (staging / "metadata").mkdir(mode=0o700)
+        kwargs["prepare_private_run"](staging)
+        (staging / "run.sqlite").touch()
+        (staging / "run.sqlite").chmod(0o600)
+        os.replace(staging, store.run_dir(run_id, require_exists=False))
+
+    class FakeService:
+        metadata = {"agent_provider": "local", "agent_model": config.model}
+
+        def __init__(self, *_args):
+            pass
+
+        @classmethod
+        def resume(cls, *_args, **_kwargs):
+            return cls()
+
+    monkeypatch.setattr("crem_agent.isolated.RunStore.initialize", fake_initialize)
+    monkeypatch.setattr("crem_agent.isolated.AgentService", FakeService)
+
+    with pytest.raises(Published):
+        run_isolated(config)
+    assert published.is_dir()
+    assert not attempts[1].exists()
+    assert (config.state_root / config.run_id / "provider-home").is_dir()
+    assert not (published / "provider-home" / "local").exists()
+    analysis = published / "work" / "analysis.txt"
+    analysis.write_text("SAME_RUN")
+
+    with pytest.raises(Published):
+        run_isolated(config)
+    assert attempts[2] == published
+    assert analysis.read_text() == "SAME_RUN"
 
 
 @pytest.mark.parametrize("agent", ["codex", "local"])
@@ -1279,6 +1463,7 @@ def test_real_bwrap_keeps_exact_inputs_readonly_and_hides_parent(tmp_path):
         str(bwrap), "--die-with-parent", "--new-session", "--unshare-user",
         "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
+        "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
         "--dir", "/workspace", "--bind", str(work), "/workspace/work",
         "--ro-bind", str(source), "/workspace/input.dat", "--tmpfs", "/tmp",
         "--", "/bin/sh", "-c",
@@ -1289,6 +1474,90 @@ def test_real_bwrap_keeps_exact_inputs_readonly_and_hides_parent(tmp_path):
     assert completed.returncode == 0, completed.stderr
     assert (work / "copy").read_text().endswith("x\n")
     assert source.read_text() == "scientific input"
+
+
+@pytest.mark.bwrap_integration
+@pytest.mark.skipif(
+    os.environ.get("CREM_AGENT_RUN_BWRAP_TESTS") != "1",
+    reason="set CREM_AGENT_RUN_BWRAP_TESTS=1 on a Linux host with user namespaces",
+)
+def test_concurrent_provider_homes_cannot_see_sibling_canaries(tmp_path, monkeypatch):
+    import subprocess
+
+    bwrap = Path("/usr/bin/bwrap")
+    preflight_bwrap(bwrap)
+    inputs = tmp_path / "shared-inputs"
+    inputs.mkdir()
+    (inputs / "target.pdb").write_text("scientific input")
+    host_home = tmp_path / "host-home"
+    for provider, filename in ((".claude", ".credentials.json"),
+                               (".codex", "auth.json")):
+        directory = host_home / provider
+        directory.mkdir(parents=True)
+        (directory / filename).write_text('{"test":"credential"}')
+        (directory / "history").mkdir()
+        (directory / "history" / "old-run").write_text("OLD_RUN_SECRET")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+    commands = []
+    homes = []
+    for run_id, agent, canary in (("run-a", "claude", "RUN_A_SECRET_CANARY"),
+                                   ("run-b", "codex", "RUN_B_SECRET_CANARY")):
+        config = replace(_isolated_config(tmp_path, agent=agent), run_id=run_id)
+        sandbox = tmp_path / "scratch" / f"crem-agent-{run_id}"
+        for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime", "state", "service"):
+            (sandbox / name).mkdir(parents=True, exist_ok=True)
+        (sandbox / "runtime" / "passwd").write_text("agent:x:1:1::/workspace/home:/bin/sh\n")
+        (sandbox / "runtime" / "group").write_text("agent:x:1:\n")
+        snapshot = sandbox / "state" / "run.sqlite3"
+        snapshot.touch()
+        socket = sandbox / "service" / "agent.sock"
+        socket.touch()
+        home = tmp_path / "persistent" / "service-runs" / run_id / "provider-home"
+        home.parent.mkdir(parents=True)
+        prepare_provider_home(agent, home)
+        (home / "private_canary").write_text(canary)
+        homes.append(home)
+        script = """import os, pathlib, sys, time
+home = pathlib.Path(os.environ['HOME'])
+assert str(home) == '/workspace/home'
+assert (home / 'private_canary').read_text() == sys.argv[1]
+assert not pathlib.Path(sys.argv[2]).exists()
+assert not pathlib.Path(sys.argv[3]).exists()
+assert not pathlib.Path('/workspace/run-a').exists()
+assert not pathlib.Path('/workspace/run-b').exists()
+provider_state = home / ('.claude' if sys.argv[4] == 'claude' else '.codex')
+assert (provider_state / ('.credentials.json' if sys.argv[4] == 'claude' else 'auth.json')).is_file()
+assert not (provider_state / 'history').exists()
+assert not (home / ('.codex' if sys.argv[4] == 'claude' else '.claude')).exists()
+assert (pathlib.Path('/workspace/inputs') / 'target.pdb').read_text() == 'scientific input'
+try:
+    (pathlib.Path('/workspace/inputs') / 'target.pdb').write_text('changed')
+except OSError:
+    pass
+else:
+    raise AssertionError('shared input writable')
+(home / 'private_cache').write_text(sys.argv[1])
+pathlib.Path('/workspace/work/analysis.txt').write_text(sys.argv[1])
+time.sleep(0.3)
+print(sys.argv[1])
+"""
+        commands.append((config, sandbox, socket, snapshot, home, script, canary))
+    processes = []
+    for index, (config, sandbox, socket, snapshot, home, script, canary) in enumerate(commands):
+        command = build_bwrap_command(
+            config, sandbox, socket, snapshot, inputs, home, None, bwrap,
+            child=["/workspace/tool/env/bin/python", "-c", script,
+                   canary, str(homes[1 - index]), str(host_home), config.agent],
+        )
+        processes.append(subprocess.Popen(command, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True))
+    for process, (_, sandbox, _, _, home, _, canary) in zip(processes, commands):
+        stdout, stderr = process.communicate(timeout=30)
+        assert process.returncode == 0, stderr
+        assert stdout.strip() == canary
+        assert (home / "private_cache").read_text() == canary
+        assert (sandbox / "work" / "analysis.txt").read_text() == canary
+    assert (inputs / "target.pdb").read_text() == "scientific input"
 
 
 def test_sandbox_child_receives_the_trimmed_claude_tool_surface(tmp_path):

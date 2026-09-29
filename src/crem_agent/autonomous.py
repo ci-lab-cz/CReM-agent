@@ -38,6 +38,7 @@ from .util import canonical_json, sanitize_provider_event, utcnow
 _SAFE_ENV_NAMES = frozenset({
     "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "COLORTERM",
     "LANG", "LANGUAGE", "LC_ALL", "TMPDIR", "TMP", "TEMP", "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
     "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
     "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "VIRTUAL_ENV", "LD_LIBRARY_PATH",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
