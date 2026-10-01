@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import venv
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -36,7 +37,7 @@ from .local_provider import (LOCAL_API_KEY_ENV, LOCAL_PREFLIGHT_METADATA_ENV,
 from .rpc import call as rpc_call
 from .server import AgentRPCServer
 from .service import AgentService
-from .util import file_sha256, utcnow
+from .util import file_sha256, redact_secret_text, utcnow
 
 
 SANDBOX_ROOT = Path("/workspace")
@@ -1716,14 +1717,24 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
                 _record_provider_home(staging, config, final_home,
                                       provider_preflight_metadata)
 
-            store.initialize(
-                config.run_id, config.run_config, config.input_seeds,
-                additional_inputs=config.scientific_inputs or {},
-                isolation_mode="same-user-bubblewrap",
-                isolation_metadata=bwrap_provenance,
-                active_site_margin_angstrom=config.active_site_margin_angstrom,
-                prepare_private_run=prepare_private_run,
-            )
+            try:
+                store.initialize(
+                    config.run_id, config.run_config, config.input_seeds,
+                    additional_inputs=config.scientific_inputs or {},
+                    isolation_mode="same-user-bubblewrap",
+                    isolation_metadata=bwrap_provenance,
+                    active_site_margin_angstrom=config.active_site_margin_angstrom,
+                    prepare_private_run=prepare_private_run,
+                )
+            except sqlite3.Error as exc:
+                LOGGER.error(
+                    "SQLite failure during initialize-run run_id=%s run_db=%s crem_db=%s "
+                    "sqlite_errorcode=%s sqlite_errorname=%s\n%s",
+                    config.run_id, run_dir / "run.sqlite", config.run_config.crem_db,
+                    getattr(exc, "sqlite_errorcode", None), getattr(exc, "sqlite_errorname", None),
+                    redact_secret_text(traceback.format_exc()),
+                )
+                raise
             # The published run already owns its provider home. Do not publish
             # the disposable home used for subscription preflight.
             _remove_private_directory(provider_home)

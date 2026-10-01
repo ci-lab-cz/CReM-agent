@@ -935,6 +935,34 @@ def test_unpublished_scratch_retries_then_publishes_and_resumes(tmp_path, monkey
     assert analysis.read_text() == "SAME_RUN"
 
 
+def test_sqlite_initialization_failure_logs_redacted_traceback_without_masking_error(
+        tmp_path, monkeypatch, caplog):
+    config = _isolated_config(tmp_path, agent="local")
+    executable = tmp_path / "bwrap"
+    executable.write_text("test")
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: executable)
+    monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda _path: {})
+    monkeypatch.setattr("crem_agent.isolated._prepare_analysis_environment", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider",
+                        lambda *_args, **_kwargs: {"structured_output_preflight": {}})
+
+    def fail_initialization(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("locking protocol; management_token=synthetic-secret-123")
+
+    monkeypatch.setattr("crem_agent.isolated.RunStore.initialize", fail_initialization)
+    with caplog.at_level("ERROR"):
+        with pytest.raises(sqlite3.DatabaseError, match="locking protocol"):
+            run_isolated(config)
+
+    assert "SQLite failure during initialize-run" in caplog.text
+    assert f"run_db={config.state_root / config.run_id / 'run.sqlite'}" in caplog.text
+    assert f"crem_db={config.run_config.crem_db}" in caplog.text
+    assert "fail_initialization" in caplog.text
+    assert "synthetic-secret-123" not in caplog.text
+    assert not (config.state_root / config.run_id / "run.sqlite").exists()
+
+
 @pytest.mark.parametrize("agent", ["codex", "local"])
 def test_provider_sandbox_preflight_fails_before_creating_authoritative_state(
         tmp_path, monkeypatch, agent):

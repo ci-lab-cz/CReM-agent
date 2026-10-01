@@ -20,6 +20,9 @@ service outside Bubblewrap, and launch the provider. The provider preflight uses
 disposable placeholder inputs, snapshot, and socket resources with the same mount
 builder as the real launch. A failed preflight therefore cannot leave a new run behind.
 Service and socket cleanup runs even after interruption or an abnormal agent exit.
+If SQLite fails during `initialize-run` before a run directory is published, the
+runner writes a redacted traceback, SQLite error code/name, and both database paths
+to stderr; retain that job log for diagnosis.
 
 The namespace exposes these logical paths:
 
