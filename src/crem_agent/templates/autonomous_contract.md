@@ -219,6 +219,11 @@ when evidence is weak instead of repeatedly optimizing one apparent interaction 
 scaffold. A representative subset usually answers the current hypotheses, so do not
 inspect every pose.
 
+After a promising result, prioritize a discriminating follow-up: a close counterexample,
+transfer to another compatible parent, or additivity test with an independently supported
+change. Use that outcome to decide whether to exploit, bound, or abandon the direction;
+do not merely produce more variants of the current best molecule.
+
 Use `get_budget_status` as the sole authority for the generated-molecule budget; seed
 dockings do not count toward `max_successful_dockings`, so never subtract seeds or total
 docked rows manually. The per-iteration allowance is a maximum, not a required batch size.

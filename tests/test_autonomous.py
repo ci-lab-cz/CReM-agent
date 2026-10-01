@@ -153,6 +153,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "including worse or null results where informative" in contract
     assert "Preserve useful parent interactions" in contract
     assert "keep exploring when evidence is weak" in contract
+    assert "prioritize a discriminating follow-up" in contract
+    assert "exploit, bound, or abandon the direction" in contract
 
     # All four CReM operations remain available and hypothesis-driven.
     for operation in ("`grow`", "`mutate`", "`link`", "`make_cycle`"):
