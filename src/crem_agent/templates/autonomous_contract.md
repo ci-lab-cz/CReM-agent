@@ -180,7 +180,11 @@ increase molecular complexity.
 
 Create a small set of testable hypotheses owned by that iteration and an intended batch
 composition. Prefer candidates that distinguish hypotheses and give useful matched-parent
-comparisons; avoid near-duplicate batches unless deliberately measuring local SAR. Submit
+comparisons; avoid near-duplicate batches unless deliberately measuring local SAR.
+For each selected molecule, state its distinct experimental role in the rationale: for
+example, a direct hypothesis test, matched control, transfer to another compatible parent,
+additivity test, local SAR boundary, orthogonal scaffold probe, or another role you justify.
+A batch may mix roles; omit candidates whose distinct contribution cannot be stated. Submit
 the complete intended batch while the iteration is still generating, and only then call
 `dock_pending`. Never submit against a hypothesis from another iteration. Close every
 hypothesis tested with `SUPPORTED`, `REFUTED`, `INCONCLUSIVE`, or `ABANDONED` before
