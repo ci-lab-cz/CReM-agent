@@ -545,6 +545,34 @@ def test_unknown_or_invalid_run_id_returns_configuration_error(tmp_path, run_id)
         assert response["message"] == "unknown run ID: not-created"
 
 
+def test_isolated_service_rejects_sibling_run_before_loading_it(tmp_path):
+    class Store:
+        def db_path(self, _run_id):
+            raise AssertionError("sibling run must not be opened")
+
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", Store(), bound_run_id="run-a",
+        management_token="m" * 43,
+    )
+    for tool, params in (("inspect_run_state", {}), ("start_iteration", {})):
+        response = server.request_response({
+            "run_id": "run-b", "tool": tool, "params": params,
+            "session_token": "s" * 43,
+        })
+        assert response == {
+            "ok": False, "error": "ConfigurationError",
+            "message": "run ID is not available on this service socket",
+        }
+
+
+def test_private_agent_socket_keeps_its_parent_private(tmp_path):
+    store = RunStore(tmp_path / "runs")
+    for name in ("run-a", "run-b"):
+        server = AgentRPCServer(tmp_path / name / "agent.sock", store, socket_mode=0o600)
+        server._prepare_socket()
+        assert server.socket_path.parent.stat().st_mode & 0o777 == 0o700
+
+
 def test_removed_stereoisomer_api_is_not_exposed():
     assert "enumerate_stereoisomers" not in ALLOWED_TOOLS
     with pytest.raises(ConfigurationError, match="unknown or disallowed"):

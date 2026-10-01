@@ -90,7 +90,8 @@ class AgentRPCServer:
                  socket_mode: int = 0o660, socket_gid: int | None = None,
                  service_factory=None, after_dispatch=None, response_transform=None,
                  disabled_tools: set[str] | None = None, progress_callback=None,
-                 management_token: str | None = None):
+                 management_token: str | None = None,
+                 bound_run_id: str | None = None):
         self.socket_path = Path(socket_path)
         self.store = store
         self.allowed_uids = allowed_uids
@@ -107,6 +108,7 @@ class AgentRPCServer:
         ):
             raise ConfigurationError("service management capability is invalid")
         self.management_token = management_token
+        self.bound_run_id = validate_run_id(bound_run_id) if bound_run_id is not None else None
         self.disabled_tools = frozenset(disabled_tools or ())
         repository_root = Path(__file__).resolve().parents[2]
         source_root = repository_root if (repository_root / "src" / "crem_agent").is_dir() else Path(__file__).resolve().parent
@@ -125,7 +127,7 @@ class AgentRPCServer:
             raise ConfigurationError("socket parent must be a real service-owned directory")
         if parent_info.st_mode & 0o022:
             raise ConfigurationError("socket parent may not be writable by group/other")
-        os.chmod(self.socket_path.parent, 0o755)
+        os.chmod(self.socket_path.parent, 0o700 if self.socket_mode == 0o600 else 0o755)
         if self.socket_path.exists() or self.socket_path.is_symlink():
             info = self.socket_path.lstat()
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
@@ -173,6 +175,8 @@ class AgentRPCServer:
         if set(request) - {"run_id", "tool", "params", "management_token", "session_token"}:
             raise ConfigurationError("RPC request contains unknown top-level fields")
         run_id = validate_run_id(request.get("run_id"))
+        if self.bound_run_id is not None and run_id != self.bound_run_id:
+            raise ConfigurationError("run ID is not available on this service socket")
         tool = request.get("tool")
         params = request.get("params", {})
         if not isinstance(tool, str) or tool not in ALLOWED_TOOLS | BOUNDARY_TOOLS:

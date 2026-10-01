@@ -214,6 +214,7 @@ def _provider_package_mounts(root: Path, package_name: str) -> tuple[tuple[Path,
     node_modules = next((parent for parent in root.parents if parent.name == "node_modules"), None)
     if node_modules is None:
         raise ConfigurationError("recognized provider package is not installed below node_modules")
+    install_root = node_modules.resolve(strict=True)
     base_target = Path("/workspace/tool/provider-runtime/node_modules")
     main_target = base_target / Path(package_name)
     pending = [(root, main_target, package_name)]
@@ -222,6 +223,8 @@ def _provider_package_mounts(root: Path, package_name: str) -> tuple[tuple[Path,
         source, target, expected_name = pending.pop()
         target_text = target.as_posix()
         source = source.resolve(strict=True)
+        if not source.is_relative_to(install_root):
+            raise ConfigurationError("provider dependency resolves outside its installation root")
         previous = mounts.get(target_text)
         if previous is not None:
             if previous != source:
@@ -1064,7 +1067,7 @@ def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: s
                 progress_path=progress_path, provider=provider,
                 session_state=session_state,
             ),
-        management_token=management_token,
+        management_token=management_token, bound_run_id=run_id,
     )
     stopping = False
 
@@ -1250,7 +1253,7 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         "--ro-bind", str(sandbox / "tool-bin"), "/workspace/tool/bin",
         "--ro-bind", str(socket_path.parent), "/workspace/service",
         "--setenv", "HOME", "/workspace/home",
-        "--setenv", "PATH", "/workspace/analysis-env/bin:/workspace/tool/bin:/workspace/tool/provider:/usr/bin:/bin",
+        "--setenv", "PATH", "/workspace/tool/bin:/workspace/tool/provider:/usr/bin:/bin:/workspace/analysis-env/bin",
         "--setenv", "PYTHONPATH", "/workspace/tool/python",
         "--setenv", "PYTHONNOUSERSITE", "1",
         "--setenv", "TMPDIR", "/tmp",
@@ -1287,7 +1290,7 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             command.extend(("--setenv", name, value))
     if child is None:
         child = [
-            "/workspace/tool/env/bin/python", "-m", "crem_agent.cli", "run",
+            "/workspace/tool/bin/crem-agent", "run",
             "--run", config.run_id, "--socket", "/workspace/service/agent.sock",
             "--agent", config.agent, "--model", config.model,
             "--workspace", "/workspace/work", "--analysis-prefix", "/workspace/analysis-env",

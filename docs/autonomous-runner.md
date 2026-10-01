@@ -49,6 +49,10 @@ the user's normal home, a project/target parent directory, neighboring runs, hos
 Network is not isolated, because subscription clients and optional analysis package
 installation require it. This is a filesystem/provenance boundary, not network
 containment or hostile multi-tenant isolation.
+General outbound domain allowlisting is not part of this boundary. The internal
+molecular-design agent is untrusted and must remain inside the Bubblewrap/service
+boundary; an independent malicious process already running outside it with the
+same Unix-user privileges is outside this threat model.
 
 When supplied, `--protein-h PATH` archives the hydrogenated protein PDB at
 `/workspace/inputs/analysis/protein_h.pdb`. In isolated mode the typed

@@ -5,6 +5,8 @@ import os
 import signal
 import shutil
 import sqlite3
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,6 +190,25 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     assert "CREM_AGENT_PROTEIN_H_PATH" in command
     assert "CREM_AGENT_ACTIVE_SITE_PATH" in command
     assert "CREM_AGENT_MANAGEMENT_TOKEN" not in command
+    assert command[command.index("--") + 1:command.index("--") + 3] == [
+        "/workspace/tool/bin/crem-agent", "run",
+    ]
+    sandbox_path = command[command.index("PATH") + 1].split(":")
+    assert sandbox_path.index("/usr/bin") < sandbox_path.index("/workspace/analysis-env/bin")
+
+
+def test_safe_python_launch_ignores_writable_work_module(tmp_path):
+    work = tmp_path / "work"
+    trusted = tmp_path / "trusted"
+    work.mkdir()
+    trusted.mkdir()
+    (work / "sqlite3.py").write_text("raise RuntimeError('workspace import shadow')\n")
+    (trusted / "runner.py").write_text("import sqlite3; print(sqlite3.__file__)\n")
+    completed = subprocess.run(
+        [sys.executable, str(trusted / "runner.py")],
+        cwd=work, capture_output=True, text=True, check=True,
+    )
+    assert str(work / "sqlite3.py") not in completed.stdout
 
 
 def test_local_bwrap_uses_same_policy_without_provider_or_auth_mount(tmp_path):
@@ -608,6 +629,23 @@ def test_provider_runtime_discovery_preserves_recognized_package_layout(tmp_path
         platform.resolve(),
         "/workspace/tool/provider-runtime/node_modules/@openai/codex-linux-x64",
     ),)
+
+
+def test_provider_runtime_rejects_dependency_symlink_outside_installation(tmp_path):
+    package = tmp_path / "node_modules" / "@openai" / "codex"
+    executable = package / "bin" / "codex.js"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/usr/bin/env node\n")
+    (package / "package.json").write_text(json.dumps({
+        "name": "@openai/codex", "dependencies": {"untrusted": "1.0.0"},
+    }))
+    outside = tmp_path / "private-project"
+    outside.mkdir()
+    (outside / "package.json").write_text(json.dumps({"name": "untrusted"}))
+    (tmp_path / "node_modules" / "untrusted").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ConfigurationError, match="outside its installation root"):
+        discover_provider_runtime("codex", executable)
 
 
 def test_provider_runtime_discovery_rejects_unknown_wrapper(tmp_path):

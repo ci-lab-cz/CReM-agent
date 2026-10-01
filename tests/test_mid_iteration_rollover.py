@@ -1,5 +1,6 @@
 """Mid-iteration context rollover and terminal immutable-protocol drift."""
 import hashlib
+import io
 import json
 
 import pytest
@@ -744,7 +745,7 @@ def test_request_cap_counts_turns_even_when_usage_is_absent(tmp_path, monkeypatc
 
     class _Proc:
         stdin = type("S", (), {"write": lambda s, d: None, "close": lambda s: None})()
-        stdout = events.splitlines(keepends=True)
+        stdout = io.StringIO(events)
         def wait(self): return 0
     monkeypatch.setattr("crem_agent.autonomous.subprocess.Popen", lambda *a, **k: _Proc())
     _code, _sid, telemetry = runner._run_turn({"session_id": None, "model": "gpt-test"}, "p")

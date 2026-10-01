@@ -64,6 +64,7 @@ _MIN_LOCAL_COMMAND_RESULT_BYTES = 256
 _LOCAL_CONTEXT_BYTES_PER_TOKEN = 2
 _LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN = 1
 _LOCAL_CHAT_TEMPLATE_RESERVE_TOKENS = 64
+_MAX_PROVIDER_EVENT_CHARS = 24 * 1024 * 1024
 
 
 def _projected_context_tokens(peak_context_tokens: int, *payload_bytes: int,
@@ -505,7 +506,9 @@ def _child_environment(analysis_prefix: Path) -> dict[str, str]:
         if key in _SAFE_ENV_NAMES or key.startswith(_SAFE_ENV_PREFIXES)
     }
     existing_path = environment.get("PATH", os.defpath)
-    environment["PATH"] = os.pathsep.join((str(analysis_prefix / "bin"), existing_path))
+    environment["PATH"] = existing_path
+    if environment.get("CREM_AGENT_FILESYSTEM_ISOLATED") != "1":
+        environment["PATH"] = os.pathsep.join((str(analysis_prefix / "bin"), existing_path))
     environment["CONDA_PREFIX"] = str(analysis_prefix)
     environment["VIRTUAL_ENV"] = str(analysis_prefix)
     environment["PYTHONNOUSERSITE"] = "1"
@@ -1343,7 +1346,7 @@ class AutonomousRunner:
             process = subprocess.Popen(
                 command, cwd=self.workspace, env=turn_environment, text=True,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                bufsize=1,
+                bufsize=1, start_new_session=True,
             )
         except OSError as exc:
             raise ConfigurationError(f"failed to start {self.config.agent.title()} CLI") from exc
@@ -1359,7 +1362,9 @@ class AutonomousRunner:
             process.stdin.write(prompt)
             process.stdin.close()
             with self.event_log.open("a", encoding="utf-8") as log:
-                for line in process.stdout:
+                for line in iter(lambda: process.stdout.readline(_MAX_PROVIDER_EVENT_CHARS + 1), ""):
+                    if len(line) > _MAX_PROVIDER_EVENT_CHARS:
+                        raise StateError("provider emitted an oversized event line")
                     event_sequence += 1
                     try:
                         event = json.loads(line)
@@ -1424,12 +1429,24 @@ class AutonomousRunner:
                 "provider_requests": provider_requests,
             }
         except BaseException:
-            process.terminate()
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 process.wait(timeout=10)
+            else:
+                # The provider may exit before its spawned command processes.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             raise
 
     def _run_local_command(self, command: str, timeout: int,
