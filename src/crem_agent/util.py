@@ -214,9 +214,15 @@ _PROVIDER_SENSITIVE_TEXT = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(
-        r"(?i)(?<![A-Za-z0-9])(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
-        r"session[_-]?token|password|passwd|secret)(?:\s*[:=]\s*|\s+)([^\s,;'\"\)\]}]+)"
+        r"(?i)(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(authorization|api[_-]?key|"
+        r"(?:provider[_-]?)?(?:access|refresh)[_-]?token|"
+        r"(?:session|management|mutation)[_-]?(?:token|capability)|"
+        r"runner[_-]?management[_-]?capability|password|passwd|secret)"
+        r"(?:\s*[:=]\s*|\s+)([^\s,;'\"\)\]}]+)"
     ),
+)
+_COOKIE_HEADER = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(?:set-)?cookie\s*:\s*[^\r\n]+"
 )
 _PROVIDER_FILE_URL = re.compile(r"(?i)\bfile://[^\s\"'<>]+")
 _PROVIDER_HOST_PATH = re.compile(r"(?<![A-Za-z0-9:/])/(?!workspace(?:/|\b))[^\s\"'<>]+")
@@ -225,7 +231,34 @@ _PROVIDER_SENSITIVE_FIELDS = frozenset({
     "refresh_token", "refreshtoken", "password", "passwd", "private_key", "privatekey",
     "secret", "client_secret", "clientsecret", "api_token", "apitoken", "auth_token",
     "authtoken", "bearer_token", "bearertoken", "session_token", "sessiontoken",
+    "management_token", "managementtoken", "mutation_capability", "mutationcapability",
+    "runner_management_capability", "runnermanagementcapability",
+    "provider_access_token", "provideraccesstoken", "provider_refresh_token",
+    "providerrefreshtoken", "cookie", "set_cookie", "setcookie",
 })
+
+
+def redact_secret_text(value: str) -> str:
+    """Redact recognizable credentials in free text before logging or archiving."""
+    value = _COOKIE_HEADER.sub("Cookie: REDACTED", value)
+    for pattern in _PROVIDER_SENSITIVE_TEXT:
+        value = pattern.sub(r"\1=REDACTED" if pattern.groups == 2 else "REDACTED", value)
+    return value
+
+
+def redact_secret_value(value):
+    """Redact credential fields and text without changing scientific file/SMILES paths."""
+    if isinstance(value, dict):
+        return {
+            key: ("REDACTED" if re.sub(r"[^a-z0-9]", "", str(key).lower())
+                  in _PROVIDER_SENSITIVE_FIELDS else redact_secret_value(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_secret_value(item) for item in value]
+    if isinstance(value, str):
+        return redact_secret_text(value)
+    return value
 
 
 def _path_fingerprint(value: str) -> str:
@@ -306,11 +339,7 @@ def sanitize_provider_event(value):
     if isinstance(value, tuple):
         return [sanitize_provider_event(item) for item in value]
     if isinstance(value, str):
-        for pattern in _PROVIDER_SENSITIVE_TEXT:
-            if pattern.groups == 2:
-                value = pattern.sub(r"\1=REDACTED", value)
-            else:
-                value = pattern.sub("REDACTED", value)
+        value = redact_secret_text(value)
         value = _PROVIDER_FILE_URL.sub("[REDACTED_PATH]", value)
         return _PROVIDER_HOST_PATH.sub("[REDACTED_PATH]", value)
     return value

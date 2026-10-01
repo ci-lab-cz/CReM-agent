@@ -431,10 +431,16 @@ def test_codex_event_log_sanitizes_authentication_material():
     safe = _sanitize_event({
         "authorization": "Bearer abcdefghijklmnopqrstuvwxyz",
         "message": "accidentally printed sk-abcdefghijklmnopqrstuvwxyz",
+        "error_repr": repr(RuntimeError(
+            "failure\nmanagement_token=synthetic-management-123456"
+            "\nCookie: session=synthetic-cookie-123456"
+        )),
         "candidate_token": "scientific-token-is-not-an-auth-field",
     })
     assert safe["authorization"] == "REDACTED"
     assert "sk-" not in safe["message"]
+    assert "synthetic-management-123456" not in safe["error_repr"]
+    assert "synthetic-cookie-123456" not in safe["error_repr"]
     assert safe["candidate_token"] == "scientific-token-is-not-an-auth-field"
 
 

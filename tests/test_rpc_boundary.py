@@ -614,33 +614,59 @@ def test_boundary_parameter_schema_rejects_before_opening_run(tmp_path):
                          "params": {"path": "/tmp/escape"}})
 
 
-def test_unexpected_rpc_exception_is_logged_and_sanitized(tmp_path, monkeypatch, caplog):
+def test_unexpected_rpc_exception_is_logged_and_sanitized(tmp_path, monkeypatch, caplog, capsys):
     server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    secret = "synthetic-management-capability-123456"
 
     class PrivateFailure(Exception):
         pass
 
     def fail(_request):
-        raise PrivateFailure("secret internal detail")
+        raise PrivateFailure(f"management_token={secret}")
 
     monkeypatch.setattr(server, "dispatch", fail)
     with caplog.at_level("ERROR"):
         response = server.request_response({"run_id": "x", "tool": "summary", "params": {}})
     assert response == {"ok": False, "error": "InternalServiceError",
                         "message": "internal deterministic service error"}
-    assert "secret internal detail" not in response["message"]
+    assert secret not in json.dumps(response)
+    assert secret not in caplog.text
     assert "unhandled RPC failure" in caplog.text
+
+    def fail_with_tool_error(_request):
+        raise ConfigurationError("refresh_token=synthetic-refresh-123456")
+
+    monkeypatch.setattr(server, "dispatch", fail_with_tool_error)
+    response = server.request_response({"run_id": "x", "tool": "summary", "params": {}})
+    assert response["error"] == "ConfigurationError"
+    assert "synthetic-refresh-123456" not in json.dumps(response)
+    captured = capsys.readouterr()
+    assert secret not in captured.out + captured.err
+    assert "synthetic-refresh-123456" not in captured.out + captured.err
 
 
 def test_docking_backend_failure_is_persisted_with_private_diagnostics(
-    tmp_path, run_db, monkeypatch,
+    tmp_path, run_db, monkeypatch, capsys,
 ):
     store = _store_with_run(tmp_path, run_db)
     server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+    secrets = (
+        "provider_access_token=synthetic-access-123456",
+        "refresh_token=synthetic-refresh-123456",
+        "api_key=synthetic-api-123456",
+        "Authorization: Bearer synthetic-auth-123456",
+        "session_token=synthetic-session-123456",
+        "mutation_capability=synthetic-mutation-123456",
+        "management_token=synthetic-management-123456",
+        "Cookie: session=synthetic-cookie-123456",
+    )
 
     def fail(*_args, **_kwargs):
         try:
-            raise RuntimeError("precise protonation failure /private/model password=hunter2")
+            raise RuntimeError(
+                "precise protonation failure /private/model password=hunter2\n"
+                + "\n".join(secrets)
+            )
         except RuntimeError as cause:
             raise DockingBackendError(
                 "Docking backend failed during protonation selection.",
@@ -669,6 +695,11 @@ def test_docking_backend_failure_is_persisted_with_private_diagnostics(
     assert "precise protonation failure /private/model" in diagnostic
     assert "Traceback (most recent call last)" in diagnostic
     assert "hunter2" not in diagnostic
+    for secret in secrets:
+        assert secret.split("synthetic-", 1)[1] not in diagnostic
+        assert secret.split("synthetic-", 1)[1] not in json.dumps(response)
+    captured = capsys.readouterr()
+    assert "synthetic-" not in captured.out + captured.err
     assert "password=REDACTED" in diagnostic
     assert diagnostic_path.stat().st_mode & 0o777 == 0o600
 

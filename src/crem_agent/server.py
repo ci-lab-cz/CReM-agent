@@ -27,7 +27,7 @@ from .rpc import DEFAULT_SOCKET, encode_message, recv_message
 from .service import AgentService
 from .tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, dispatch_tool,
                        tool_mutates, validate_tool_params)
-from .util import source_tree_sha256, utcnow
+from .util import redact_secret_text, redact_secret_value, source_tree_sha256, utcnow
 
 
 BOUNDARY_TOOLS = frozenset({"import_artifact", "export_readonly_snapshot"})
@@ -40,17 +40,18 @@ BOUNDARY_PARAM_SCHEMAS = {
 }
 LOGGER = logging.getLogger(__name__)
 
-_DIAGNOSTIC_CREDENTIAL = re.compile(
-    r"(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|password|passwd|secret)"
-    r"(\s*[:=]\s*)([^\s,;'\")\]}]+)"
-)
 _DIAGNOSTIC_URL_USERINFO = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@")
 
 
 def _sanitize_backend_diagnostic(value: str) -> str:
     """Redact recognizable credentials without hiding scientific diagnostics."""
     value = _DIAGNOSTIC_URL_USERINFO.sub(r"\1REDACTED@", value)
-    return _DIAGNOSTIC_CREDENTIAL.sub(r"\1\2REDACTED", value)
+    return redact_secret_text(value)
+
+
+def _log_sanitized_exception(message: str) -> None:
+    LOGGER.error("%s\n%s", _sanitize_backend_diagnostic(message),
+                 _sanitize_backend_diagnostic(traceback.format_exc()))
 
 
 def _append_backend_error(path: Path, error: DockingBackendError) -> None:
@@ -65,7 +66,7 @@ def _append_backend_error(path: Path, error: DockingBackendError) -> None:
         f"incident_id={error.details['incident_id']} stage={error.details['stage']} "
         f"backend={error.backend or 'unknown'}\n"
         f"exception_type={type(cause).__name__}\n"
-        f"exception={cause!r}\n"
+        f"exception={cause}\n"
         "traceback:\n"
         f"{diagnostic.rstrip()}\n\n"
     )
@@ -240,9 +241,8 @@ class AgentRPCServer:
                             exc,
                         )
                     except OSError:
-                        LOGGER.exception(
-                            "backend diagnostic persistence failed incident_id=%s run_id=%r",
-                            exc.details["incident_id"], run_id,
+                        _log_sanitized_exception(
+                            f"backend diagnostic persistence failed incident_id={exc.details['incident_id']}"
                         )
                 self._notify_progress("failed", run_id, tool, params, service, exc)
                 raise
@@ -262,13 +262,13 @@ class AgentRPCServer:
         try:
             self.progress_callback(phase, run_id, tool, params, service, error)
         except Exception:
-            LOGGER.exception("progress reporting failed for tool=%r run_id=%r", tool, run_id)
+            _log_sanitized_exception("progress reporting failed")
 
     def _run_after_dispatch(self, run_id: str, tool: str, params: dict) -> dict[str, str] | None:
         try:
             self.after_dispatch(run_id, tool, params)
         except Exception:
-            LOGGER.exception("post-dispatch analysis snapshot refresh failed for tool=%r run_id=%r", tool, run_id)
+            _log_sanitized_exception("post-dispatch analysis snapshot refresh failed")
             return {
                 "code": "ANALYSIS_SNAPSHOT_STALE",
                 "message": "authoritative operation completed but the read-only analysis snapshot could not be refreshed",
@@ -294,17 +294,16 @@ class AgentRPCServer:
             if self.response_transform is not None:
                 message = self.response_transform(message)
             response = {"ok": False, "error": getattr(exc, "error_code", type(exc).__name__),
-                        "message": message}
+                        "message": redact_secret_text(message)}
             if hasattr(exc, "details"):
-                response["details"] = (
+                details = (
                     self.response_transform(exc.details)
                     if self.response_transform is not None else exc.details
                 )
+                response["details"] = redact_secret_value(details)
             return response
         except Exception:
-            tool = request.get("tool") if isinstance(request, dict) else None
-            run_id = request.get("run_id") if isinstance(request, dict) else None
-            LOGGER.exception("unhandled RPC failure for tool=%r run_id=%r", tool, run_id)
+            _log_sanitized_exception("unhandled RPC failure")
             return {
                 "ok": False,
                 "error": "InternalServiceError",
@@ -323,18 +322,19 @@ class AgentRPCServer:
                     response = owner.request_response(recv_message(self.request))
                 except AgentToolError as exc:
                     response = {"ok": False, "error": getattr(exc, "error_code", type(exc).__name__),
-                                "message": str(exc)}
+                                "message": redact_secret_text(str(exc))}
                     if hasattr(exc, "details"):
-                        response["details"] = exc.details
+                        response["details"] = redact_secret_value(exc.details)
                 except Exception:
-                    LOGGER.exception("unhandled RPC boundary failure")
+                    _log_sanitized_exception("unhandled RPC boundary failure")
                     response = {"ok": False, "error": "InternalServiceError",
                                 "message": "internal deterministic service error"}
                 try:
                     try:
                         encoded = encode_message(response)
                     except AgentToolError as exc:
-                        encoded = encode_message({"ok": False, "error": type(exc).__name__, "message": str(exc)})
+                        encoded = encode_message({"ok": False, "error": type(exc).__name__,
+                                                  "message": redact_secret_text(str(exc))})
                     self.request.sendall(encoded)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
