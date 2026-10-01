@@ -151,6 +151,10 @@ def test_run_owned_path_resolution_rejects_escape_and_symlink(tmp_path):
     (root / "inputs" / "escape").symlink_to(outside)
     with pytest.raises(ConfigurationError, match="escapes"):
         resolve_run_path(root, "inputs/escape")
+    (root / "nested").symlink_to(root / "inputs", target_is_directory=True)
+    assert resolve_run_path(root, "nested/receptor") == target
+    with pytest.raises(ConfigurationError, match="escapes"):
+        resolve_run_path(root, "nested/escape")
 
 
 def test_active_initialization_lock_blocks_and_stale_lock_is_reused(tmp_path, monkeypatch):
