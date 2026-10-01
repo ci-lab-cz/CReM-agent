@@ -79,9 +79,10 @@ root:`crem-agent-svc` mode `0440`); this is checked using the production
 the receptor, docking YAML, protein,
 protein-setup file, local docking script, and optional seed file before calling
 the existing deterministic initializer. The large CReM DB and protonation SIF
-remain immutable canonical inputs. The CReM DB is identified by path, device,
-inode, size, nanosecond modification/change times, schema version, and selected
-fragment set rather than a full-file SHA-256. Bare docking commands are resolved
+remain immutable canonical inputs. The CReM DB records path, device, inode, size,
+nanosecond modification/change times, schema version, and selected fragment set
+rather than a full-file SHA-256. On resume, the device number may differ across
+cluster nodes; the other identity fields must match. Bare docking commands are resolved
 through the service administrator's `PATH`; initialization fails if resolution fails.
 The resolved absolute executable path, SHA-256, and bounded `--version` output
 are stored as dependency provenance. External executables/SIF files must be

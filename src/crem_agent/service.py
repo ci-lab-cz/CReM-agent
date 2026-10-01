@@ -76,6 +76,17 @@ _HANDOFF_SENSITIVE_KEY = re.compile(
 
 _TOP_N_BUDGET_WARNING = "TOP_N_EXCEEDS_DOCKING_BUDGET"
 _MIN_SCAFFOLDS_BUDGET_WARNING = "MIN_TOP_SCAFFOLDS_EXCEEDS_DOCKING_BUDGET"
+_CREM_DB_IDENTITY_FIELDS = frozenset({
+    "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
+})
+
+
+def _crem_db_identity_matches(current: dict[str, int], recorded: Any) -> bool:
+    """Ignore only the mount-specific device number of an external CReM DB."""
+    return (isinstance(recorded, dict)
+            and current.keys() == recorded.keys() == _CREM_DB_IDENTITY_FIELDS
+            and all(current[key] == recorded[key]
+                    for key in _CREM_DB_IDENTITY_FIELDS - {"st_dev"}))
 
 
 def _handoff_text(value: str) -> str:
@@ -723,7 +734,10 @@ class AgentService:
                     mismatches[key] = (actual, expected_value)
             if mismatches:
                 raise ConfigurationError(f"restart configuration mismatch: {mismatches}")
-            if file_identity(expected.crem_db) != json.loads(service.metadata["crem_db_identity_json"]):
+            if not _crem_db_identity_matches(
+                file_identity(expected.crem_db),
+                json.loads(service.metadata["crem_db_identity_json"]),
+            ):
                 raise ConfigurationError("CReM DB filesystem identity differs from the initialized run")
             if canonical_json(_protonation_config(expected.protonation)) != service.metadata["protonation_config"]:
                 raise ConfigurationError("protonation program/container or container hash differs from the initialized run")
@@ -753,7 +767,7 @@ class AgentService:
             recorded_identity = json.loads(self.metadata["crem_db_identity_json"])
         except (TypeError, json.JSONDecodeError) as exc:
             raise ConfigurationError("stored CReM DB filesystem identity is invalid") from exc
-        if current_identity != recorded_identity:
+        if not _crem_db_identity_matches(current_identity, recorded_identity):
             raise self._protocol_drift(
                 "CReM DB filesystem identity differs from the initialized run",
                 component="crem_db")
