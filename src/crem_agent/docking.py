@@ -102,6 +102,7 @@ class EasyDockAdapter:
         self.config_path = Path(config_path)
         self.protonation = protonation
         self.pH = pH
+        self.selected_allocation: CPUAllocation | None = None
         if not self.config_path.is_file():
             raise ConfigurationError(f"docking config not found: {self.config_path}")
 
@@ -205,6 +206,7 @@ class EasyDockAdapter:
         )
 
     def dock(self, db_path: Path, mol_ids: list[str], allocation: CPUAllocation):
+        self.selected_allocation = None
         eadb, run_dock, dock_module = self._imports(self.backend)
         placeholders = ",".join("?" for _ in mol_ids)
         with connect(db_path) as conn:
@@ -233,6 +235,15 @@ class EasyDockAdapter:
         with _docking_backend_stage("molecule-selection", self.backend):
             with connect(db_path) as conn:
                 mols = list(eadb.select_mols_to_dock(conn, add_sql=add_sql))
+        # Match CReM-opt: divide CPUs by the structures actually sent to docking,
+        # after protonation may have removed or expanded the pending input set.
+        selected = allocate_docking_cpus(allocation.ncpu_total, len(mols), self.backend)
+        # Keep the existing requested-molecule count in the reported allocation.
+        allocation = CPUAllocation(
+            allocation.n_molecules_to_dock, allocation.ncpu_total,
+            selected.ncpu_per_complex, selected.dock_in_parallel,
+        )
+        self.selected_allocation = allocation
         config = self.config_path.read_text()
         try:
             import yaml
@@ -377,8 +388,14 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
             else:
                 successes += 1
     finally:
+        if isinstance(adapter, EasyDockAdapter) and adapter.selected_allocation is not None:
+            allocation = adapter.selected_allocation
         if iteration != 0:
             with connect(repo.path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE agent_iterations SET ncpu_per_complex=?,dock_in_parallel=? WHERE iteration_id=?",
+                    (allocation.ncpu_per_complex, allocation.dock_in_parallel, iteration),
+                )
                 repo._reconcile_iteration_docking_counts(conn, iteration)
     return {"allocation": allocation.__dict__, "successful": successes, "failed": failures, "pending_transient": transient}
