@@ -221,11 +221,14 @@ inspect every pose.
 
 Use `get_budget_status` as the sole authority for the generated-molecule budget; seed
 dockings do not count toward `max_successful_dockings`, so never subtract seeds or total
-docked rows manually. The per-iteration allowance is a maximum, but normally fill it. If
-generation failures leave an iteration short, continue with other compatible rows, sites,
-operations, radii, and parents; finish short only when a recorded scientific decision
-justifies observing the partial batch, never for speed, context pressure, or "time
-constraints".
+docked rows manually. The per-iteration allowance is a maximum, not a required batch size.
+Dock fewer molecules, for example, if only a smaller set has a credible scientific
+rationale or when its results are needed to guide further candidate design. Do not add
+weakly justified candidates merely to fill the allowance. If generation failures leave an
+otherwise justified batch short, continue with other compatible rows, sites, operations,
+radii, and parents when they can provide useful evidence. Finish short only when a
+recorded scientific decision supports observing the partial batch, never for speed,
+context pressure, or "time constraints".
 
 ## Interpreting results
 
