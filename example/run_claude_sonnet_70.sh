@@ -16,6 +16,7 @@ STATE_ROOT="${STATE_ROOT:-$OUTPUT_ROOT/state}"
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-$OUTPUT_ROOT/workspace}"
 RUN_ID="${RUN_ID:-lta4h-claude-sonnet-70}"
 MODEL="${MODEL:-sonnet}"
+NO_SESSION_ROLLOVER="${NO_SESSION_ROLLOVER:-0}"
 
 CREM_DB="${CREM_DB:-$REPO_ROOT/v2.db}"
 DOCKING_CONFIG="${DOCKING_CONFIG:-$TARGET_ROOT/config_qvina.yml}"
@@ -39,6 +40,8 @@ require_file "$RECEPTOR"
 require_file "$PROTEIN_H"
 require_file "$GRID"
 [[ -x "$BWRAP" ]] || die "Bubblewrap is not executable: $BWRAP"
+[[ "$NO_SESSION_ROLLOVER" == 0 || "$NO_SESSION_ROLLOVER" == 1 ]] || \
+  die "NO_SESSION_ROLLOVER must be 0 or 1"
 
 if [[ -n "${CREM_AGENT_BIN:-}" ]]; then
   [[ -x "$CREM_AGENT_BIN" ]] || die "CREM_AGENT_BIN is not executable: $CREM_AGENT_BIN"
@@ -61,6 +64,12 @@ echo "Starting isolated Claude Sonnet test: run=$RUN_ID budget=70 seeds=10 batch
 echo "Persistent state: $STATE_ROOT/$RUN_ID"
 echo "Disposable workspace: $WORKSPACE_ROOT"
 
+if [[ "$NO_SESSION_ROLLOVER" == 1 ]]; then
+  ROLLOVER_ARGS=(--no-session-rollover --rollover-context-size 0 --rollover-provider-requests 0)
+else
+  ROLLOVER_ARGS=(--session-rollover-every 1)
+fi
+
 exec "${CREM_AGENT_CMD[@]}" isolated-run \
   --run "$RUN_ID" \
   --workspace-root "$WORKSPACE_ROOT" \
@@ -78,4 +87,4 @@ exec "${CREM_AGENT_CMD[@]}" isolated-run \
   --n-seeds 10 \
   --max-successful-dockings 70 \
   --max-dock-batch 10 \
-  --session-rollover-every 1
+  "${ROLLOVER_ARGS[@]}"

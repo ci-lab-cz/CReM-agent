@@ -122,6 +122,13 @@ subscription file(s) into the selected provider's private sandbox home. It never
 both provider directories or the full host home. Provider session/cache state persists
 there so Codex or Claude can resume its local conversation. Credential replacement uses
 verified directory descriptors and never follows agent-created destination symlinks.
+On resume, authentication is tested using a disposable copy of the run-private credential.
+For Claude this includes one minimal tool-free generation, because `auth status` alone
+may not exercise an expired token's refresh path; this adds a small subscription request
+at launch. Its disposable provider home is removed, so no probe session is retained.
+Only if authentication fails does the launcher test a disposable copy of the current host credential;
+it replaces the run-private credential only after that copy authenticates. A failed
+fallback leaves the persistent run-private credential untouched.
 The model process can necessarily read credentials required by its own client. No API
 credential is persisted in authoritative metadata, generated contracts, or event logs.
 
@@ -254,7 +261,9 @@ but before updating disposable `orchestrator.json` cannot accidentally resume th
 session. The new session receives a short instruction to read the contract, inspect the
 run, retrieve the current handoff, and verify its hash. Use
 `--session-rollover-every N` for a wider boundary or `--no-session-rollover` to disable
-rollover. No rollover is created once the successful-docking budget is exhausted.
+completed-iteration rollover. To disable the separate mid-iteration triggers too, set
+`--rollover-context-size 0 --rollover-provider-requests 0`. No rollover is created once
+the successful-docking budget is exhausted.
 
 ### Mid-iteration rollover
 

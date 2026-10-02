@@ -89,6 +89,18 @@ outside the namespace and are reachable only through typed socket calls.
 See [autonomous runner](docs/autonomous-runner.md) for the mount policy, rollover, history
 retrieval, and log locations.
 
+To keep one provider session for a short run, choose this when creating the run instead
+of setting an artificially large rollover interval:
+
+```text
+--no-session-rollover --rollover-context-size 0 --rollover-provider-requests 0
+```
+
+The first flag disables completed-iteration rollover; the other two disable the
+mid-iteration context/request triggers. The completed-iteration policy is immutable on
+resume. A provider's own context limit still applies, so a long run may not fit in one
+session.
+
 ### Local LLM through an OpenAI-compatible endpoint
 
 Start a compatible server separately. CPU threads, NUMA placement, GPU layers, model
