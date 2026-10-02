@@ -21,6 +21,8 @@ from crem_agent.isolated import (
     IsolatedRunConfig,
     ProviderRuntime,
     _claim_sandbox,
+    _preflight_resumed_provider,
+    _SubscriptionPreflightError,
     _PathAliases,
     _create_service_socket_directory,
     _remove_private_directory,
@@ -527,6 +529,131 @@ def test_persistent_home_uses_refreshed_preflight_credential_only(
     ]
 
 
+@pytest.mark.parametrize("agent,credential", [
+    ("claude", ".claude/.credentials.json"),
+    ("codex", ".codex/auth.json"),
+])
+def test_resume_recovers_only_from_validated_host_credential(
+        tmp_path, monkeypatch, agent, credential):
+    config = _isolated_config(tmp_path, agent=agent)
+    host_home = tmp_path / "host-home"
+    source = host_home / credential
+    source.parent.mkdir(parents=True)
+    source.write_text('{"token":"host-new"}')
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    provider_home = tmp_path / "run" / "provider-home"
+    provider_home.parent.mkdir()
+    prepare_provider_home(agent, provider_home)
+    private_credential = provider_home / credential
+    private_credential.write_text('{"token":"private-old"}')
+    private_history = provider_home / "history.jsonl"
+    private_history.write_text("run-private history")
+    observed = []
+
+    def fake_preflight(_config, _sandbox, candidate, *_args):
+        value = (candidate / credential).read_text()
+        observed.append(value)
+        if "private-old" in value:
+            raise _SubscriptionPreflightError("expired")
+        (candidate / credential).write_text('{"token":"host-refreshed"}')
+        (candidate / "unrelated-cache").write_text("not persistent")
+        return {"provider_cli_version": "test"}
+
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider", fake_preflight)
+    result = _preflight_resumed_provider(config, sandbox, provider_home, None, Path("/usr/bin/bwrap"))
+    assert result == {"provider_cli_version": "test"}
+    assert observed == ['{"token":"private-old"}', '{"token":"host-new"}']
+    assert private_credential.read_text() == '{"token":"host-refreshed"}'
+    assert private_credential.stat().st_mode & 0o777 == 0o600
+    assert source.read_text() == '{"token":"host-new"}'
+    assert private_history.read_text() == "run-private history"
+    assert not (provider_home / "unrelated-cache").exists()
+    assert not list(sandbox.glob(".credential-recovery-*"))
+
+
+def test_failed_resume_credential_recovery_keeps_private_home(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="claude")
+    host_home = tmp_path / "host-home"
+    source = host_home / ".claude" / ".credentials.json"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"token":"host-old"}')
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    provider_home = tmp_path / "run" / "provider-home"
+    provider_home.parent.mkdir()
+    prepare_provider_home("claude", provider_home)
+    private_credential = provider_home / ".claude" / ".credentials.json"
+    private_credential.write_text('{"token":"private-old"}')
+    monkeypatch.setattr(
+        "crem_agent.isolated.preflight_isolated_provider",
+        lambda *_args: (_ for _ in ()).throw(_SubscriptionPreflightError("expired")),
+    )
+    with pytest.raises(ConfigurationError, match="neither the run-private nor the host"):
+        _preflight_resumed_provider(config, sandbox, provider_home, None, Path("/usr/bin/bwrap"))
+    assert private_credential.read_text() == '{"token":"private-old"}'
+    assert not list(sandbox.glob(".credential-recovery-*"))
+
+
+def test_resume_prefers_valid_run_private_credential(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="claude")
+    host_home = tmp_path / "host-home"
+    source = host_home / ".claude" / ".credentials.json"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"token":"host-stale"}')
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    provider_home = tmp_path / "run" / "provider-home"
+    provider_home.parent.mkdir()
+    prepare_provider_home("claude", provider_home)
+    private_credential = provider_home / ".claude" / ".credentials.json"
+    private_credential.write_text('{"token":"private-current"}')
+
+    def fake_preflight(_config, _sandbox, candidate, *_args):
+        assert (candidate / ".claude" / ".credentials.json").read_text() == (
+            '{"token":"private-current"}'
+        )
+        (candidate / ".claude" / ".credentials.json").write_text(
+            '{"token":"private-refreshed"}'
+        )
+        return {"provider_cli_version": "test"}
+
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider", fake_preflight)
+    _preflight_resumed_provider(config, sandbox, provider_home, None, Path("/usr/bin/bwrap"))
+    assert private_credential.read_text() == '{"token":"private-refreshed"}'
+    assert source.read_text() == '{"token":"host-stale"}'
+
+
+def test_resume_does_not_fallback_for_non_auth_preflight_error(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="claude")
+    host_home = tmp_path / "host-home"
+    source = host_home / ".claude" / ".credentials.json"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"token":"host-new"}')
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    provider_home = tmp_path / "run" / "provider-home"
+    provider_home.parent.mkdir()
+    prepare_provider_home("claude", provider_home)
+    private_credential = provider_home / ".claude" / ".credentials.json"
+    private_credential.write_text('{"token":"private-old"}')
+    calls = []
+
+    def fail_preflight(_config, _sandbox, candidate, *_args):
+        calls.append(candidate)
+        raise ConfigurationError("provider runtime failure")
+
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider", fail_preflight)
+    with pytest.raises(ConfigurationError, match="provider runtime failure"):
+        _preflight_resumed_provider(config, sandbox, provider_home, None, Path("/usr/bin/bwrap"))
+    assert len(calls) == 1
+    assert private_credential.read_text() == '{"token":"private-old"}'
+
+
 def test_provider_home_refuses_existing_state_instead_of_reusing_it(tmp_path, monkeypatch):
     host_home = tmp_path / "host-home"
     (host_home / ".codex").mkdir(parents=True)
@@ -712,6 +839,8 @@ def test_claude_preflight_checks_required_cli_options(tmp_path, monkeypatch):
                 "loggedIn": True, "authMethod": "claude.ai",
                 "apiProvider": "firstParty", "subscriptionType": "pro",
             })
+        elif "--print" in command:
+            output = json.dumps({"type": "result", "is_error": False, "result": "OK"})
         else:
             output = ""
         return SimpleNamespace(returncode=0, stdout=output)
@@ -720,6 +849,76 @@ def test_claude_preflight_checks_required_cli_options(tmp_path, monkeypatch):
     preflight_isolated_provider(
         config, sandbox, provider_home, runtime, Path("/usr/bin/bwrap")
     )
+
+
+def test_provider_authentication_failure_is_distinct_from_runtime_failure(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="claude")
+    sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
+    for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    provider_home = sandbox / "provider-home" / "claude"
+    provider_home.mkdir(parents=True)
+    runtime = ProviderRuntime(
+        tmp_path / "claude", "/workspace/tool/provider/claude",
+        "/workspace/tool/provider/claude", "native-executable",
+    )
+    monkeypatch.setattr(
+        "crem_agent.isolated.build_bwrap_command",
+        lambda *_args, child=None, **_kwargs: child or ["production"],
+    )
+
+    def fake_run(command, **_kwargs):
+        if "--help" in command:
+            return SimpleNamespace(returncode=0, stdout="--disable-slash-commands\n--tools")
+        if "status" in command:
+            return SimpleNamespace(returncode=1, stdout="expired")
+        return SimpleNamespace(returncode=0, stdout="test version")
+
+    monkeypatch.setattr("crem_agent.isolated.subprocess.run", fake_run)
+    with pytest.raises(_SubscriptionPreflightError, match="subscription authentication"):
+        preflight_isolated_provider(config, sandbox, provider_home, runtime, Path("/usr/bin/bwrap"))
+
+
+@pytest.mark.parametrize("generation_error,expected_error", [
+    ("Failed to authenticate: OAuth session expired", _SubscriptionPreflightError),
+    ("Usage limit reached", ConfigurationError),
+])
+def test_claude_generation_probe_distinguishes_auth_from_other_failures(
+        tmp_path, monkeypatch, generation_error, expected_error):
+    config = _isolated_config(tmp_path, agent="claude")
+    sandbox = tmp_path / "sandbox"
+    for name in ("work", "tmp", "analysis-env", "tool-bin", "runtime"):
+        (sandbox / name).mkdir(parents=True, exist_ok=True)
+    provider_home = sandbox / "provider-home" / "claude"
+    provider_home.mkdir(parents=True)
+    runtime = ProviderRuntime(
+        tmp_path / "claude", "/workspace/tool/provider/claude",
+        "/workspace/tool/provider/claude", "native-executable",
+    )
+    monkeypatch.setattr(
+        "crem_agent.isolated.build_bwrap_command",
+        lambda *_args, child=None, **_kwargs: child or ["production"],
+    )
+
+    def fake_run(command, **_kwargs):
+        if "--help" in command:
+            output = "--disable-slash-commands\n--tools"
+        elif "status" in command:
+            output = json.dumps({
+                "loggedIn": True, "authMethod": "claude.ai",
+                "apiProvider": "firstParty", "subscriptionType": "pro",
+            })
+        elif "--print" in command:
+            assert command[command.index("--tools") + 1] == ""
+            output = json.dumps({"type": "result", "is_error": True,
+                                 "result": generation_error})
+        else:
+            output = "test version"
+        return SimpleNamespace(returncode=0, stdout=output)
+
+    monkeypatch.setattr("crem_agent.isolated.subprocess.run", fake_run)
+    with pytest.raises(expected_error):
+        preflight_isolated_provider(config, sandbox, provider_home, runtime, Path("/usr/bin/bwrap"))
 
 
 def test_claude_capability_preflight_fails_closed_on_older_cli():

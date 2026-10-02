@@ -43,6 +43,12 @@ from .util import file_sha256, redact_secret_text, utcnow
 SANDBOX_ROOT = Path("/workspace")
 ISOLATION_POLICY_VERSION = 3
 LOGGER = logging.getLogger(__name__)
+
+
+class _SubscriptionPreflightError(ConfigurationError):
+    """A provider ran, but its selected subscription credential was not accepted."""
+
+
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
@@ -478,6 +484,10 @@ def prepare_provider_home(agent: str, destination: Path, *,
         state_directory / ".credentials.json",
         destination / ".claude" / ".credentials.json",
     )
+
+
+def _provider_credential_path(agent: str, home: Path) -> Path:
+    return home / (".codex/auth.json" if agent == "codex" else ".claude/.credentials.json")
 
 
 def _claim_sandbox(sandbox: Path, run_id: str, state_root: Path) -> None:
@@ -1601,12 +1611,88 @@ print(json.dumps({"ok": True, "result": result}, sort_keys=True))
                 *base, child=subscription_status_command(config.agent, provider_command)
             ),
             f"{config.agent}-authentication",
+            check=False,
         )
-        validate_subscription_status(config.agent, auth.returncode, auth.stdout or "")
+        try:
+            validate_subscription_status(config.agent, auth.returncode, auth.stdout or "")
+        except ConfigurationError as exc:
+            raise _SubscriptionPreflightError(str(exc)) from exc
+        if config.agent == "claude":
+            # `auth status` can report loggedIn for an expired token. A minimal
+            # tool-free request is needed to exercise Claude's OAuth refresh path.
+            probe = _run_sandbox_preflight_command(
+                build_bwrap_command(*base, child=[
+                    provider_command, "--print", "--output-format", "json",
+                    "--safe-mode", "--strict-mcp-config",
+                    "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
+                    "--tools", "", "--model", config.model, "Reply OK.",
+                ]),
+                "claude-generation-authentication", timeout=120, check=False,
+            )
+            output = probe.stdout or ""
+            authentication_failure = any(marker in output.lower() for marker in (
+                "failed to refresh oauth token", "oauth session expired",
+                "failed to authenticate", "login expired", "not logged in",
+            ))
+            try:
+                response = json.loads(output)
+            except json.JSONDecodeError as exc:
+                if authentication_failure:
+                    raise _SubscriptionPreflightError(
+                        "Claude subscription could not complete an authenticated request"
+                    ) from exc
+                raise ConfigurationError("isolated Claude authentication probe returned malformed output") from exc
+            if (probe.returncode != 0 or not isinstance(response, dict)
+                    or response.get("is_error") is not False
+                    or not isinstance(response.get("result"), str)):
+                if authentication_failure:
+                    raise _SubscriptionPreflightError(
+                        "Claude subscription could not complete an authenticated request"
+                    )
+                raise ConfigurationError("isolated Claude authentication probe failed")
         return {"provider_cli_version": (version.stdout or "").strip()[:200]}
     finally:
         if temporary.is_dir() and not temporary.is_symlink():
             _remove_private_directory(temporary)
+
+
+def _preflight_resumed_provider(config: IsolatedRunConfig, sandbox: Path,
+                                provider_home: Path, provider_runtime: ProviderRuntime,
+                                bwrap: Path) -> dict:
+    """Validate a private copy before replacing one run's approved credential."""
+    temporary = Path(tempfile.mkdtemp(prefix=".credential-recovery-", dir=sandbox))
+    try:
+        recovered_from_host = False
+        private_home = temporary / "private"
+        prepare_provider_home(config.agent, private_home,
+                              credential_source_home=provider_home)
+        try:
+            result = preflight_isolated_provider(
+                config, sandbox, private_home, provider_runtime, bwrap,
+            )
+            validated_home = private_home
+        except _SubscriptionPreflightError:
+            host_home = temporary / "host"
+            prepare_provider_home(config.agent, host_home)
+            try:
+                result = preflight_isolated_provider(
+                    config, sandbox, host_home, provider_runtime, bwrap,
+                )
+            except _SubscriptionPreflightError as exc:
+                raise ConfigurationError(
+                    "neither the run-private nor the host provider subscription authenticated"
+                ) from exc
+            validated_home = host_home
+            recovered_from_host = True
+        _copy_auth_file(
+            _provider_credential_path(config.agent, validated_home),
+            _provider_credential_path(config.agent, provider_home),
+        )
+        if recovered_from_host:
+            _print_lifecycle(config.run_id, "credential-recovery-from-host")
+        return result
+    finally:
+        _remove_private_directory(temporary)
 
 
 def run_isolated(config: IsolatedRunConfig) -> dict:
@@ -1665,9 +1751,14 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
                 local_api_key=local_api_key,
             )
         else:
-            provider_preflight_metadata = preflight_isolated_provider(
-                config, sandbox, provider_home, provider_runtime, bwrap,
-            )
+            if fresh_run:
+                provider_preflight_metadata = preflight_isolated_provider(
+                    config, sandbox, provider_home, provider_runtime, bwrap,
+                )
+            else:
+                provider_preflight_metadata = _preflight_resumed_provider(
+                    config, sandbox, provider_home, provider_runtime, bwrap,
+                )
     except BaseException:
         if fresh_run:
             _remove_private_directory(sandbox)
