@@ -412,6 +412,7 @@ class AutonomousConfig:
     # has no effect on Codex, whose harness has no comparable built-in-tool surface.
     claude_tools: str = "Bash,Read,Write"
     local_base_url: str | None = None
+    local_allow_remote: bool = False
     local_timeout_seconds: float = 900.0
     local_max_context_tokens: int = 32_768
     local_max_output_tokens: int = 4_096
@@ -472,6 +473,7 @@ class AutonomousConfig:
                 raise ConfigurationError("local provider requires local_base_url and model")
             LocalProviderConfig(
                 base_url=self.local_base_url, model=self.model,
+                allow_remote=self.local_allow_remote,
                 timeout_seconds=self.local_timeout_seconds,
                 max_context_tokens=self.local_max_context_tokens,
                 max_output_tokens=self.local_max_output_tokens,
@@ -820,6 +822,7 @@ class AutonomousRunner:
             api_key = os.environ.pop(LOCAL_API_KEY_ENV, None)
             self.local_provider = LocalHTTPProvider(LocalProviderConfig(
                 base_url=config.local_base_url or "", model=config.model or "",
+                allow_remote=config.local_allow_remote,
                 timeout_seconds=config.local_timeout_seconds,
                 max_context_tokens=config.local_max_context_tokens,
                 max_output_tokens=config.local_max_output_tokens,

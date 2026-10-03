@@ -4,6 +4,7 @@ import io
 import json
 import os
 import socket
+import ssl
 import urllib.error
 from dataclasses import replace
 from pathlib import Path
@@ -77,6 +78,53 @@ def _reasoning_provider(*responses, effort="high", max_output_tokens=8_192):
 def test_local_base_url_rejects_non_loopback_or_credential_bearing_values(url):
     with pytest.raises(ConfigurationError):
         validate_local_base_url(url)
+
+
+def test_remote_https_requires_explicit_opt_in_and_preserves_legacy_provenance():
+    url = "https://llm.ai.e-infra.cz/v1/"
+    with pytest.raises(ConfigurationError):
+        validate_local_base_url(url)
+    assert validate_local_base_url(url, allow_remote=True) == url.rstrip("/")
+    config = LocalProviderConfig(base_url=url, model="gpt-oss-120b", allow_remote=True)
+    config.validate()
+    assert config.provenance()["base_url"] == url.rstrip("/")
+    assert config.provenance()["allow_remote"] is True
+    assert "allow_remote" not in replace(config, base_url="http://127.0.0.1/v1",
+                                         allow_remote=False).provenance()
+
+
+@pytest.mark.parametrize("url", [
+    "http://llm.ai.e-infra.cz/v1", "https://user:secret@host/v1",
+    "https://host/v1?token=secret", "https://host/v1#secret", "https:///v1",
+    "https://host:invalid/v1", "https://ho\nst/v1", "file:///v1",
+])
+def test_remote_opt_in_still_rejects_unsafe_urls(url):
+    with pytest.raises(ConfigurationError):
+        validate_local_base_url(url, allow_remote=True)
+
+
+def test_remote_provider_verifies_tls_and_rejects_redirects():
+    provider = LocalHTTPProvider(LocalProviderConfig(
+        base_url="https://llm.ai.e-infra.cz/v1", model="gpt-oss-120b", allow_remote=True,
+    ), api_key="test-secret")
+    tls = next(h for h in provider._opener.handlers
+               if isinstance(h, urllib.request.HTTPSHandler))
+    assert tls._context.verify_mode == ssl.CERT_REQUIRED
+    assert tls._context.check_hostname is True
+    redirect = next(h for h in provider._opener.handlers
+                    if isinstance(h, urllib.request.HTTPRedirectHandler))
+    with pytest.raises(LocalProviderError, match="redirected"):
+        redirect.redirect_request(None, None, 302, "redirect", {}, "https://other/v1")
+    provider._opener = _Opener([
+        urllib.error.URLError(ssl.SSLCertVerificationError("certificate failure")),
+    ])
+    with pytest.raises(LocalProviderError) as caught:
+        provider.list_models()
+    assert caught.value.details["category"] == "TLS_VERIFICATION_FAILED"
+    request = provider._opener.requests[0][0]
+    assert request.full_url == "https://llm.ai.e-infra.cz/v1/models"
+    assert request.get_header("Authorization") == "Bearer test-secret"
+    assert "test-secret" not in json.dumps(provider.config.provenance())
 
 
 def test_local_provider_rejects_header_injection_in_api_key():

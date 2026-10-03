@@ -95,6 +95,7 @@ class IsolatedRunConfig:
     rollover_provider_requests: int = 20
     claude_tools: str = "Bash,Read,Write"
     local_base_url: str | None = None
+    local_allow_remote: bool = False
     local_api_key_file: Path | None = None
     local_timeout_seconds: float = 900.0
     local_max_context_tokens: int = 32_768
@@ -125,6 +126,7 @@ class IsolatedRunConfig:
             rollover_provider_requests=self.rollover_provider_requests,
             claude_tools=self.claude_tools,
             local_base_url=self.local_base_url,
+            local_allow_remote=self.local_allow_remote,
             local_timeout_seconds=self.local_timeout_seconds,
             local_max_context_tokens=self.local_max_context_tokens,
             local_max_output_tokens=self.local_max_output_tokens,
@@ -142,6 +144,7 @@ class IsolatedRunConfig:
         expected_provider_config = (
             LocalProviderConfig(
                 base_url=self.local_base_url or "", model=self.model,
+                allow_remote=self.local_allow_remote,
                 timeout_seconds=self.local_timeout_seconds,
                 max_context_tokens=self.local_max_context_tokens,
                 max_output_tokens=self.local_max_output_tokens,
@@ -157,7 +160,8 @@ class IsolatedRunConfig:
         if self.run_config.agent_provider_config != expected_provider_config:
             raise ConfigurationError("isolated local-provider configuration differs from run configuration")
         if self.agent != "local" and (
-                self.local_base_url is not None or self.local_api_key_file is not None):
+                self.local_base_url is not None or self.local_api_key_file is not None
+                or self.local_allow_remote):
             raise ConfigurationError("local provider options require --agent local")
         if self.local_api_key_file is not None:
             key_file = self.local_api_key_file.expanduser()
@@ -1312,6 +1316,8 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             "--claude-tools", config.claude_tools,
         ]
         if config.agent == "local":
+            if config.local_allow_remote:
+                child.append("--local-allow-remote")
             child.extend((
                 "--local-base-url", config.local_base_url or "",
                 "--local-timeout", str(config.local_timeout_seconds),
@@ -1534,6 +1540,7 @@ for path in sys.argv[1:]:
         if config.agent == "local":
             provider_config = LocalProviderConfig(
                 base_url=config.local_base_url or "", model=config.model,
+                allow_remote=config.local_allow_remote,
                 timeout_seconds=config.local_timeout_seconds,
                 max_context_tokens=config.local_max_context_tokens,
                 max_output_tokens=config.local_max_output_tokens,

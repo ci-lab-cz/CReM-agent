@@ -25,7 +25,13 @@ MAX_CALL_PAYLOAD_BYTES = 1024 * 1024
 
 
 def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key: bool) -> None:
-    parser.add_argument("--local-base-url", help="loopback OpenAI-compatible endpoint ending in /v1")
+    parser.add_argument(
+        "--local-base-url", help="loopback HTTP or explicitly enabled HTTPS endpoint ending in /v1",
+    )
+    parser.add_argument(
+        "--local-allow-remote", action="store_true",
+        help="explicitly allow a remote HTTPS OpenAI-compatible endpoint",
+    )
     if include_key:
         parser.add_argument(
             "--local-api-key-file", type=Path,
@@ -52,6 +58,7 @@ def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key:
 def _local_provider_kwargs(args) -> dict:
     return {
         "local_base_url": args.local_base_url,
+        "local_allow_remote": args.local_allow_remote,
         "local_timeout_seconds": args.local_timeout,
         "local_max_context_tokens": args.local_max_context_tokens,
         "local_max_output_tokens": args.local_max_output_tokens,
@@ -395,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
                         "model_sha256": local_values["local_model_sha256"],
                         "backend_version": local_values["local_backend_version"],
                         "preflight_samples": local_values["local_preflight_samples"],
+                        "allow_remote": local_values["local_allow_remote"],
                     },
                 )
                 kwargs["agent_provider_config"] = provider_config.provenance()
@@ -471,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
                     model_sha256=args.local_model_sha256,
                     backend_version=args.local_backend_version,
                     preflight_samples=args.local_preflight_samples,
+                    allow_remote=args.local_allow_remote,
                 ).provenance() if args.agent == "local" else {}),
                 **run_kwargs,
             )

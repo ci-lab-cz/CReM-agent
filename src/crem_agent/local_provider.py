@@ -4,6 +4,7 @@ import json
 import math
 import os
 import socket
+import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ command empty and briefly state progress in message. Never place private reasoni
 """
 
 
-def validate_local_base_url(value: str) -> str:
+def validate_local_base_url(value: str, *, allow_remote: bool = False) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigurationError("local_base_url is required for the local provider")
     parsed = urlsplit(value.strip())
@@ -48,11 +49,17 @@ def validate_local_base_url(value: str) -> str:
         parsed.port
     except ValueError as exc:
         raise ConfigurationError("local_base_url contains an invalid port") from exc
-    if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1"}
+    if not isinstance(allow_remote, bool):
+        raise ConfigurationError("local_allow_remote must be a boolean")
+    loopback = parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1"}
+    remote = allow_remote and parsed.scheme == "https" and bool(parsed.hostname)
+    if (not (loopback or remote)
             or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment):
+            or parsed.query or parsed.fragment
+            or any(ord(character) <= 32 for character in value.strip())):
         raise ConfigurationError(
-            "local_base_url must be an HTTP loopback URL without credentials, query, or fragment"
+            "local_base_url must be an HTTP loopback URL, or an explicitly enabled HTTPS URL, "
+            "without credentials, query, fragment, or internal whitespace"
         )
     path = parsed.path.rstrip("/")
     if not path.endswith("/v1"):
@@ -75,9 +82,10 @@ class LocalProviderConfig:
     model_sha256: str | None = None
     backend_version: str | None = None
     preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
+    allow_remote: bool = False
 
     def validate(self) -> None:
-        validate_local_base_url(self.base_url)
+        validate_local_base_url(self.base_url, allow_remote=self.allow_remote)
         if (not isinstance(self.model, str) or not self.model.strip() or len(self.model) > 256
                 or any(ord(character) < 32 for character in self.model)):
             raise ConfigurationError("local model must contain 1 to 256 characters")
@@ -127,9 +135,9 @@ class LocalProviderConfig:
             raise ConfigurationError("local preflight samples must be an integer from 1 to 1000")
 
     def provenance(self) -> dict:
-        return {
+        provenance = {
             "backend": self.backend,
-            "base_url": validate_local_base_url(self.base_url),
+            "base_url": validate_local_base_url(self.base_url, allow_remote=self.allow_remote),
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "model_sha256": self.model_sha256.lower() if self.model_sha256 else None,
@@ -142,6 +150,10 @@ class LocalProviderConfig:
             "tool_mode": "structured-command",
             "preflight_samples": self.preflight_samples,
         }
+        # Keep legacy provider metadata byte-for-byte compatible at default settings.
+        if self.allow_remote:
+            provenance["allow_remote"] = True
+        return provenance
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -153,14 +165,17 @@ class LocalHTTPProvider:
     def __init__(self, config: LocalProviderConfig, api_key: str | None = None):
         config.validate()
         self.config = config
-        self.base_url = validate_local_base_url(config.base_url)
+        self.base_url = validate_local_base_url(config.base_url, allow_remote=config.allow_remote)
         self.api_key = api_key if api_key is not None else os.environ.get(LOCAL_API_KEY_ENV)
         if self.api_key is not None and (
                 not isinstance(self.api_key, str) or not self.api_key
                 or len(self.api_key.encode("utf-8")) > 16 * 1024
                 or "\0" in self.api_key or "\r" in self.api_key or "\n" in self.api_key):
             raise ConfigurationError("local provider API key is invalid or exceeds 16 KiB")
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        handlers = [urllib.request.ProxyHandler({}), _NoRedirect()]
+        if urlsplit(self.base_url).scheme == "https":
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        self._opener = urllib.request.build_opener(*handlers)
         self.server_metadata: dict = {}
 
     def _request(self, method: str, endpoint: str, payload: dict | None = None) -> dict:
@@ -211,7 +226,9 @@ class LocalHTTPProvider:
         except (urllib.error.URLError, ConnectionError, socket.timeout, TimeoutError) as exc:
             reason = getattr(exc, "reason", exc)
             category = (
-                "TIMEOUT"
+                "TLS_VERIFICATION_FAILED"
+                if isinstance(reason, ssl.SSLCertVerificationError)
+                else "TIMEOUT"
                 if (isinstance(reason, (socket.timeout, TimeoutError))
                     or "timed out" in str(reason).casefold())
                 else "UNAVAILABLE"

@@ -140,7 +140,14 @@ checks are decisive and fail closed without a local-development fallback.
 
 The `local` provider mounts no provider executable and no Claude/Codex authentication
 state. It connects to an independently managed OpenAI-compatible endpoint, such as
-llama.cpp, vLLM, or SGLang, over the shared loopback network. The preflight verifies
+llama.cpp, vLLM, or SGLang, over the shared loopback network.
+Remote OpenAI-compatible endpoints are an explicit option: supply
+`--local-allow-remote --local-base-url https://HOST/v1`. HTTPS certificate and hostname
+verification are mandatory, redirects are rejected, and the real endpoint and opt-in
+are recorded in immutable provider provenance. Existing loopback configurations keep
+their defaults and metadata format. The filesystem boundary remains enforced.
+
+The preflight verifies
 `/v1/models` and a schema-constrained chat response before run initialization. Local mode
 is intentionally available only via `isolated-run` in this first implementation because
 model-selected commands require the technical filesystem boundary. An optional API key is read from

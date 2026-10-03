@@ -1255,6 +1255,33 @@ def test_cli_preserves_local_vllm_reasoning_effort_in_immutable_config(
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
+def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
+        tmp_path, monkeypatch, capsys):
+    crem = tmp_path / "v2.db"
+    crem.touch()
+    observed = {}
+    monkeypatch.setattr("crem_agent.cli.run_isolated", lambda config: observed.update(config=config) or {})
+    status = cli_main([
+        "isolated-run", "--run", "remote-r0", "--workspace-root", str(tmp_path / "work"),
+        "--state-root", str(tmp_path / "state"), "--crem-db", str(crem),
+        "--agent", "local", "--model", "gpt-oss-120b",
+        "--local-base-url", "https://llm.ai.e-infra.cz/v1", "--local-allow-remote",
+    ])
+    assert status == 0
+    config = observed["config"]
+    config.validate()
+    assert config.local_allow_remote is True
+    assert config.run_config.agent_provider_config["allow_remote"] is True
+    command = build_bwrap_command(
+        config, tmp_path / "sandbox", tmp_path / "agent.sock", tmp_path / "snapshot",
+        tmp_path / "inputs", tmp_path / "provider-home", None, Path("/usr/bin/bwrap"),
+    )
+    assert "--local-allow-remote" in command
+    with pytest.raises(ConfigurationError, match="configuration differs"):
+        replace(config, local_base_url="https://other.example/v1").validate()
+    capsys.readouterr()
+
+
 def test_isolated_resume_rejects_changed_local_reasoning_effort(tmp_path):
     config = _isolated_config(tmp_path, agent="local")
     provider_config = LocalProviderConfig(
