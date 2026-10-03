@@ -1257,6 +1257,10 @@ def test_cli_preserves_local_vllm_reasoning_effort_in_immutable_config(
 
 def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
         tmp_path, monkeypatch, capsys):
+    ca_bundle = tmp_path / "ca-certificates.pem"
+    ca_bundle.write_text("test CA bundle")
+    monkeypatch.setattr("crem_agent.isolated.ssl.get_default_verify_paths",
+                        lambda: SimpleNamespace(cafile=str(ca_bundle)))
     crem = tmp_path / "v2.db"
     crem.touch()
     observed = {}
@@ -1287,6 +1291,20 @@ def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
     assert command[command.index("--local-reasoning-api") + 1] == "openai"
     assert command[command.index("--local-preflight-max-output-tokens") + 1] == "512"
     assert "--local-preflight-multiturn" in command
+    assert ["--ro-bind", str(ca_bundle), "/workspace/tool/ca-certificates.pem"] == command[
+        command.index(str(ca_bundle)) - 1:command.index(str(ca_bundle)) + 2
+    ]
+    cert_env = command.index("SSL_CERT_FILE")
+    assert command[cert_env - 1:cert_env + 2] == [
+        "--setenv", "SSL_CERT_FILE", "/workspace/tool/ca-certificates.pem",
+    ]
+    loopback = build_bwrap_command(
+        replace(config, local_base_url="http://127.0.0.1:8000/v1"),
+        tmp_path / "sandbox", tmp_path / "agent.sock", tmp_path / "snapshot",
+        tmp_path / "inputs", tmp_path / "provider-home", None, Path("/usr/bin/bwrap"),
+    )
+    assert "SSL_CERT_FILE" not in loopback
+    assert str(ca_bundle) not in loopback
     with pytest.raises(ConfigurationError, match="configuration differs"):
         replace(config, local_base_url="https://other.example/v1").validate()
     with pytest.raises(ConfigurationError, match="configuration differs"):

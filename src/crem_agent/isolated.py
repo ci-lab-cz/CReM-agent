@@ -12,6 +12,7 @@ import secrets
 import signal
 import shutil
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -1262,6 +1263,16 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
     ):
         if Path(system_path).exists():
             command.extend(("--ro-bind", system_path, system_path))
+    if config.agent == "local" and urlsplit(config.local_base_url or "").scheme == "https":
+        # Conda's OpenSSL default CA path is absolute and becomes inaccessible
+        # when its environment is mounted at /workspace/tool/env.
+        cafile = ssl.get_default_verify_paths().cafile
+        if cafile is not None:
+            command.extend((
+                "--ro-bind", str(Path(cafile).resolve(strict=True)),
+                "/workspace/tool/ca-certificates.pem",
+                "--setenv", "SSL_CERT_FILE", "/workspace/tool/ca-certificates.pem",
+            ))
     command.extend((
         "--ro-bind", str(sandbox / "runtime" / "passwd"), "/etc/passwd",
         "--ro-bind", str(sandbox / "runtime" / "group"), "/etc/group",
