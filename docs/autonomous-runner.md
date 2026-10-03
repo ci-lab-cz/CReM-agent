@@ -170,6 +170,10 @@ command-result-follow-up sequence. Other backends retain their existing payload 
 128-token preflight; reasoning effort is rejected rather than silently ignored. See
 [local vLLM reasoning models](local-vllm.md).
 
+For remote providers, `--local-reasoning-api openai` enables standard reasoning
+settings without declaring a vLLM backend. Preflight output allowance and an extra
+command/result exchange are also explicit options; see [MetaCentrum models](metacentrum.md).
+
 The authoritative boundary manifest distinguishes this mode as
 `same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported
 version, and mount-policy version. A resumed run refuses a different executable or

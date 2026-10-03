@@ -4,6 +4,9 @@ CReM-agent uses its existing local OpenAI-compatible transport for reasoning mod
 vLLM owns model loading, Harmony rendering for GPT-OSS, GPU allocation, and server
 lifetime. CReM-agent neither imports Harmony nor starts or stops the inference server.
 
+For optional remote HTTPS access, standard reasoning settings on other compatible
+providers, and configurable preflight checks, see [MetaCentrum models](metacentrum.md).
+
 ## GPT-OSS configuration
 
 Start an operator-managed vLLM server that exposes the exact configured model ID. For
