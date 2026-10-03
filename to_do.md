@@ -2,14 +2,80 @@
 
 Audited: 2026-09-02
 
+TODO entries updated: 2026-10-03. `Added` is the date entered in this backlog;
+historical dates use the earliest surviving Git record. Entries marked `first
+tracked; original date unknown` were restored after the file was untracked and
+cannot be dated more precisely. Historical statuses have not been re-audited.
+
 This file tracks confirmed bugs, unresolved design/integrity issues, performance
 limitations, and useful missing capabilities in the current implementation. It does
 not reopen items that have already been fixed. Priorities reflect correctness and
 experimental integrity before convenience or reproducibility.
 
+## High priority: cluster CReM database startup and storage
+
+**Added:** 2026-10-03.
+
+- **Evidence:** concurrent campaign initialization on PBS compute nodes failed with
+  `SQLITE_BUSY_RECOVERY` (261). The external 47 GB `v2.db` is in WAL mode on shared
+  Ceph storage; later read-only probes succeeded. This supports transient recovery
+  contention, without establishing corruption. SQLite WAL requires all database
+  users to be on the same host, so successful retries alone do not validate this
+  storage arrangement.
+- **Immediate mitigation:** stagger startup and add bounded retries around the
+  read-only CReM database open/schema inspection (`get_db_info`). Retry only
+  `SQLITE_BUSY` and `SQLITE_BUSY_RECOVERY`, with jittered backoff and a total elapsed
+  deadline (initial proposal: 90 seconds). Log retries and preserve the final
+  exception and SQLite code. Do not retry the entire run initialization or mutations.
+- **Durable fix:** after active campaigns finish, prepare a validated, frozen
+  DELETE-journal database for shared read-only access, or stage consistent copies
+  on node-local storage. Preserve source/content provenance. Do not copy only the
+  base database while WAL may contain committed data, delete live sidecars, or
+  bypass locking with `immutable=1` without a verified immutable snapshot.
+- **Validation:** test transient recovery, finite retry exhaustion, and immediate
+  propagation of other errors; then repeat concurrent startup/read checks across
+  multiple compute nodes when the database is idle. Account for SQLite's own busy
+  timeout in the total retry deadline. This is infrastructure work, not an agent
+  scientific-instruction change.
 
 
-##
+
+## Remaining instruction suggestions
+
+### Resume prompt: allow required rollover and checkpoint exits
+
+**Added:** 2026-10-03. **Status:** proposed, not implemented.
+
+Replace "continue until you call stop_run" with "continue until the run is terminal
+or a required rollover or runner-requested checkpoint ends the turn." This aligns
+`resume_prompt.md` with the contract's permitted exits. The checkpoint exception in
+the main contract is already implemented and is not an open task.
+
+### NO_VALID_ACTIONS: require defensible evidence rather than exhaustive proof
+
+**Added:** 2026-10-03. **Status:** proposed, not implemented.
+
+Replace the claim about the complete accessible search space with a defensible
+conclusion that no scientifically credible, currently accessible action remains.
+Keep the requirements for no pending candidates, documented breadth across
+applicable parents/sites/operations/radii/query refinements, and continued search
+when a reasonable branch remains. This avoids implying exhaustive proof or a
+mandatory operation checklist.
+
+### Operation guidance: consolidate repeated link/make_cycle paragraphs
+
+**Added:** 2026-10-03. **Status:** proposed, not implemented.
+
+Keep the four operation definitions and multi-step rules. Condense the repeated
+paragraphs into one covering complementary docked motifs for `link`, a specific
+preorganization/interaction hypothesis for `make_cycle`, inspected poses and valid
+sites, no operation quotas, and site-specific failures as local negative evidence.
+Retain scientifically justified growth within the configured endpoint limits.
+
+## Informal questions and suggestions
+
+**Added:** 2026-09-17 (first tracked; original date unknown). Historical notes below
+may overlap implemented instructions; verify status before treating them as work.
 
 it can dock less molecules, as much iterations as it wants but max - mol
 
@@ -53,6 +119,9 @@ these items by label.
 
 **C13b. [FIXED IN `7eb3aee`, REAL-RUN VALIDATION PENDING] A wedge state was still
 reachable at the hard context cap.**
+
+**Added:** 2026-09-17 (first tracked; original date unknown).
+
 Run `lta4h-gptoss-70-394d12a-r2` (17 September, source `394d12a`) made the best
 scientific progress of any local run — 3 iterations started, 2 candidates submitted,
 best score improved -7.900 -> -8.400, with 4 retirements and 3 checkpoints working
@@ -100,7 +169,11 @@ and the full suite pass; real-run validation remains required.
 **Evidence:** `RUN_ANALYSIS.md` run 18; `output-394d12a-r2/run-invocation-03.log`
 through `-26.log`.
 
-**C15. `394d12a`'s early-return path is untested.** The commit adds: when the current
+**C15. `394d12a`'s early-return path is untested.**
+
+**Added:** 2026-09-17 (first tracked; original date unknown).
+
+The commit adds: when the current
 iteration's checkpoint is already owned by the *current* session, retire immediately
 instead of requesting another checkpoint. Its own comment notes that asking twice "can
 deadlock at the hard input cap" — the C13 failure generalised.
@@ -128,7 +201,11 @@ not record `394d12a` as validated until this path is observed.
 **Evidence:** `crem-agent_test/crem-agent-lta4h-gptoss_70/output-394d12a-r1/PHASE1_REPORT.md`.
 
 **C9. [STRONGEST LEAD] The Harmony 500 tracks `response_format=json_schema`, and both
-documented upstream triggers are excluded here.** Controlled A/B on 16 September,
+documented upstream triggers are excluded here.**
+
+**Added:** 2026-09-17 (first tracked; original date unknown).
+
+Controlled A/B on 16 September,
 acn45, vLLM 0.29.0, gpt-oss-120b, effort=low, same server, same archived 8-turn
 conversations, same sampling, the two arms interleaved request by request
 (`capture_harmony_tokens.py`):
@@ -189,7 +266,11 @@ separate matter and is fine.
 `harmony-captures-exact/`, and `RUN_ANALYSIS.md`.
 
 **C4. The structured-output preflight cannot detect the Harmony 500, and prompt size
-is NOT the reason.** An earlier hypothesis here — that the gate fails because it
+is NOT the reason.**
+
+**Added:** 2026-09-17 (first tracked; original date unknown).
+
+An earlier hypothesis here — that the gate fails because it
 samples a ~135-token prompt rather than the real ~5,000-token contract prompt — was
 **tested and refuted**. Controlled comparison at effort=low, 16 September 2026:
 
@@ -241,7 +322,11 @@ and cheap (101 requests in 37 s); it simply cannot gate a fault with this shape.
 Identifying the trigger is prerequisite to making the gate meaningful, and that work
 belongs with the vLLM deployment (item 1b, C7), not with more preflight sampling.
 
-**C7. The vLLM Harmony 500 is still unfixed and still ends sessions.** Tracked as item
+**C7. The vLLM Harmony 500 is still unfixed and still ends sessions.**
+
+**Added:** 2026-09-17 (first tracked; original date unknown).
+
+Tracked as item
 1b. Intermittent and bursty, deployment-side, not a CReM-agent defect; the earlier
 "4-5% per request" figure is withdrawn. One exact `200012` failure is now identified
 as an invalid `<|end|><|call|>` generated/constrained sequence, not parser-state
@@ -253,6 +338,8 @@ blocked regardless of policy quality.
 ## P0 — fix before a production docking campaign
 
 ### 1b. Identify the vLLM Harmony 500 trigger; sampling alone cannot gate it
+
+**Added:** 2026-09-17 (first tracked; original date unknown).
 
 **Status:** the sampling gate this item originally asked for was implemented in
 `a68693e` and works — `--local-preflight-samples` (default 100), measures a rate,
@@ -314,6 +401,8 @@ sampled rate. For the real defect, a soak that reproduces it under a named condi
 
 ### 2. Respect `--ncpu` as a hard total CPU budget
 
+**Added:** 2026-09-02.
+
 **Problem:** `allocate_docking_cpus()` deliberately adds one to parallelism. With 20
 CPUs it can request 21 parallel workers; with five molecules it can request six
 workers at four CPUs per complex. This conflicts with the specification that `--ncpu`
@@ -336,6 +425,8 @@ oversubscribes.
 
 ### 6. Restore archived docking inputs instead of requiring original paths
 
+**Added:** 2026-09-02.
+
 **Problem:** Isolated production initialization now copies docking/target inputs into
 the service-owned run directory and production analysis resolves those copies. However,
 same-user `initialize_run` still stores and later requires `original_path`. Moving a
@@ -356,6 +447,8 @@ fatal.
 
 ### 8. Validate ProLIF behavior, not only installation provenance
 
+**Added:** 2026-09-02.
+
 **Problem:** Tests prove that ProLIF came from GitHub `master`, but do not exercise the
 contact-detection correction that motivated this requirement. A future upstream change
 or incompatible RDKit/MDAnalysis combination could pass the provenance test while
@@ -372,6 +465,8 @@ fixture and assert chemically essential behavior rather than a large full finger
 released version containing the old bug would fail the regression fixture.
 
 ### 9. Add a real MolGpKa SIF protonation smoke test
+
+**Added:** 2026-09-02.
 
 **Problem:** Current protonation tests cover path resolution and hashing, while docking
 tests mock EasyDock. They do not prove that
@@ -390,6 +485,8 @@ not present.
 
 ### 10. Decide and enforce iteration ownership for analysis/environment records
 
+**Added:** 2026-09-02.
+
 **Problem:** Hypotheses, shortlists, and candidates reject completed iterations, but
 `analyze_interactions()` and `record_environment_snapshot()` can attach rows to a
 completed iteration. This makes iteration history semantics inconsistent.
@@ -404,6 +501,8 @@ block that use case—represent it explicitly as post-hoc.
 **Validation:** Open, completed, failed, stopped-run, and `NULL` iteration cases.
 
 ### 10a. Repair databases already affected by the old docking-status migration
+
+**Added:** 2026-09-02.
 
 **Problem:** Scored `PENDING` rows are repaired only when `docking_status` is added in
 the current call. A DB already touched by the earlier buggy migration has the column,
@@ -424,6 +523,8 @@ only the intended rows change.
 
 ### 10h. Test migration compatibility with composite stereo IDs
 
+**Added:** 2026-09-02.
+
 **Problem:** The base EasyDock-style schema has primary key `(id, stereo_id)`, but the
 migration creates a unique index on `mols(id)` so agent foreign keys can reference only
 `id`. A legitimate existing DB containing more than one stereo row for the same ID
@@ -443,6 +544,8 @@ or rejects before any write.
 
 ### 10i. Stop treating every generic docking string argument as a path
 
+**Added:** 2026-09-02.
+
 **Problem:** For the generic backend, every relative string in `program_args` is
 rewritten relative to the docking-config directory. Ordinary non-path values can be
 silently changed into filesystem paths.
@@ -460,6 +563,8 @@ arguments, templates, numeric-looking strings, and a real generic-backend parser
 ## P2 — scalability and performance
 
 ### 11. Bound `query_compatible_fragments` before collecting every row ID
+
+**Added:** 2026-09-02.
 
 **Problem:** The tool collects all compatible fragment row IDs into a Python set, sorts
 the entire set, and only then applies `offset`/`limit`. Broad sites in the large CReM DB
@@ -479,6 +584,8 @@ deduplication across contexts, and measure peak memory on a broad real query.
 
 ### 12. Avoid replaying all earlier products for deep product pages
 
+**Added:** 2026-09-02.
+
 **Problem:** Product `offset` paging reruns CReM generation from the beginning and
 discards earlier products. Reading many pages has quadratic cumulative work and assumes
 generation order remains stable during the paging session.
@@ -494,6 +601,8 @@ benchmark over increasing offsets.
 
 ### 13. Improve deep seed-fragment paging
 
+**Added:** 2026-09-02.
+
 **Problem:** `seed_fragments()` repeatedly scans from row zero and doubles the scan
 window to satisfy larger offsets after cross-radius deduplication. Deep exploration can
 be increasingly expensive.
@@ -508,6 +617,8 @@ identity and selected fragment set.
 duplicates; benchmark deep pages on the real DB.
 
 ### 13a. Add a lifecycle for unconsumed candidate tokens
+
+**Added:** 2026-09-02.
 
 **Problem:** Every `apply_multistep_path` persists a full token/path, including
 discarded exploratory candidates. Unconsumed tokens are never abandoned, expired, or
@@ -529,6 +640,8 @@ deleted.
 
 ### 13b. Bound read-query result sizes consistently
 
+**Added:** 2026-09-02.
+
 **Problem:** Some read APIs, notably `best_molecules()`, accept unvalidated limits;
 SQLite treats a negative limit as effectively unlimited. An accidental or malformed
 agent request can dump a large result set into memory/model context.
@@ -547,6 +660,8 @@ tool; ensure deterministic page concatenation.
 
 ### 15. Add an ambiguity-preserving pose-to-SMILES atom mapper
 
+**Added:** 2026-09-02.
+
 **Missing capability:** Pose/ProLIF atom indices can differ from the exact SMILES atom
 indices expected by CReM. The agent can implement mapping itself, but a reusable
 read-only validator would reduce accidental wrong-site actions.
@@ -562,6 +677,8 @@ return equivalence classes rather than silently selecting the first match.
 stereochemistry mismatch, and ProLIF ligand-atom metadata transfer.
 
 ### 16. Document and test custom inspector freedom explicitly
+
+**Added:** 2026-09-02.
 
 **Missing capability/documentation:** The current code permits the agent to bypass
 `inspect_atoms` and generate valid CReM atom IDs using its own RDKit, ProLIF,
@@ -579,6 +696,8 @@ basis; freedom does not authorize manual molecule injection or incompatible frag
 analysis-call prerequisite exists.
 
 ### 16a. Hypothesis: add a bounded `describe-tools` convenience command
+
+**Added:** 2026-09-17 (first tracked; original date unknown).
 
 **Hypothesis:** Agents may repeatedly print the complete `tool-manifest.json` because
 extracting individual definitions with shell/Python commands is inconvenient or
@@ -606,6 +725,8 @@ usage.
 
 ### 17. Add ordered version-specific migration steps
 
+**Added:** 2026-09-02.
+
 **Issue:** Separate from the non-atomic transaction bug in item 4a, upgrades are
 implemented as one current-schema repair function plus one version marker. There are
 no ordered per-version functions, which is also why databases affected by an earlier
@@ -625,6 +746,8 @@ existing `FAILED` states.
 
 ### 18. Detect tool/dependency drift on resume
 
+**Added:** 2026-09-02.
+
 **Issue:** Real docking now strictly verifies a per-run frozen protocol manifest,
 including docking inputs, executable/container, source, RDKit, EasyDock, Meeko, Vina,
 and Gemmi. Resume still does not report drift in non-docking search dependencies such
@@ -642,6 +765,8 @@ Prefer a recorded acknowledgement workflow if drift is allowed.
 ProLIF, and unrelated packages under strict and acknowledged-resume modes.
 
 ### 18c. Add authoritative DB integrity checks at controlled boundaries
+
+**Added:** 2026-09-02.
 
 **Issue:** Resume verifies external input hashes but does not systematically check
 SQLite integrity, foreign-key violations, orphaned candidate actions/tokens, or
@@ -664,6 +789,8 @@ clean large DB performance benchmark.
 
 ### 19. Add an end-to-end restart experiment
 
+**Added:** 2026-09-02.
+
 Run a small real workflow through initialization, seed selection, seed docking,
 multiple agent-chosen CReM steps (including a filtered transient), explicit product and
 stereo selection, interrupted docking, process restart, continued docking, analysis,
@@ -674,6 +801,8 @@ This should be a marked integration test with a small docking budget, not part o
 fast unit suite.
 
 ### 20. Add invariant/property tests around state transitions
+
+**Added:** 2026-09-02.
 
 Generate valid and invalid sequences of iteration, token, submission, docking, restart,
 completion, and stop operations. Assert that successful docking count never exceeds
@@ -718,6 +847,9 @@ one matching provenance action.
   path.
 
 #11 — Bound query_compatible_fragments — major scalability issue
+
+**Added:** 2026-09-17 (first tracked; original date unknown). Supplemental notes
+for item 11, originally tracked on 2026-09-02.
 
 Currently a broad CReM query may materialize all compatible fragment IDs before applying limit. With your large DB, this could consume large memory/time or effectively hang an agent operation. Real bounded pagination/cursor is important.
 Yes — I think not modifying CReM is the better choice for your project.
@@ -766,5 +898,8 @@ So my preference order is:
 
 
 #12 — Avoid replaying all products for deep paging — major scalability issue
+
+**Added:** 2026-09-17 (first tracked; original date unknown). Supplemental notes
+for item 12, originally tracked on 2026-09-02.
 
 If the agent explores multiple product pages, repeatedly regenerating everything from page zero creates roughly quadratic work. This can become very expensive during autonomous exploration.
