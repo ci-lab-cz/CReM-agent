@@ -188,6 +188,146 @@ def test_local_provider_rejects_reasoning_effort_for_unimplemented_backend():
         ).validate()
 
 
+def test_explicit_openai_reasoning_api_is_independent_of_backend():
+    response = {
+        "model": "qwen-test", "choices": [{"message": {"content": json.dumps({
+            "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+        })}}], "usage": {"prompt_tokens": 10, "completion_tokens": 30},
+    }
+    provider = _provider(response)
+    provider.config = replace(provider.config, backend="metacentrum",
+                              reasoning_api="openai", reasoning_effort="low")
+    provider.config.validate()
+    provider.complete([{"role": "user", "content": "ready"}])
+    payload = json.loads(provider._opener.requests[0][0].data)
+    assert payload["reasoning_effort"] == "low"
+    assert "include_reasoning" not in payload
+    assert provider.config.provenance()["reasoning_api"] == "openai"
+
+
+@pytest.mark.parametrize("options", [
+    {"reasoning_api": "unknown"}, {"reasoning_api": "openai"},
+    {"preflight_max_output_tokens": 0}, {"preflight_max_output_tokens": True},
+    {"preflight_max_output_tokens": 4097}, {"preflight_multiturn": 1},
+])
+def test_optional_provider_settings_are_validated(options):
+    with pytest.raises(ConfigurationError):
+        LocalProviderConfig(base_url="http://127.0.0.1/v1", model="test", **options).validate()
+
+
+def test_legacy_provider_provenance_omits_all_new_optional_settings():
+    config = LocalProviderConfig(base_url="http://127.0.0.1/v1", model="test")
+    assert not {"allow_remote", "reasoning_api", "preflight_max_output_tokens",
+                "preflight_multiturn"} & config.provenance().keys()
+
+
+def test_explicit_multiturn_preflight_probes_nested_json_and_output_budget():
+    def response(action, command=""):
+        return {"model": "qwen-test", "choices": [{"message": {"content": json.dumps({
+            "action": action, "command": command, "message": "ready", "timeout_seconds": 30,
+        })}}], "usage": {"prompt_tokens": 10, "completion_tokens": 30}}
+
+    command = "printf '%s\\n' '{\"probe\":\"ready\"}'"
+    provider = _provider({"object": "list", "data": [{"id": "qwen-test"}]},
+                         response("yield"), response("command", command), response("yield"))
+    provider.config = replace(provider.config, preflight_max_output_tokens=1024,
+                              preflight_multiturn=True)
+    metadata = provider.preflight()
+    assert metadata["structured_output_preflight"]["sampled_requests"] == 3
+    requests = [json.loads(r.data) for r, _ in provider._opener.requests[1:]]
+    assert all(r["max_tokens"] == 1024 for r in requests)
+    assert "membership_row_id" in requests[1]["messages"][-1]["content"]
+    assert json.loads(requests[2]["messages"][2]["content"])["command"] == command
+    result_text = requests[2]["messages"][-1]["content"].splitlines()[1]
+    assert json.loads(json.loads(result_text)["output"])["probe"] == "ready"
+
+
+def test_multiturn_command_failure_is_counted_without_retry():
+    provider = _provider()
+    provider.config = replace(provider.config, preflight_multiturn=True)
+    provider.list_models = lambda: {"object": "list"}
+    action = {"model": "qwen-test", "action": {"action": "yield"}}
+    calls = []
+    def complete(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return action
+        raise LocalProviderError("bad command response", category="MALFORMED_RESPONSE")
+    provider.complete = complete
+    with pytest.raises(LocalProviderError) as caught:
+        provider.preflight()
+    assert len(calls) == 2
+    assert caught.value.details["sampled_requests"] == 2
+    assert caught.value.details["failed_requests"] == 1
+
+
+@pytest.mark.parametrize("options,changed_request,expected_requests", [
+    ({"preflight_samples": 2}, 2, 2),
+    ({"preflight_multiturn": True}, 2, 2),
+    ({"preflight_multiturn": True}, 3, 3),
+    ({"backend": "vllm", "reasoning_effort": "low"}, 2, 2),
+])
+def test_preflight_rejects_model_changes_in_samples_and_follow_ups(
+        options, changed_request, expected_requests):
+    responses = []
+    for index in range(1, expected_requests + 1):
+        command = options.get("preflight_multiturn") and index == 2
+        responses.append({
+            "model": "changed-model" if index == changed_request else "resolved-model",
+            "choices": [{"message": {"content": json.dumps({
+                "action": "command" if command else "yield",
+                "command": "false" if command else "",
+                "message": "ready", "timeout_seconds": 30,
+            })}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 30},
+        })
+    provider = _provider({"object": "list", "data": [{"id": "qwen-test"}]}, *responses)
+    provider.config = replace(provider.config, **options)
+    with pytest.raises(LocalProviderError) as caught:
+        provider.preflight()
+    assert caught.value.details["category"] == "STRUCTURED_OUTPUT_FAILURE_RATE"
+    assert caught.value.details["failure_categories"] == {"MODEL_CHANGED": 1}
+    assert caught.value.details["sampled_requests"] == expected_requests
+    assert caught.value.details["failed_requests"] == 1
+    assert caught.value.details["failure_rate"] == 1 / expected_requests
+    assert len(provider._opener.requests) == 1 + expected_requests
+    assert provider.server_metadata == {}
+
+
+def test_multiturn_preflight_accepts_consistent_resolved_alias_without_executing_command():
+    responses = []
+    for action, command in (("yield", ""), ("yield", ""),
+                            ("command", "false"), ("yield", "")):
+        responses.append({
+            "model": "resolved-model",
+            "choices": [{"message": {"content": json.dumps({
+                "action": action, "command": command,
+                "message": "ready", "timeout_seconds": 30,
+            })}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 30},
+        })
+    provider = _provider({"object": "list", "data": [{"id": "qwen-test"}]}, *responses)
+    provider.config = replace(provider.config, preflight_samples=2, preflight_multiturn=True)
+    metadata = provider.preflight()
+    assert metadata["reported_model"] == "resolved-model"
+    assert metadata["structured_output_preflight"]["sampled_requests"] == 4
+    assert metadata["structured_output_preflight"]["failed_requests"] == 0
+    # The deliberately unsuccessful command is only conversation context;
+    # preflight supplies a simulated result, not evidence of command correctness.
+    follow_up = json.loads(provider._opener.requests[-1][0].data)
+    assert json.loads(follow_up["messages"][2]["content"])["command"] == "false"
+    assert '"exit_code":0' in follow_up["messages"][-1]["content"]
+
+
+def test_truncated_nonempty_json_is_reported_as_output_exhaustion():
+    provider = _provider({"choices": [{"finish_reason": "length", "message": {
+        "content": '{"action":"command",',
+    }}]})
+    with pytest.raises(LocalProviderError) as caught:
+        provider.complete([{"role": "user", "content": "go"}])
+    assert caught.value.details["category"] == "OUTPUT_LENGTH_EXCEEDED"
+
+
 def test_vllm_reasoning_request_uses_strict_schema_without_returned_reasoning():
     action = json.dumps({
         "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,

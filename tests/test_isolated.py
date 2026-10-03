@@ -1266,19 +1266,31 @@ def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
         "--state-root", str(tmp_path / "state"), "--crem-db", str(crem),
         "--agent", "local", "--model", "gpt-oss-120b",
         "--local-base-url", "https://llm.ai.e-infra.cz/v1", "--local-allow-remote",
+        "--local-reasoning-api", "openai", "--effort", "low",
+        "--local-preflight-samples", "3", "--local-preflight-max-output-tokens", "512",
+        "--local-preflight-multiturn",
     ])
     assert status == 0
     config = observed["config"]
     config.validate()
     assert config.local_allow_remote is True
     assert config.run_config.agent_provider_config["allow_remote"] is True
+    assert config.run_config.agent_provider_config["reasoning_api"] == "openai"
+    assert config.run_config.agent_provider_config["preflight_max_output_tokens"] == 512
+    assert config.run_config.agent_provider_config["preflight_multiturn"] is True
     command = build_bwrap_command(
         config, tmp_path / "sandbox", tmp_path / "agent.sock", tmp_path / "snapshot",
         tmp_path / "inputs", tmp_path / "provider-home", None, Path("/usr/bin/bwrap"),
     )
     assert "--local-allow-remote" in command
+    assert command[command.index("--local-preflight-samples") + 1] == "3"
+    assert command[command.index("--local-reasoning-api") + 1] == "openai"
+    assert command[command.index("--local-preflight-max-output-tokens") + 1] == "512"
+    assert "--local-preflight-multiturn" in command
     with pytest.raises(ConfigurationError, match="configuration differs"):
         replace(config, local_base_url="https://other.example/v1").validate()
+    with pytest.raises(ConfigurationError, match="configuration differs"):
+        replace(config, local_preflight_max_output_tokens=256).validate()
     capsys.readouterr()
 
 

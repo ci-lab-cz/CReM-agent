@@ -53,6 +53,18 @@ def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key:
         "--local-preflight-samples", type=int, default=DEFAULT_PREFLIGHT_SAMPLES, metavar="N",
         help="strict structured-output requests to sample before a local campaign (default: 100)",
     )
+    parser.add_argument(
+        "--local-reasoning-api", choices=("openai",),
+        help="send standard reasoning_effort for any backend; requires --effort",
+    )
+    parser.add_argument(
+        "--local-preflight-max-output-tokens", type=int,
+        help="explicit preflight output allowance (default: 128, or configured output for reasoning)",
+    )
+    parser.add_argument(
+        "--local-preflight-multiturn", action="store_true",
+        help="probe a command proposal and simulated result follow-up; does not execute or validate the command",
+    )
 
 
 def _local_provider_kwargs(args) -> dict:
@@ -69,6 +81,9 @@ def _local_provider_kwargs(args) -> dict:
         "local_model_sha256": args.local_model_sha256,
         "local_backend_version": args.local_backend_version,
         "local_preflight_samples": args.local_preflight_samples,
+        "local_reasoning_api": args.local_reasoning_api,
+        "local_preflight_max_output_tokens": args.local_preflight_max_output_tokens,
+        "local_preflight_multiturn": args.local_preflight_multiturn,
     }
 
 
@@ -403,6 +418,9 @@ def main(argv: list[str] | None = None) -> int:
                         "backend_version": local_values["local_backend_version"],
                         "preflight_samples": local_values["local_preflight_samples"],
                         "allow_remote": local_values["local_allow_remote"],
+                        "reasoning_api": local_values["local_reasoning_api"],
+                        "preflight_max_output_tokens": local_values["local_preflight_max_output_tokens"],
+                        "preflight_multiturn": local_values["local_preflight_multiturn"],
                     },
                 )
                 kwargs["agent_provider_config"] = provider_config.provenance()
@@ -480,6 +498,9 @@ def main(argv: list[str] | None = None) -> int:
                     backend_version=args.local_backend_version,
                     preflight_samples=args.local_preflight_samples,
                     allow_remote=args.local_allow_remote,
+                    reasoning_api=args.local_reasoning_api,
+                    preflight_max_output_tokens=args.local_preflight_max_output_tokens,
+                    preflight_multiturn=args.local_preflight_multiturn,
                 ).provenance() if args.agent == "local" else {}),
                 **run_kwargs,
             )

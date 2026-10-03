@@ -83,6 +83,9 @@ class LocalProviderConfig:
     backend_version: str | None = None
     preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
     allow_remote: bool = False
+    reasoning_api: str | None = None
+    preflight_max_output_tokens: int | None = None
+    preflight_multiturn: bool = False
 
     def validate(self) -> None:
         validate_local_base_url(self.base_url, allow_remote=self.allow_remote)
@@ -116,7 +119,12 @@ class LocalProviderConfig:
             raise ConfigurationError("local backend must contain 1 to 128 printable characters")
         if self.reasoning_effort not in (None, "low", "medium", "high"):
             raise ConfigurationError("local reasoning effort must be low, medium, high, or omitted")
-        if self.reasoning_effort is not None and self.backend != "vllm":
+        if self.reasoning_api not in (None, "openai"):
+            raise ConfigurationError("local reasoning API must be openai or omitted")
+        if self.reasoning_api is not None and self.reasoning_effort is None:
+            raise ConfigurationError("local reasoning API requires an explicit reasoning effort")
+        if (self.reasoning_effort is not None and self.backend != "vllm"
+                and self.reasoning_api is None):
             raise ConfigurationError("local reasoning effort currently requires backend=vllm")
         if self.model_sha256 is not None and (
                 len(self.model_sha256) != 64
@@ -133,6 +141,13 @@ class LocalProviderConfig:
                 or not isinstance(self.preflight_samples, int)
                 or not 1 <= self.preflight_samples <= 1_000):
             raise ConfigurationError("local preflight samples must be an integer from 1 to 1000")
+        if self.preflight_max_output_tokens is not None and (
+                isinstance(self.preflight_max_output_tokens, bool)
+                or not isinstance(self.preflight_max_output_tokens, int)
+                or not 1 <= self.preflight_max_output_tokens <= self.max_output_tokens):
+            raise ConfigurationError("local preflight output allowance must be within the configured output limit")
+        if not isinstance(self.preflight_multiturn, bool):
+            raise ConfigurationError("local preflight_multiturn must be a boolean")
 
     def provenance(self) -> dict:
         provenance = {
@@ -153,6 +168,12 @@ class LocalProviderConfig:
         # Keep legacy provider metadata byte-for-byte compatible at default settings.
         if self.allow_remote:
             provenance["allow_remote"] = True
+        if self.reasoning_api is not None:
+            provenance["reasoning_api"] = self.reasoning_api
+        if self.preflight_max_output_tokens is not None:
+            provenance["preflight_max_output_tokens"] = self.preflight_max_output_tokens
+        if self.preflight_multiturn:
+            provenance["preflight_multiturn"] = True
         return provenance
 
 
@@ -271,9 +292,10 @@ class LocalHTTPProvider:
                 "json_schema": {"name": "crem_agent_action", "strict": True, "schema": _ACTION_SCHEMA},
             },
         }
-        if self.config.backend == "vllm" and self.config.reasoning_effort is not None:
+        if self.config.reasoning_effort is not None:
             payload["reasoning_effort"] = self.config.reasoning_effort
-            payload["include_reasoning"] = False
+            if self.config.reasoning_api is None:
+                payload["include_reasoning"] = False
         response = self._request("POST", "chat/completions", payload)
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -292,6 +314,11 @@ class LocalHTTPProvider:
         try:
             action = json.loads(content)
         except json.JSONDecodeError as exc:
+            if choices[0].get("finish_reason") == "length":
+                raise LocalProviderError(
+                    "local model exhausted its output budget before returning an action",
+                    category="OUTPUT_LENGTH_EXCEEDED",
+                ) from exc
             raise LocalProviderError("local model did not return a JSON action", category="MALFORMED_RESPONSE") from exc
         self._validate_action(action)
         usage = response.get("usage")
@@ -378,7 +405,9 @@ class LocalHTTPProvider:
     def preflight(self) -> dict:
         models = self.list_models()
         output_limit = (
-            self.config.max_output_tokens
+            self.config.preflight_max_output_tokens
+            if self.config.preflight_max_output_tokens is not None
+            else self.config.max_output_tokens
             if self.config.reasoning_effort is not None
             else min(128, self.config.max_output_tokens)
         )
@@ -388,9 +417,22 @@ class LocalHTTPProvider:
         ]
         failures: dict[str, int] = {}
         result = None
+        reported_model = None
+
+        def check_reported_model(response: dict) -> None:
+            nonlocal reported_model
+            if reported_model is None:
+                reported_model = response["model"]
+            elif response["model"] != reported_model:
+                raise LocalProviderError(
+                    "local provider reported inconsistent model names during preflight",
+                    category="MODEL_CHANGED",
+                )
+
         for _ in range(self.config.preflight_samples):
             try:
                 candidate = self.complete(prompt, max_tokens=output_limit)
+                check_reported_model(candidate)
                 if candidate["action"]["action"] != "yield":
                     raise LocalProviderError(
                         "local model did not follow the structured-action preflight",
@@ -421,31 +463,56 @@ class LocalHTTPProvider:
                 category="STRUCTURED_OUTPUT_FAILURE_RATE",
                 details=sample_metadata,
             )
-        if self.config.reasoning_effort is not None:
+        if self.config.reasoning_effort is not None or self.config.preflight_multiturn:
             prior_action = json.dumps({
                 "action": "command", "command": "printf ready", "message": "preflight",
                 "timeout_seconds": 30,
             }, sort_keys=True, separators=(",", ":"))
-            try:
-                follow_up = self.complete([
-                    {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
-                    {"role": "user", "content": "Return one command action that prints ready."},
-                    {"role": "assistant", "content": prior_action},
-                    {"role": "user", "content": (
-                        "Command result:\n"
-                        '{"exit_code":0,"output":"ready","timed_out":false}\n'
-                        "Now return action=yield with an empty command."
-                    )},
-                ], max_tokens=output_limit)
-                if follow_up["action"]["action"] != "yield":
+            prior_prompt = "Return one command action that prints ready."
+            command_output = "ready"
+
+            def check_follow_up(messages: list[dict[str, str]], expected: str) -> dict:
+                sample_metadata["sampled_requests"] += 1
+                response = self.complete(messages, max_tokens=output_limit)
+                check_reported_model(response)
+                if response["action"]["action"] != expected:
                     raise LocalProviderError(
                         "local model did not follow the multi-turn structured-action preflight",
                         category="INVALID_ACTION",
                     )
-                sample_metadata["sampled_requests"] += 1
+                return response
+
+            try:
+                if self.config.preflight_multiturn:
+                    command_output = json.dumps({
+                        "probe": "ready", "selections": [{
+                            "fragment_id": 1, "membership_row_id": 2,
+                            "rationale": "A hypothetical polar pocket probe; not a real selection.",
+                        }],
+                    }, sort_keys=True)
+                    prior_prompt = (
+                        "Return action=command with a Bash command that prints this JSON object. "
+                        "Use correct shell quoting or a Python heredoc; do not call any service: "
+                        + command_output
+                    )
+                    command_response = check_follow_up([
+                        {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
+                        {"role": "user", "content": prior_prompt},
+                    ], "command")
+                    prior_action = command_response["content"]
+                check_follow_up([
+                    {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
+                    {"role": "user", "content": prior_prompt},
+                    {"role": "assistant", "content": prior_action},
+                    {"role": "user", "content": (
+                        "Command result:\n"
+                        + json.dumps({"exit_code": 0, "output": command_output, "timed_out": False},
+                                     separators=(",", ":"))
+                        + "\nNow return action=yield with an empty command."
+                    )},
+                ], "yield")
             except LocalProviderError as exc:
                 category = exc.details["category"]
-                sample_metadata["sampled_requests"] += 1
                 sample_metadata["failed_requests"] += 1
                 sample_metadata["failure_rate"] = (
                     sample_metadata["failed_requests"] / sample_metadata["sampled_requests"]
@@ -461,7 +528,7 @@ class LocalHTTPProvider:
                     details=sample_metadata,
                 )
         self.server_metadata = {
-            "reported_model": result["model"],
+            "reported_model": reported_model,
             "models_object": models.get("object"),
             "structured_output_preflight": sample_metadata,
         }

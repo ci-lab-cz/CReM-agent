@@ -423,6 +423,9 @@ class AutonomousConfig:
     local_model_sha256: str | None = None
     local_backend_version: str | None = None
     local_preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
+    local_reasoning_api: str | None = None
+    local_preflight_max_output_tokens: int | None = None
+    local_preflight_multiturn: bool = False
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -483,6 +486,9 @@ class AutonomousConfig:
                 model_sha256=self.local_model_sha256,
                 backend_version=self.local_backend_version,
                 preflight_samples=self.local_preflight_samples,
+                reasoning_api=self.local_reasoning_api,
+                preflight_max_output_tokens=self.local_preflight_max_output_tokens,
+                preflight_multiturn=self.local_preflight_multiturn,
             ).validate()
             if (self.rollover_context_tokens
                     and self.rollover_context_tokens + self.local_max_output_tokens
@@ -831,6 +837,10 @@ class AutonomousRunner:
                 reasoning_effort=config.effort,
                 model_sha256=config.local_model_sha256,
                 backend_version=config.local_backend_version,
+                preflight_samples=config.local_preflight_samples,
+                reasoning_api=config.local_reasoning_api,
+                preflight_max_output_tokens=config.local_preflight_max_output_tokens,
+                preflight_multiturn=config.local_preflight_multiturn,
             ), api_key=api_key)
             try:
                 metadata = json.loads(os.environ.pop(LOCAL_PREFLIGHT_METADATA_ENV, "{}"))

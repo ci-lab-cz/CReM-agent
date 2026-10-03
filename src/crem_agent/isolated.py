@@ -107,6 +107,9 @@ class IsolatedRunConfig:
     local_model_sha256: str | None = None
     local_backend_version: str | None = None
     local_preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
+    local_reasoning_api: str | None = None
+    local_preflight_max_output_tokens: int | None = None
+    local_preflight_multiturn: bool = False
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -136,6 +139,10 @@ class IsolatedRunConfig:
             local_backend=self.local_backend,
             local_model_sha256=self.local_model_sha256,
             local_backend_version=self.local_backend_version,
+            local_preflight_samples=self.local_preflight_samples,
+            local_reasoning_api=self.local_reasoning_api,
+            local_preflight_max_output_tokens=self.local_preflight_max_output_tokens,
+            local_preflight_multiturn=self.local_preflight_multiturn,
         ).validate()
         if not self.model.strip():
             raise ConfigurationError("isolated-run requires an explicit model")
@@ -154,6 +161,9 @@ class IsolatedRunConfig:
                 model_sha256=self.local_model_sha256,
                 backend_version=self.local_backend_version,
                 preflight_samples=self.local_preflight_samples,
+                reasoning_api=self.local_reasoning_api,
+                preflight_max_output_tokens=self.local_preflight_max_output_tokens,
+                preflight_multiturn=self.local_preflight_multiturn,
             ).provenance()
             if self.agent == "local" else {}
         )
@@ -161,7 +171,8 @@ class IsolatedRunConfig:
             raise ConfigurationError("isolated local-provider configuration differs from run configuration")
         if self.agent != "local" and (
                 self.local_base_url is not None or self.local_api_key_file is not None
-                or self.local_allow_remote):
+                or self.local_allow_remote or self.local_reasoning_api is not None
+                or self.local_preflight_max_output_tokens is not None or self.local_preflight_multiturn):
             raise ConfigurationError("local provider options require --agent local")
         if self.local_api_key_file is not None:
             key_file = self.local_api_key_file.expanduser()
@@ -1327,7 +1338,14 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
                 "--local-top-p", str(config.local_top_p),
                 "--local-seed", str(config.local_seed),
                 "--local-backend", config.local_backend,
+                "--local-preflight-samples", str(config.local_preflight_samples),
             ))
+            if config.local_reasoning_api is not None:
+                child.extend(("--local-reasoning-api", config.local_reasoning_api))
+            if config.local_preflight_max_output_tokens is not None:
+                child.extend(("--local-preflight-max-output-tokens", str(config.local_preflight_max_output_tokens)))
+            if config.local_preflight_multiturn:
+                child.append("--local-preflight-multiturn")
             if config.local_model_sha256:
                 child.extend(("--local-model-sha256", config.local_model_sha256))
             if config.local_backend_version:
@@ -1550,6 +1568,9 @@ for path in sys.argv[1:]:
                 model_sha256=config.local_model_sha256,
                 backend_version=config.local_backend_version,
                 preflight_samples=config.local_preflight_samples,
+                reasoning_api=config.local_reasoning_api,
+                preflight_max_output_tokens=config.local_preflight_max_output_tokens,
+                preflight_multiturn=config.local_preflight_multiturn,
             )
             script = """\
 import json
@@ -1571,7 +1592,8 @@ print(json.dumps({"ok": True, "result": result}, sort_keys=True))
                        if local_api_key else None)
             # The child performs /models, the configured number of independent
             # structured-output samples, and a reasoning-mode follow-up.
-            preflight_requests = 1 + config.local_preflight_samples + (config.effort is not None)
+            extra_requests = 2 if config.local_preflight_multiturn else int(config.effort is not None)
+            preflight_requests = 1 + config.local_preflight_samples + extra_requests
             result = _run_sandbox_preflight_command(
                 build_bwrap_command(
                     *base, child=["/workspace/tool/env/bin/python", "-c", script,
