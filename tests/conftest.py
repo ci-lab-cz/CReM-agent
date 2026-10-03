@@ -19,13 +19,13 @@ def run_db(tmp_path):
             """INSERT INTO run_metadata(id,run_start,tool_git_commit,crem_git_commit,crem_version,crem_db_path,
                crem_db_identity_json,crem_db_schema,crem_set,docking_backend,agent_environment_json,dependency_versions_json,
                random_seed,property_limits_json,radius_min,radius_max,n_seeds,max_successful_dockings,max_dock_batch,
-               top_n,min_top_scaffolds,max_ringless_fraction,store_shortlist,ncpu,config_json)
-               VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               top_n,min_top_scaffolds,max_ringless_fraction,store_shortlist,ncpu,config_json,session_rollover_every)
+               VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (utcnow(), "tool", "bd6d83a3b", "0.3.2.dev20+gbd6d83a3b", str(crem_db),
              canonical_json(file_identity(crem_db)), 2,
              "chembl33_sa25_noalerts", "qvina", "{}", "{}", 42,
              canonical_json({"mw": 450, "rtb": 5, "logp": 4, "tpsa": 120}), 3, 5, 10, 3, 2, 100, 50,
-             0.10, 50, 8, canonical_json({"docking_config": None})),
+             0.10, 50, 8, canonical_json({"docking_config": None}), 1),
         )
     return path
 

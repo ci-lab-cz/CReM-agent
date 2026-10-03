@@ -3,12 +3,13 @@ import json
 
 import pytest
 
-from crem_agent.cli import _session_rollover_every, build_parser
+from crem_agent.cli import _rollover_context_tokens, _session_rollover_every, build_parser
 from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationError,
                                SessionRolloverRequiredError, StateError)
-from crem_agent.schema import connect
+from crem_agent.schema import connect, migrate
 from crem_agent.service import AgentService
 from crem_agent.tool_api import dispatch_tool, validate_tool_params
+from crem_agent.util import utcnow
 from conftest import add_candidate, add_seed, issue_candidate_token
 
 
@@ -447,16 +448,36 @@ def test_get_current_handoff_rejects_corrupt_persistent_payload(run_db, repo):
         service.get_current_handoff()
 
 
+def test_fresh_schema_disables_iteration_rollover_by_default(tmp_path):
+    db = tmp_path / "fresh.sqlite"
+    migrate(db, utcnow())
+    with connect(db, readonly=True) as conn:
+        column = next(row for row in conn.execute("PRAGMA table_info(run_metadata)")
+                      if row["name"] == "session_rollover_every")
+    assert column["dflt_value"] == "0"
+
+
 def test_session_rollover_cli_defaults_and_overrides():
     parser = build_parser()
     common = [
         "isolated-run", "--run", "test", "--workspace-root", "/tmp/work",
         "--crem-db", "/tmp/v2.db", "--model", "test-model",
     ]
-    assert _session_rollover_every(parser.parse_args(common), "codex") == 1
+    for provider in ("codex", "claude", "local"):
+        args = parser.parse_args([*common, "--agent", provider])
+        assert _session_rollover_every(args, provider) == 0
+        assert args.rollover_provider_requests == 0
+        assert _rollover_context_tokens(args) == 0
     assert _session_rollover_every(parser.parse_args([*common, "--agent", "local"]), "local") == 0
     assert parser.parse_args([*common, "--session-rollover-every", "5"]).session_rollover_every == 5
     assert parser.parse_args([*common, "--no-session-rollover"]).session_rollover_every == 0
+    args = parser.parse_args([
+        *common, "--session-rollover-every", "2",
+        "--rollover-context-size", "64000", "--rollover-provider-requests", "20",
+    ])
+    assert _session_rollover_every(args, "codex") == 2
+    assert _rollover_context_tokens(args) == 64_000
+    assert args.rollover_provider_requests == 20
 
 
 @pytest.mark.parametrize("provider,model", [

@@ -159,7 +159,7 @@ def _create_base(conn: sqlite3.Connection) -> None:
             max_ringless_fraction REAL NOT NULL,
             store_shortlist INTEGER NOT NULL,
             ncpu INTEGER NOT NULL,
-            session_rollover_every INTEGER NOT NULL DEFAULT 1
+            session_rollover_every INTEGER NOT NULL DEFAULT 0
               CHECK (session_rollover_every >= 0),
             config_json TEXT NOT NULL,
             final_stop_reason TEXT,
@@ -541,6 +541,7 @@ def migrate(path: Path | str, now: str) -> None:
         if "agent_provider_config_json" not in metadata_columns:
             conn.execute("ALTER TABLE run_metadata ADD COLUMN agent_provider_config_json TEXT NOT NULL DEFAULT '{}'")
         if "session_rollover_every" not in metadata_columns:
+            # Preserve the historical policy when upgrading an existing run.
             conn.execute(
                 "ALTER TABLE run_metadata ADD COLUMN session_rollover_every INTEGER NOT NULL DEFAULT 1"
             )

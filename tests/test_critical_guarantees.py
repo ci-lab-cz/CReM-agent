@@ -658,6 +658,7 @@ def test_resume_accepts_only_crem_db_device_number_change(run_db, monkeypatch, w
             output_db=run_db, crem_db=Path(metadata["crem_db_path"]),
             max_successful_dockings=metadata["max_successful_dockings"],
             max_dock_batch=metadata["max_dock_batch"],
+            session_rollover_every=metadata["session_rollover_every"],
         )
         with connect(run_db) as conn:
             conn.execute(

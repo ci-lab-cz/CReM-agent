@@ -399,7 +399,7 @@ class AutonomousConfig:
     # Context size is the real driver of provider cost, so it is the primary rollover
     # trigger; the request cap is a deterministic fallback if usage stops being reported.
     rollover_context_tokens: int | None = None
-    rollover_provider_requests: int = 20
+    rollover_provider_requests: int = 0
     agent: str = "codex"
     claude_executable: Path | None = None
     db_path: Path | None = None
@@ -430,7 +430,7 @@ class AutonomousConfig:
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
             object.__setattr__(
-                self, "rollover_context_tokens", 24_576 if self.agent == "local" else 64_000,
+                self, "rollover_context_tokens", 0,
             )
 
     def validate(self) -> None:

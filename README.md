@@ -75,8 +75,7 @@ crem-agent isolated-run \
   --receptor /path/to/LTA4H-P09960/receptor.pdbqt \
   --protein-h /path/to/LTA4H-P09960/protein_h.pdb \
   --agent codex --model gpt-5.4-mini --effort low \
-  --max-successful-dockings 50 --max-dock-batch 10 \
-  --session-rollover-every 1
+  --max-successful-dockings 50 --max-dock-batch 10
 ```
 
 It preflights isolation and provider authentication inside the real mount policy, then
@@ -89,8 +88,7 @@ outside the namespace and are reachable only through typed socket calls.
 See [autonomous runner](docs/autonomous-runner.md) for the mount policy, rollover, history
 retrieval, and log locations.
 
-To keep one provider session for a short run, choose this when creating the run instead
-of setting an artificially large rollover interval:
+New runs default to no rollover. These explicit flags express the same policy:
 
 ```text
 --no-session-rollover --rollover-context-size 0 --rollover-provider-requests 0
