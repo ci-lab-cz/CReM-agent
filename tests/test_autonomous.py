@@ -187,6 +187,8 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "session_rollover_required" in contract
     assert "verify its reported hash" in contract
     assert "do not end this Codex turn while the run remains active" in contract
+    assert "except when the runner asks only for an open-iteration checkpoint" in contract
+    assert "or a runner-requested open-iteration checkpoint" in contract
     assert "requested completion target, not merely a ceiling" in contract
     assert "Never call `stop_run` merely because an operation" in contract
     assert "current authoritative handoff" in contract
