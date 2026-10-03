@@ -113,7 +113,7 @@ TOOL_PARAM_SCHEMAS = {
     ),
     "retire_provider_session": _schema(
         "session_id reason",
-        "observed_context_tokens projected_context_tokens threshold_tokens provider_requests",
+        "observed_context_tokens projected_context_tokens threshold_tokens provider_requests max_output_length_recoveries_per_iteration",
     ),
     "stop_run": _schema("reason", "detail"),
 }
@@ -165,6 +165,7 @@ TOOL_PARAM_TYPES = {
         "session_id": "string", "reason": "string",
         "observed_context_tokens": "integer", "projected_context_tokens": "integer",
         "threshold_tokens": "integer", "provider_requests": "integer",
+        "max_output_length_recoveries_per_iteration": "integer",
     },
     "stop_run": {"reason": "string", "detail": "string_or_null"},
 }

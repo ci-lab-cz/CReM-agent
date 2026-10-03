@@ -237,6 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--claude-tools", default="Bash,Read,Write",
                      help='comma-separated built-in Claude tools to load ("default" for '
                           "Claude's full set); has no effect for --agent codex")
+    run.add_argument("--max-output-length-recoveries-per-iteration", type=int, default=2)
     _add_local_provider_options(run, include_key=False)
     isolated = sub.add_parser(
         "isolated-run",
@@ -307,6 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
                           type=int, default=None)
     isolated.add_argument("--rollover-provider-requests", type=int, default=0)
     isolated.add_argument("--claude-tools", default="Bash,Read,Write")
+    isolated.add_argument("--max-output-length-recoveries-per-iteration", type=int, default=2)
     _add_local_provider_options(isolated, include_key=True)
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
@@ -451,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_stalled_turns=args.max_stalled_turns,
                 rollover_context_tokens=_rollover_context_tokens(args),
                 rollover_provider_requests=args.rollover_provider_requests,
+                max_output_length_recoveries_per_iteration=args.max_output_length_recoveries_per_iteration,
                 claude_tools=args.claude_tools,
                 **_local_provider_kwargs(args),
             ))
@@ -518,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_stalled_turns=args.max_stalled_turns,
                 rollover_context_tokens=_rollover_context_tokens(args),
                 rollover_provider_requests=args.rollover_provider_requests,
+                max_output_length_recoveries_per_iteration=args.max_output_length_recoveries_per_iteration,
                 claude_tools=args.claude_tools,
                 local_api_key_file=args.local_api_key_file,
                 **_local_provider_kwargs(args),

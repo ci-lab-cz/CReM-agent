@@ -400,6 +400,7 @@ class AutonomousConfig:
     # trigger; the request cap is a deterministic fallback if usage stops being reported.
     rollover_context_tokens: int | None = None
     rollover_provider_requests: int = 0
+    max_output_length_recoveries_per_iteration: int = 2
     agent: str = "codex"
     claude_executable: Path | None = None
     db_path: Path | None = None
@@ -460,6 +461,10 @@ class AutonomousConfig:
             raise ConfigurationError("rollover_context_tokens must be non-negative (0 disables)")
         if self.rollover_provider_requests < 0:
             raise ConfigurationError("rollover_provider_requests must be non-negative (0 disables)")
+        if (isinstance(self.max_output_length_recoveries_per_iteration, bool)
+                or not isinstance(self.max_output_length_recoveries_per_iteration, int)
+                or self.max_output_length_recoveries_per_iteration < 0):
+            raise ConfigurationError("max_output_length_recoveries_per_iteration must be non-negative")
         if self.agent == "claude" and self.claude_tools != "default":
             names = self.claude_tools.split(",")
             if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", n) for n in names):
@@ -1613,6 +1618,13 @@ class AutonomousRunner:
                         "details": exc.details,
                     }
                     failed_at = utcnow()
+                    if exc.details.get("category") == "OUTPUT_LENGTH_EXCEEDED":
+                        failure["details"] = {
+                            **exc.details, "telemetry": {
+                                **exc.details.get("telemetry", {}),
+                                "provider_session_id": session_id, "timestamp": failed_at,
+                            },
+                        }
                     failure_key = f"{invocation_id}:{sequence}:failure"
                     self._archive_provider_event(
                         session_id, failure, failed_at, event_key=failure_key,
@@ -1913,9 +1925,43 @@ class AutonomousRunner:
                         state["updated_at"] = utcnow()
                         _atomic_json(self.state_path, state)
 
-                exit_code, discovered, telemetry = self._run_turn(
-                    state, prompt, persist_session, session_token=turn_session_token
-                )
+                try:
+                    exit_code, discovered, telemetry = self._run_turn(
+                        state, prompt, persist_session, session_token=turn_session_token
+                    )
+                except LocalProviderError as exc:
+                    if exc.details.get("category") != "OUTPUT_LENGTH_EXCEEDED":
+                        raise
+                    current = self._tool_call("inspect_run_state", {})
+                    if current["stopped"]:
+                        raise
+                    # The service checkpoints and enforces the persisted cap atomically.
+                    # No further request is sent to the failed conversation.
+                    recovery_session_id = state.get("session_id")
+                    try:
+                        if not self._retire_current_session(
+                            state, "OUTPUT_LENGTH_EXCEEDED",
+                            max_output_length_recoveries_per_iteration=(
+                                self.config.max_output_length_recoveries_per_iteration
+                            ),
+                        ):
+                            raise StateError("output-length recovery has no active session")
+                    except Exception as recovery_error:
+                        self._archive_provider_event(
+                            recovery_session_id, {
+                                "type": "local.recovery.failed",
+                                "reason": "OUTPUT_LENGTH_EXCEEDED",
+                                "iteration_id": (current.get("latest_iteration") or {}).get("iteration_id"),
+                                "error": type(recovery_error).__name__,
+                                "status": "FAILED",
+                                "recovery_cap": self.config.max_output_length_recoveries_per_iteration,
+                            }, utcnow(), event_key=f"output-recovery:{secrets.token_hex(16)}",
+                            provider_invocation_id=secrets.token_hex(16), provider_turn_index=None,
+                        )
+                        raise
+                    current_state = self._tool_call("inspect_run_state", {})
+                    previous_fingerprint = self._progress_fingerprint(current_state)
+                    continue
                 state["observed_context_tokens"] = telemetry["observed_context_tokens"]
                 state["provider_requests_since_rollover"] = (
                     int(state.get("provider_requests_since_rollover", 0))

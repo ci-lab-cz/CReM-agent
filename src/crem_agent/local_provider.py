@@ -302,12 +302,43 @@ class LocalHTTPProvider:
             raise LocalProviderError("local chat response has no choice", category="MALFORMED_RESPONSE")
         message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
+
+        def length_error() -> LocalProviderError:
+            # Read only allowlisted metadata; never retain partial actions or reasoning text.
+            usage = response.get("usage")
+            usage = usage if isinstance(usage, dict) else {}
+            details = usage.get("completion_tokens_details")
+            details = details if isinstance(details, dict) else {}
+
+            def counter(source: dict, name: str) -> int | None:
+                value = source.get(name)
+                return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+            def identifier(value: object) -> str | None:
+                return value if (isinstance(value, str) and 0 < len(value) <= 256
+                                 and not any(ord(c) < 32 for c in value)) else None
+
+            return LocalProviderError(
+                "local model exhausted its output budget before returning an action",
+                category="OUTPUT_LENGTH_EXCEEDED",
+                details={"telemetry": {
+                    "provider": "local", "model": identifier(response.get("model")),
+                    "configured_model": self.config.model,
+                    "request_id": identifier(response.get("id")), "finish_reason": "length",
+                    "input_tokens": counter(usage, "prompt_tokens"),
+                    "output_tokens": counter(usage, "completion_tokens"),
+                    "reasoning_tokens": counter(details, "reasoning_tokens"),
+                    "total_tokens": counter(usage, "total_tokens"),
+                    "cache_read_input_tokens": counter(usage, "cache_read_input_tokens"),
+                    "cache_creation_input_tokens": counter(usage, "cache_creation_input_tokens"),
+                    "max_output_tokens": payload["max_tokens"],
+                    "final_text_length": len(content) if isinstance(content, str) else None,
+                }},
+            )
+
         if not isinstance(content, str) or not content.strip():
             if choices[0].get("finish_reason") == "length":
-                raise LocalProviderError(
-                    "local model exhausted its output budget before returning an action",
-                    category="OUTPUT_LENGTH_EXCEEDED",
-                )
+                raise length_error()
             raise LocalProviderError(
                 "local chat response has no final text content", category="MALFORMED_RESPONSE"
             )
@@ -315,10 +346,7 @@ class LocalHTTPProvider:
             action = json.loads(content)
         except json.JSONDecodeError as exc:
             if choices[0].get("finish_reason") == "length":
-                raise LocalProviderError(
-                    "local model exhausted its output budget before returning an action",
-                    category="OUTPUT_LENGTH_EXCEEDED",
-                ) from exc
+                raise length_error() from exc
             raise LocalProviderError("local model did not return a JSON action", category="MALFORMED_RESPONSE") from exc
         self._validate_action(action)
         usage = response.get("usage")

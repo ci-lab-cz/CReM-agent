@@ -605,8 +605,16 @@ def test_local_provider_classifies_output_budget_exhaustion_without_reasoning_le
 
     assert captured.value.details == {
         "category": "OUTPUT_LENGTH_EXCEEDED", "retryable": False,
+        "telemetry": {
+            "provider": "local", "model": "gpt-oss-120b", "configured_model": "gpt-oss-120b",
+            "request_id": None, "finish_reason": "length", "input_tokens": 10,
+            "output_tokens": 8_192, "reasoning_tokens": None, "total_tokens": None,
+            "cache_read_input_tokens": None, "cache_creation_input_tokens": None,
+            "max_output_tokens": 8_192, "final_text_length": None,
+        },
     }
     assert "private reasoning" not in str(captured.value)
+    assert "private reasoning" not in json.dumps(captured.value.details)
 
 
 def test_local_provider_bounds_model_metadata_and_action_message():

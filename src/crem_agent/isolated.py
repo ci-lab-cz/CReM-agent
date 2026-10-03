@@ -94,6 +94,7 @@ class IsolatedRunConfig:
     max_stalled_turns: int = 3
     rollover_context_tokens: int | None = None
     rollover_provider_requests: int = 20
+    max_output_length_recoveries_per_iteration: int = 2
     claude_tools: str = "Bash,Read,Write"
     local_base_url: str | None = None
     local_allow_remote: bool = False
@@ -128,6 +129,7 @@ class IsolatedRunConfig:
             max_stalled_turns=self.max_stalled_turns,
             rollover_context_tokens=self.rollover_context_tokens,
             rollover_provider_requests=self.rollover_provider_requests,
+            max_output_length_recoveries_per_iteration=self.max_output_length_recoveries_per_iteration,
             claude_tools=self.claude_tools,
             local_base_url=self.local_base_url,
             local_allow_remote=self.local_allow_remote,
@@ -1335,6 +1337,7 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             "--max-stalled-turns", str(config.max_stalled_turns),
             "--rollover-context-size", str(config.rollover_context_tokens),
             "--rollover-provider-requests", str(config.rollover_provider_requests),
+            "--max-output-length-recoveries-per-iteration", str(config.max_output_length_recoveries_per_iteration),
             "--claude-tools", config.claude_tools,
         ]
         if config.agent == "local":

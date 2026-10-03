@@ -280,6 +280,21 @@ the successful-docking budget is exhausted.
 
 ### Mid-iteration rollover
 
+For the local OpenAI-compatible adapter, an explicitly classified
+`OUTPUT_LENGTH_EXCEEDED` also triggers recovery, even with optional rollover disabled.
+Safe failure telemetry is archived before propagation. The service atomically reuses a
+valid current-session checkpoint or rebuilds an audited continuation from SQLite and
+the latest valid strategy checkpoint, then retires the failed session. The successor
+gets the normal bounded continuation, not the failed transcript or partial action.
+Conversation-only state absent from persisted checkpoints is explicitly marked incomplete.
+
+`--max-output-length-recoveries-per-iteration` defaults to `2`; `0` disables this recovery.
+Retirement records enforce the cap across runner restarts and link the old session,
+checkpoint, attempt, and successor. A third length failure, checkpoint failure, or
+unrelated provider error still fails explicitly while preserving scientific state.
+Missing failed-response token counters remain null; the existing aggregate usage
+accounting is unchanged. No provider output or reasoning limits are adjusted.
+
 Completed-iteration rollover only helps if iterations complete. The runner therefore
 also checks context and request counts whenever a provider invocation returns while an
 iteration remains open.

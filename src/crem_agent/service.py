@@ -974,6 +974,20 @@ class AgentService:
                 (session_id, provider, model, tool_surface, provider_metadata_json,
                  token_sha256, now, start_iteration),
             )
+            retired = conn.execute(
+                """SELECT session_id,retirement_reason,provider_metadata_json
+                   FROM agent_provider_sessions WHERE status='RETIRED'
+                   ORDER BY retired_at DESC,rowid DESC LIMIT 1"""
+            ).fetchone()
+            if retired is not None and retired["retirement_reason"] == "OUTPUT_LENGTH_EXCEEDED":
+                retired_metadata = json.loads(retired["provider_metadata_json"])
+                recovery = retired_metadata.get("output_length_recovery")
+                if isinstance(recovery, dict) and recovery.get("successor_session_id") is None:
+                    recovery.update({"successor_session_id": session_id, "status": "RECOVERED"})
+                    conn.execute(
+                        "UPDATE agent_provider_sessions SET provider_metadata_json=? WHERE session_id=?",
+                        (canonical_json(retired_metadata), retired["session_id"]),
+                    )
             conn.commit()
         return {
             "session_id": session_id, "provider": provider, "model": model,
@@ -1239,9 +1253,9 @@ class AgentService:
                 "bytes": len(serialized.encode())}
 
     def _hard_capacity_recovery_checkpoint(
-        self, conn, iteration: int, capacity_evidence: dict,
+        self, conn, iteration: int, capacity_evidence: dict, *, mode: str = "HARD_CONTEXT_CAPACITY",
     ) -> tuple[str, str]:
-        """Rebuild an auditable continuation when no provider request can fit."""
+        """Rebuild an auditable continuation when the failed provider cannot checkpoint."""
         previous = conn.execute(
             """SELECT checkpoint_id,checkpoint_json,checkpoint_sha256
                FROM agent_session_checkpoints WHERE iteration_id=?
@@ -1277,10 +1291,10 @@ class AgentService:
             ),
             "in_flight": {},
             "recovery": {
-                "mode": "HARD_CONTEXT_CAPACITY",
+                "mode": mode,
                 "conversation_state_complete": False,
                 "source_checkpoint_id": source_checkpoint_id,
-                "capacity_evidence": capacity_evidence,
+                ("capacity_evidence" if mode == "HARD_CONTEXT_CAPACITY" else "output_length_evidence"): capacity_evidence,
                 "instruction": "reconstruct current work from authoritative run state",
             },
         }
@@ -1294,15 +1308,20 @@ class AgentService:
         projected_context_tokens: int | None = None,
         threshold_tokens: int | None = None,
         provider_requests: int | None = None,
+        max_output_length_recoveries_per_iteration: int = 2,
     ) -> dict:
         """Retire after a persisted or explicitly synthesized continuation."""
         if reason not in {
-            "CONTEXT_THRESHOLD", "TURN_THRESHOLD", "HARD_CONTEXT_CAPACITY",
+            "CONTEXT_THRESHOLD", "TURN_THRESHOLD", "HARD_CONTEXT_CAPACITY", "OUTPUT_LENGTH_EXCEEDED",
         }:
             raise ConfigurationError(
                 "retirement reason must be CONTEXT_THRESHOLD, TURN_THRESHOLD, "
-                "or HARD_CONTEXT_CAPACITY"
+                "HARD_CONTEXT_CAPACITY, or OUTPUT_LENGTH_EXCEEDED"
             )
+        if (isinstance(max_output_length_recoveries_per_iteration, bool)
+                or not isinstance(max_output_length_recoveries_per_iteration, int)
+                or max_output_length_recoveries_per_iteration < 0):
+            raise ConfigurationError("max_output_length_recoveries_per_iteration must be non-negative")
         capacity_values = {
             "observed_context_tokens": observed_context_tokens,
             "projected_context_tokens": projected_context_tokens,
@@ -1334,18 +1353,32 @@ class AgentService:
             conn.execute("BEGIN IMMEDIATE")
             self.repo._require_active_run(conn)
             active = conn.execute(
-                "SELECT session_id FROM agent_provider_sessions WHERE status='ACTIVE'"
+                "SELECT * FROM agent_provider_sessions WHERE status='ACTIVE'"
             ).fetchone()
-            if active is None or active[0] != session_id:
+            if active is None or active["session_id"] != session_id:
                 raise StateError("only the active provider session can be retired")
             iteration = conn.execute(
                 """SELECT iteration_id FROM agent_iterations
                    WHERE status NOT IN ('COMPLETE','FAILED','ABORTED')
                    ORDER BY iteration_id DESC LIMIT 1"""
             ).fetchone()
+            recovery_attempt = None
+            if reason == "OUTPUT_LENGTH_EXCEEDED":
+                count = conn.execute(
+                    """SELECT COUNT(*) FROM agent_provider_sessions
+                       WHERE retirement_reason='OUTPUT_LENGTH_EXCEEDED' AND end_iteration IS ?""",
+                    (iteration[0] if iteration else None,),
+                ).fetchone()[0]
+                if count >= max_output_length_recoveries_per_iteration:
+                    raise StateError(
+                        f"OUTPUT_LENGTH_EXCEEDED: iteration={iteration[0] if iteration else 'none'}, "
+                        f"attempted_recoveries={count}, cap={max_output_length_recoveries_per_iteration}, "
+                        f"provider={active['provider']}, model={active['model']}"
+                    )
+                recovery_attempt = int(count) + 1
             checkpoint = (
                 conn.execute(
-                    """SELECT checkpoint_id FROM agent_session_checkpoints
+                    """SELECT * FROM agent_session_checkpoints
                        WHERE session_id=? AND iteration_id=?
                        ORDER BY checkpoint_id DESC LIMIT 1""",
                     (session_id, iteration[0]),
@@ -1359,7 +1392,7 @@ class AgentService:
                     "hard-cap retirement is unnecessary when the current session has a checkpoint"
                 )
             if iteration is not None and checkpoint is None:
-                if reason != "HARD_CONTEXT_CAPACITY":
+                if reason not in {"HARD_CONTEXT_CAPACITY", "OUTPUT_LENGTH_EXCEEDED"}:
                     raise StateError(
                         "refusing to retire a session that has not checkpointed its open iteration"
                     )
@@ -1367,20 +1400,45 @@ class AgentService:
                 # checkpoint request exceeds the hard input cap. Preserve the newest
                 # previously persisted policy sections when possible, rebuild every
                 # authoritative section from SQLite, and mark the loss of any newer
-                # conversation-only state explicitly. This is the only retirement
-                # path allowed to synthesize a checkpoint.
+                # conversation-only state explicitly. Output-length exhaustion uses
+                # the same audited recovery rather than querying the failed session again.
                 serialized, digest = self._hard_capacity_recovery_checkpoint(
-                    conn, int(iteration[0]), capacity_values,
+                    conn, int(iteration[0]),
+                    capacity_values if reason == "HARD_CONTEXT_CAPACITY" else {
+                        "attempt": recovery_attempt,
+                        "cap": max_output_length_recoveries_per_iteration,
+                    }, mode=reason,
                 )
-                conn.execute(
+                cursor = conn.execute(
                     """INSERT INTO agent_session_checkpoints(
                        iteration_id,session_id,trigger,observed_context_tokens,
                        provider_requests,checkpoint_json,checkpoint_sha256,created_at)
-                       VALUES (?,?,'CONTEXT_THRESHOLD',?,?,?,?,?)""",
-                    (iteration[0], session_id, observed_context_tokens, provider_requests,
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    (iteration[0], session_id,
+                     "CONTEXT_THRESHOLD" if reason == "HARD_CONTEXT_CAPACITY" else "TURN_THRESHOLD",
+                     observed_context_tokens, provider_requests,
                      serialized, digest, utcnow()),
                 )
+                checkpoint = conn.execute(
+                    "SELECT * FROM agent_session_checkpoints WHERE checkpoint_id=?",
+                    (cursor.lastrowid,),
+                ).fetchone()
+            if reason == "OUTPUT_LENGTH_EXCEEDED" and checkpoint is not None:
+                if hashlib.sha256(checkpoint["checkpoint_json"].encode()).hexdigest() != checkpoint["checkpoint_sha256"]:
+                    raise StateError("cannot recover output-length exhaustion from an invalid checkpoint")
             now = utcnow()
+            if reason == "OUTPUT_LENGTH_EXCEEDED":
+                provider_metadata = json.loads(active["provider_metadata_json"])
+                provider_metadata["output_length_recovery"] = {
+                    "attempt": recovery_attempt, "cap": max_output_length_recoveries_per_iteration,
+                    "iteration_id": int(iteration[0]) if iteration else None,
+                    "checkpoint_id": int(checkpoint["checkpoint_id"]) if checkpoint else None,
+                    "recovered_at": now, "status": "AWAITING_SUCCESSOR", "successor_session_id": None,
+                }
+                conn.execute(
+                    "UPDATE agent_provider_sessions SET provider_metadata_json=? WHERE session_id=?",
+                    (canonical_json(provider_metadata), session_id),
+                )
             conn.execute(
                 """UPDATE agent_provider_sessions
                    SET status='RETIRED',retired_at=?,retirement_reason=?,end_iteration=?

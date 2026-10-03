@@ -195,6 +195,7 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
     assert command[command.index("--") + 1:command.index("--") + 3] == [
         "/workspace/tool/bin/crem-agent", "run",
     ]
+    assert command[command.index("--max-output-length-recoveries-per-iteration") + 1] == "2"
     sandbox_path = command[command.index("PATH") + 1].split(":")
     assert sandbox_path.index("/usr/bin") < sandbox_path.index("/workspace/analysis-env/bin")
 
