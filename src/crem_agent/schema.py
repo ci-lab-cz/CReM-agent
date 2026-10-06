@@ -159,7 +159,7 @@ def _create_base(conn: sqlite3.Connection) -> None:
             max_ringless_fraction REAL NOT NULL,
             store_shortlist INTEGER NOT NULL,
             ncpu INTEGER NOT NULL,
-            session_rollover_every INTEGER NOT NULL DEFAULT 1
+            session_rollover_every INTEGER NOT NULL DEFAULT 0
               CHECK (session_rollover_every >= 0),
             config_json TEXT NOT NULL,
             final_stop_reason TEXT,

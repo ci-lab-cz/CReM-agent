@@ -209,7 +209,9 @@ def test_isolated_server_enforces_provider_generation_capabilities(tmp_path, run
     """Retired providers cannot mutate, even if they retain the normal socket."""
     store = _store_with_run(tmp_path, run_db)
     with connect(store.db_path("test-run")) as conn:
-        conn.execute("UPDATE run_metadata SET agent_model='test-model',n_seeds=1")
+        conn.execute(
+            "UPDATE run_metadata SET agent_model='test-model',n_seeds=1,session_rollover_every=1"
+        )
     add_seed(RunRepository(store.db_path("test-run")))
     manager = "m" * 43
     token_a = "a" * 43

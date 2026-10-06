@@ -75,8 +75,7 @@ crem-agent isolated-run \
   --receptor /path/to/LTA4H-P09960/receptor.pdbqt \
   --protein-h /path/to/LTA4H-P09960/protein_h.pdb \
   --agent codex --model gpt-5.4-mini --effort low \
-  --max-successful-dockings 50 --max-dock-batch 10 \
-  --session-rollover-every 1
+  --max-successful-dockings 50 --max-dock-batch 10
 ```
 
 It preflights isolation and provider authentication inside the real mount policy, then
@@ -89,17 +88,14 @@ outside the namespace and are reachable only through typed socket calls.
 See [autonomous runner](docs/autonomous-runner.md) for the mount policy, rollover, history
 retrieval, and log locations.
 
-To keep one provider session for a short run, choose this when creating the run instead
-of setting an artificially large rollover interval:
+New runs keep one provider session by default. The default is equivalent to:
 
 ```text
 --no-session-rollover --rollover-context-size 0 --rollover-provider-requests 0
 ```
 
-The first flag disables completed-iteration rollover; the other two disable the
-mid-iteration context/request triggers. The completed-iteration policy is immutable on
-resume. A provider's own context limit still applies, so a long run may not fit in one
-session.
+The completed-iteration policy is immutable on resume. A provider's own context limit
+still applies, so a long run may not fit in one session.
 
 ### Local LLM through an OpenAI-compatible endpoint
 
@@ -191,13 +187,14 @@ replacement, permission changes, protocol changes, and deterministic-code modifi
 
 ## Context cost
 
-Provider cost is dominated by context re-read per turn, not by output. Two launcher
-controls bound it, both measured against a real pilot run:
+Provider cost is dominated by context re-read per turn, not by output. Session rollover
+is disabled by default. Enable either of these controls when a run should reset its
+provider session before the provider's own compaction becomes necessary:
 
 ```text
 --rollover-context-size 64000        checkpoint and roll the session over after an
 --rollover-provider-requests 20      invocation reaches this size, or after this many
-                                     provider requests (0 disables either trigger)
+                                     provider requests (both default to 0 / disabled)
 --claude-tools Bash,Read,Write       built-in Claude tools actually loaded
                                      ("default" restores Claude's full set)
 ```

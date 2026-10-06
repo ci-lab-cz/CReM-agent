@@ -226,9 +226,10 @@ Provider transcripts grow with every tool result. Resuming one session for a who
 therefore makes later turns repeatedly reread an increasingly large context. A compact
 file alone cannot prevent that growth while the same provider session remains active.
 
-The default immutable run policy is `--session-rollover-every 1` for Claude and
-Codex. Local models instead default to no completed-iteration rollover: their
-context is reset only by the configured context/request safeguards. When
+The default immutable run policy disables rollover for every provider. Set
+`--session-rollover-every N`, `--rollover-context-size N`, or
+`--rollover-provider-requests N` to opt in to completed-iteration, context, or
+request-count rollover. When
 `finish_iteration` successfully completes an eligible iteration, one SQLite transaction
 reconciles its counters, stores its state snapshot, builds a canonical handoff, records
 the rollover, and marks the active provider session `RETIRED`. Eligibility requires no
@@ -260,10 +261,10 @@ registered. The runner consults SQLite before every resume, so a crash after ret
 but before updating disposable `orchestrator.json` cannot accidentally resume the old
 session. The new session receives a short instruction to read the contract, inspect the
 run, retrieve the current handoff, and verify its hash. Use
-`--session-rollover-every N` for a wider boundary or `--no-session-rollover` to disable
-completed-iteration rollover. To disable the separate mid-iteration triggers too, set
-`--rollover-context-size 0 --rollover-provider-requests 0`. No rollover is created once
-the successful-docking budget is exhausted.
+`--session-rollover-every N` for a completed-iteration boundary. The default is
+equivalent to `--no-session-rollover --rollover-context-size 0
+--rollover-provider-requests 0`. No rollover is created once the successful-docking
+budget is exhausted.
 
 ### Mid-iteration rollover
 
@@ -274,8 +275,8 @@ iteration remains open.
 Two additional triggers therefore apply while an iteration is open:
 
 ```text
-observed_context_tokens   >= --rollover-context-size        (default 64000)
-provider_requests         >= --rollover-provider-requests   (default 20)
+observed_context_tokens   >= --rollover-context-size        (disabled by default)
+provider_requests         >= --rollover-provider-requests   (disabled by default)
 ```
 
 The context trigger is primary because it measures the actual cost; it reads the

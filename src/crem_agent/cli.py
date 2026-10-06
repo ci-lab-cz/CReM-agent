@@ -68,13 +68,13 @@ def _local_provider_kwargs(args) -> dict:
 def _rollover_context_tokens(args) -> int:
     if args.rollover_context_tokens is not None:
         return args.rollover_context_tokens
-    return 24_576 if args.agent == "local" else 64_000
+    return 0
 
 
 def _session_rollover_every(args, provider: str) -> int:
     if args.session_rollover_every is not None:
         return args.session_rollover_every
-    return 0 if provider == "local" else 1
+    return 0
 
 
 def _bounded_payload_text(text: str) -> str:
@@ -175,7 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     init_rollover = init.add_mutually_exclusive_group()
     init_rollover.add_argument(
         "--session-rollover-every", type=int, default=None, metavar="N",
-        help="start a fresh session every N completed iterations (default: 1; local: disabled)",
+        help="start a fresh session every N completed iterations (default: disabled)",
     )
     init_rollover.add_argument(
         "--no-session-rollover", dest="session_rollover_every",
@@ -208,8 +208,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="fail resumably after this many no-progress Codex turns")
     run.add_argument("--rollover-context-size", dest="rollover_context_tokens",
                      type=int, default=None,
-                     help="checkpoint/roll over at this context size (default: 64000; local: 24576)")
-    run.add_argument("--rollover-provider-requests", type=int, default=20,
+                     help="checkpoint/roll over at this context size (default: disabled)")
+    run.add_argument("--rollover-provider-requests", type=int, default=0,
                      help="deterministic fallback trigger when provider usage is "
                           "unreported; 0 disables the request cap")
     run.add_argument("--claude-tools", default="Bash,Read,Write",
@@ -257,7 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
     isolated_rollover = isolated.add_mutually_exclusive_group()
     isolated_rollover.add_argument(
         "--session-rollover-every", type=int, default=None, metavar="N",
-        help="start a fresh session every N completed iterations (default: 1; local: disabled)",
+        help="start a fresh session every N completed iterations (default: disabled)",
     )
     isolated_rollover.add_argument(
         "--no-session-rollover", dest="session_rollover_every",
@@ -283,7 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--max-stalled-turns", type=int, default=3)
     isolated.add_argument("--rollover-context-size", dest="rollover_context_tokens",
                           type=int, default=None)
-    isolated.add_argument("--rollover-provider-requests", type=int, default=20)
+    isolated.add_argument("--rollover-provider-requests", type=int, default=0)
     isolated.add_argument("--claude-tools", default="Bash,Read,Write")
     _add_local_provider_options(isolated, include_key=True)
     call = sub.add_parser("call")
@@ -404,9 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                 args, kwargs["agent_provider"],
             )
             if kwargs["rollover_context_tokens"] is None:
-                kwargs["rollover_context_tokens"] = (
-                    24_576 if kwargs["agent_provider"] == "local" else 64_000
-                )
+                kwargs["rollover_context_tokens"] = 0
             if kwargs.get("ncpu") is None:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)

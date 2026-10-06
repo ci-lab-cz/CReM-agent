@@ -63,7 +63,10 @@ def test_observed_context_is_per_request_not_cumulative():
 def test_rollover_trigger_uses_context_with_a_request_fallback(state, due, tmp_path):
     from crem_agent.autonomous import AutonomousRunner
     runner = AutonomousRunner.__new__(AutonomousRunner)
-    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path))
+    runner.config = AutonomousConfig(
+        run_id="r", analysis_prefix=_prefix(tmp_path),
+        rollover_context_tokens=64_000, rollover_provider_requests=20,
+    )
     assert runner._context_rollover_due(state) is due
 
 
@@ -81,7 +84,10 @@ def test_checkpoint_retirement_preserves_context_trigger_after_small_checkpoint_
     from crem_agent.autonomous import AutonomousRunner
 
     runner = AutonomousRunner.__new__(AutonomousRunner)
-    runner.config = AutonomousConfig(run_id="r", analysis_prefix=_prefix(tmp_path))
+    runner.config = AutonomousConfig(
+        run_id="r", analysis_prefix=_prefix(tmp_path),
+        rollover_context_tokens=64_000, rollover_provider_requests=20,
+    )
     runner.management_token = None
     runner.state_path = tmp_path / "state.json"
     state = {
@@ -268,6 +274,7 @@ def test_rollover_retires_session_when_no_iteration_is_open(tmp_path, monkeypatc
     runner = AutonomousRunner.__new__(AutonomousRunner)
     runner.config = AutonomousConfig(
         run_id="r", analysis_prefix=_prefix(tmp_path), agent="local",
+        rollover_context_tokens=64_000, rollover_provider_requests=20,
     )
     runner.state_path = tmp_path / "state.json"
     state = {
@@ -755,6 +762,8 @@ def test_request_cap_counts_turns_even_when_usage_is_absent(tmp_path, monkeypatc
 
 def test_a_completed_iteration_supersedes_its_own_checkpoint(run_db, repo):
     """A finalized iteration must never be handed back as still open."""
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=1")
     service, iteration = _open_run(run_db, repo)
     service.record_open_iteration_checkpoint(
         iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())

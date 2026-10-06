@@ -49,9 +49,9 @@ class RunConfig:
 
     def __post_init__(self) -> None:
         if self.session_rollover_every is None:
-            object.__setattr__(
-                self, "session_rollover_every", 0 if self.agent_provider == "local" else 1,
-            )
+            object.__setattr__(self, "session_rollover_every", 0)
+        if self.rollover_context_tokens is None:
+            object.__setattr__(self, "rollover_context_tokens", 0)
 
     def validate(self) -> None:
         if not self.crem_db.is_file():

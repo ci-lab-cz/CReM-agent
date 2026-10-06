@@ -396,10 +396,9 @@ class AutonomousConfig:
     codex_executable: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
-    # Context size is the real driver of provider cost, so it is the primary rollover
-    # trigger; the request cap is a deterministic fallback if usage stops being reported.
+    # Rollover is opt-in. Explicit thresholds still bound an unusually long session.
     rollover_context_tokens: int | None = None
-    rollover_provider_requests: int = 20
+    rollover_provider_requests: int = 0
     agent: str = "codex"
     claude_executable: Path | None = None
     db_path: Path | None = None
@@ -425,9 +424,7 @@ class AutonomousConfig:
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
-            object.__setattr__(
-                self, "rollover_context_tokens", 24_576 if self.agent == "local" else 64_000,
-            )
+            object.__setattr__(self, "rollover_context_tokens", 0)
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.run_id):

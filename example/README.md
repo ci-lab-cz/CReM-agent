@@ -46,17 +46,9 @@ This is a local (non-PBS) example using the same test budget as the recent runs:
 10 initial seeds, at most 10 dockings per iteration, and 70 successful dockings.
 The provider is Claude subscription mode with Sonnet and low effort.
 
-For a short test without planned session rollover, start a **new** run with:
-
-```bash
-NO_SESSION_ROLLOVER=1 bash ./example/run_lta4h_claude_sonnet_70.sh
-```
-
-This sets `--no-session-rollover`, `--rollover-context-size 0`, and
-`--rollover-provider-requests 0`. The first flag disables completed-iteration
-rollover; the others disable mid-iteration rollover triggers. The rollover policy
-cannot be changed when resuming an existing run. The provider's own context limit
-still applies, so use this only when the run is expected to fit in one session.
+The launcher keeps one provider session by default. Set `NO_SESSION_ROLLOVER=0` to opt
+into rollover after every completed iteration. The rollover policy cannot be changed when
+resuming an existing run. The provider's own context limit still applies.
 
 The launcher creates the disposable Bubblewrap workspace and persistent service
 state itself. It does not use `sudo`, change permissions, or copy the 44 GB CReM

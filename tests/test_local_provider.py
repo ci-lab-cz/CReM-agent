@@ -535,7 +535,7 @@ def test_local_cli_selection_and_context_default():
         "--local-base-url", "http://127.0.0.1:8080/v1",
     ])
     assert args.agent == "local"
-    assert _rollover_context_tokens(args) == 24_576
+    assert _rollover_context_tokens(args) == 0
 
 
 def test_local_autonomous_config_accepts_only_vllm_reasoning_effort(tmp_path):
@@ -554,11 +554,15 @@ def test_local_autonomous_config_accepts_only_vllm_reasoning_effort(tmp_path):
         replace(config, effort="xhigh").validate()
 
 
-def test_local_programmatic_config_uses_local_context_default():
-    assert AutonomousConfig(run_id="local-r0", agent="local").rollover_context_tokens == 24_576
-    assert AutonomousConfig(run_id="codex-r0").rollover_context_tokens == 64_000
+def test_programmatic_configs_disable_rollover_by_default():
+    assert AutonomousConfig(run_id="local-r0", agent="local").rollover_context_tokens == 0
+    assert AutonomousConfig(run_id="codex-r0").rollover_context_tokens == 0
+    assert AutonomousConfig(run_id="codex-r0").rollover_provider_requests == 0
     assert RunConfig(output_db=Path("run.sqlite"), crem_db=Path("v2.db"),
                      agent_provider="local").session_rollover_every == 0
+    assert RunConfig(output_db=Path("run.sqlite"), crem_db=Path("v2.db"),
+                     agent_provider="codex").session_rollover_every == 0
+    assert RunConfig(output_db=Path("run.sqlite"), crem_db=Path("v2.db")).rollover_context_tokens == 0
 
 
 def test_local_rollover_threshold_reserves_output_context(tmp_path):

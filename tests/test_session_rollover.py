@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from crem_agent.cli import _session_rollover_every, build_parser
+from crem_agent.cli import _rollover_context_tokens, _session_rollover_every, build_parser
 from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationError,
                                SessionRolloverRequiredError, StateError)
 from crem_agent.schema import connect
@@ -14,6 +14,13 @@ from conftest import add_candidate, add_seed, issue_candidate_token
 
 SESSION_1 = "session-00000001"
 SESSION_2 = "session-00000002"
+
+
+@pytest.fixture(autouse=True)
+def _enable_rollover_for_rollover_tests(run_db):
+    """These lifecycle cases exercise an explicitly enabled rollover policy."""
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=1")
 
 
 def _state(**extra):
@@ -139,6 +146,23 @@ def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, 
         ).fetchone()[0]
     assert tuple(session) == ("RETIRED", iteration)
     assert snapshot == 1
+
+
+def test_default_policy_keeps_the_provider_session_active(run_db, repo):
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=0")
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+
+    result = service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    assert result["session_rollover_required"] is False
+    assert service.get_current_handoff() is None
+    assert service.list_provider_sessions()["sessions"][0]["status"] == "ACTIVE"
 
 
 def test_rollover_failure_rolls_back_iteration_snapshot_and_session(run_db, repo, monkeypatch):
@@ -453,8 +477,14 @@ def test_session_rollover_cli_defaults_and_overrides():
         "isolated-run", "--run", "test", "--workspace-root", "/tmp/work",
         "--crem-db", "/tmp/v2.db", "--model", "test-model",
     ]
-    assert _session_rollover_every(parser.parse_args(common), "codex") == 1
-    assert _session_rollover_every(parser.parse_args([*common, "--agent", "local"]), "local") == 0
+    hosted = parser.parse_args(common)
+    local = parser.parse_args([*common, "--agent", "local"])
+    assert _session_rollover_every(hosted, "codex") == 0
+    assert _session_rollover_every(local, "local") == 0
+    assert _rollover_context_tokens(hosted) == 0
+    assert _rollover_context_tokens(local) == 0
+    assert hosted.rollover_provider_requests == 0
+    assert local.rollover_provider_requests == 0
     assert parser.parse_args([*common, "--session-rollover-every", "5"]).session_rollover_every == 5
     assert parser.parse_args([*common, "--no-session-rollover"]).session_rollover_every == 0
 

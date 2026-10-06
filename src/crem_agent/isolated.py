@@ -92,7 +92,7 @@ class IsolatedRunConfig:
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
     rollover_context_tokens: int | None = None
-    rollover_provider_requests: int = 20
+    rollover_provider_requests: int = 0
     claude_tools: str = "Bash,Read,Write"
     local_base_url: str | None = None
     local_api_key_file: Path | None = None
@@ -109,9 +109,7 @@ class IsolatedRunConfig:
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
-            object.__setattr__(
-                self, "rollover_context_tokens", 24_576 if self.agent == "local" else 64_000,
-            )
+            object.__setattr__(self, "rollover_context_tokens", 0)
 
     def validate(self) -> None:
         validate_run_id(self.run_id)
