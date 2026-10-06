@@ -33,6 +33,7 @@ from crem_agent.isolated import (
     _record_provider_home,
     _run_child,
     _terminate_process_group,
+    _wait_for_service,
     _validate_claude_cli_capabilities,
     discover_provider_runtime,
     preflight_isolated_provider,
@@ -1025,6 +1026,39 @@ def test_service_cleanup_kills_process_group_after_deadline(monkeypatch):
         (12345, signal.SIGTERM), ("join", 2),
         (12345, signal.SIGKILL), ("join", 2),
     ]
+
+
+def test_service_startup_timeout_reports_redacted_last_readiness_error(monkeypatch, tmp_path):
+    class Process:
+        exitcode = None
+
+        def is_alive(self):
+            return True
+
+    monotonic = iter((0.0, 0.0, 21.0))
+    monkeypatch.setattr("crem_agent.isolated.time.monotonic", lambda: next(monotonic))
+    monkeypatch.setattr(
+        "crem_agent.isolated.rpc_call",
+        lambda *_args: (_ for _ in ()).throw(
+            StateError("installed source differs; Authorization: Bearer test-secret")
+        ),
+    )
+
+    with pytest.raises(StateError, match="installed source differs") as error:
+        _wait_for_service(tmp_path / "agent.sock", "test-run", Process())
+    assert "test-secret" not in str(error.value)
+    assert "REDACTED" in str(error.value)
+
+
+def test_service_startup_exit_reports_child_exit_status(tmp_path):
+    class Process:
+        exitcode = 1
+
+        def is_alive(self):
+            return False
+
+    with pytest.raises(StateError, match=r"exit status 1"):
+        _wait_for_service(tmp_path / "agent.sock", "test-run", Process())
 
 
 def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
