@@ -40,6 +40,33 @@ experimental integrity before convenience or reproducibility.
 
 
 
+## Deferred: legacy PLIF foreign-key schema
+
+**Added:** 2026-10-03. **Status:** deferred by user; not blocking current agent runs.
+
+- **Issue:** `plif_res.mols_rowid` references the implicit `mols(rowid)`, which is
+  not a valid SQLite foreign-key target. Present since initial commit `92708b6`
+  (2026-09-01); discovered during the MetaCentrum pilot review.
+- **Current impact:** the agent does not write to this legacy table. The pilot
+  completed 3 seed and 10 generated-molecule dockings. `quick_check` and foreign-key
+  checks for the other 27 tables passed. Full `foreign_key_check` fails; legacy PLIF
+  writes or parent operations that exercise this relationship may also fail.
+- **Revisit when:** enabling legacy EasyDock PLIF persistence, requiring full
+  foreign-key validation, or observing a related runtime error. No schema change
+  or migration is needed for the current workflow while this remains deferred.
+- **Candidate fix:** make `rowid` an explicit `INTEGER PRIMARY KEY`, retain
+  `UNIQUE(id, stereo_id)`, and preserve all existing row IDs, data, indexes, and
+  triggers in a transactional rebuild. An in-memory reproduction passed FK checks,
+  PLIF joins, named-column EasyDock inserts, invalid-reference rejection, and
+  rollback on existing orphan references.
+- **Caveats/validation:** the extra visible column breaks EasyDock positional
+  `insert_db(..., cols=None)` calls, whose helper suppresses the SQL error. Define
+  insertion compatibility and test it before adopting the fix. Existing schema
+  guards reject older versions, so provide an explicit, audited migration path;
+  keep ordinary resume read-only and do not bypass immutable-source checks. Test
+  populated legacy databases, preserved row IDs/column order, orphan rejection,
+  rollback, migration version handling, and unchanged docking/analysis behavior.
+
 ## Remaining instruction suggestions
 
 ### Resume prompt: allow required rollover and checkpoint exits
