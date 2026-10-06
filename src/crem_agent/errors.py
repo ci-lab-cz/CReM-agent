@@ -34,6 +34,16 @@ class StateError(AgentToolError):
     pass
 
 
+class HardContextRefusalError(StateError):
+    """The local runner refused an oversized request before provider execution."""
+
+    error_code = "HARD_CONTEXT_REFUSAL"
+
+    def __init__(self, message: str, *, details: dict):
+        super().__init__(message)
+        self.details = details
+
+
 class SessionRolloverRequiredError(StateError):
     error_code = "SessionRolloverRequired"
 

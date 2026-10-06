@@ -28,6 +28,7 @@ from .crem_adapter import CReMDatabase
 from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
 from .errors import (AgentSessionAuthenticationError, ChemistryError,
                      ConfigurationError, DuplicateMoleculeError,
+                     HardContextRefusalError,
                      ImmutableProtocolDriftError, SessionRolloverRequiredError,
                      StateError)
 from .provider_usage import summarize_provider_events
@@ -979,9 +980,13 @@ class AgentService:
                    FROM agent_provider_sessions WHERE status='RETIRED'
                    ORDER BY retired_at DESC,rowid DESC LIMIT 1"""
             ).fetchone()
-            if retired is not None and retired["retirement_reason"] == "OUTPUT_LENGTH_EXCEEDED":
+            if retired is not None and retired["retirement_reason"] in {
+                    "OUTPUT_LENGTH_EXCEEDED", "HARD_CONTEXT_REFUSAL"}:
                 retired_metadata = json.loads(retired["provider_metadata_json"])
-                recovery = retired_metadata.get("output_length_recovery")
+                recovery = retired_metadata.get(
+                    "hard_context_recovery" if retired["retirement_reason"] == "HARD_CONTEXT_REFUSAL"
+                    else "output_length_recovery"
+                )
                 if isinstance(recovery, dict) and recovery.get("successor_session_id") is None:
                     recovery.update({"successor_session_id": session_id, "status": "RECOVERED"})
                     conn.execute(
@@ -1294,13 +1299,35 @@ class AgentService:
                 "mode": mode,
                 "conversation_state_complete": False,
                 "source_checkpoint_id": source_checkpoint_id,
-                ("capacity_evidence" if mode == "HARD_CONTEXT_CAPACITY" else "output_length_evidence"): capacity_evidence,
+                ("capacity_evidence" if mode in {"HARD_CONTEXT_CAPACITY", "HARD_CONTEXT_REFUSAL"}
+                 else "output_length_evidence"): capacity_evidence,
                 "instruction": "reconstruct current work from authoritative run state",
             },
         }
         validate_checkpoint_state(recovery_state)
         serialized = self._build_open_iteration_checkpoint(conn, iteration, recovery_state)
         return serialized, hashlib.sha256(serialized.encode()).hexdigest()
+
+    def _hard_context_progress_fingerprint(self, conn, iteration: int | None) -> str:
+        """Hash scientific rows, not provider/checkpoint activity or read-only calls.
+
+        Stream compact rows so this rare recovery check does not copy poses or
+        depend on a bounded handoff's truncation. Iteration changes reset the guard.
+        """
+        digest = hashlib.sha256()
+        queries = (
+            ("SELECT * FROM agent_iterations ORDER BY iteration_id DESC LIMIT 1", ()),
+            ("SELECT id,smi,docking_status,docking_score FROM mols "
+             "WHERE iteration IS ? OR parent_id IS NULL ORDER BY id", (iteration,)),
+            ("SELECT * FROM agent_candidate_tokens WHERE iteration_id IS ? ORDER BY token", (iteration,)),
+            ("SELECT * FROM agent_candidate_shortlist WHERE iteration_id IS ? ORDER BY candidate_smiles", (iteration,)),
+            ("SELECT * FROM agent_hypotheses WHERE iteration_id IS ? ORDER BY hypothesis_id", (iteration,)),
+        )
+        for query, params in queries:
+            digest.update(query.encode())
+            for row in conn.execute(query, params):
+                digest.update(canonical_json(dict(row)).encode())
+        return digest.hexdigest()
 
     def retire_provider_session(
         self, session_id: str, *, reason: str,
@@ -1313,10 +1340,11 @@ class AgentService:
         """Retire after a persisted or explicitly synthesized continuation."""
         if reason not in {
             "CONTEXT_THRESHOLD", "TURN_THRESHOLD", "HARD_CONTEXT_CAPACITY", "OUTPUT_LENGTH_EXCEEDED",
+            "HARD_CONTEXT_REFUSAL",
         }:
             raise ConfigurationError(
                 "retirement reason must be CONTEXT_THRESHOLD, TURN_THRESHOLD, "
-                "HARD_CONTEXT_CAPACITY, or OUTPUT_LENGTH_EXCEEDED"
+                "HARD_CONTEXT_CAPACITY, HARD_CONTEXT_REFUSAL, or OUTPUT_LENGTH_EXCEEDED"
             )
         if (isinstance(max_output_length_recoveries_per_iteration, bool)
                 or not isinstance(max_output_length_recoveries_per_iteration, int)
@@ -1329,7 +1357,7 @@ class AgentService:
             "provider_requests": provider_requests,
         }
         supplied_capacity = any(value is not None for value in capacity_values.values())
-        if reason == "HARD_CONTEXT_CAPACITY":
+        if reason in {"HARD_CONTEXT_CAPACITY", "HARD_CONTEXT_REFUSAL"}:
             for name, value in capacity_values.items():
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise ConfigurationError(
@@ -1347,7 +1375,7 @@ class AgentService:
                 )
         elif supplied_capacity:
             raise ConfigurationError(
-                "hard-capacity telemetry is only valid for HARD_CONTEXT_CAPACITY retirement"
+                "hard-capacity telemetry is only valid for hard-context retirement"
             )
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1363,6 +1391,29 @@ class AgentService:
                    ORDER BY iteration_id DESC LIMIT 1"""
             ).fetchone()
             recovery_attempt = None
+            progress_fingerprint = None
+            if reason == "HARD_CONTEXT_REFUSAL":
+                if active["provider"] != "local":
+                    raise ConfigurationError("hard-context refusal recovery requires a local provider")
+                progress_fingerprint = self._hard_context_progress_fingerprint(
+                    conn, int(iteration[0]) if iteration else None,
+                )
+                previous = conn.execute(
+                    """SELECT provider_metadata_json FROM agent_provider_sessions
+                       WHERE retirement_reason='HARD_CONTEXT_REFUSAL'
+                       ORDER BY rowid DESC LIMIT 1"""
+                ).fetchone()
+                previous_recovery = (
+                    json.loads(previous[0]).get("hard_context_recovery", {}) if previous else {}
+                )
+                if previous_recovery.get("progress_fingerprint") == progress_fingerprint:
+                    raise HardContextRefusalError(
+                        f"HARD_CONTEXT_REFUSAL: iteration={iteration[0] if iteration else 'none'}, "
+                        f"attempted_recoveries=1, cap=1, provider={active['provider']}, "
+                        f"model={active['model']}, hard_input_limit={threshold_tokens}, "
+                        f"projected_context_tokens={projected_context_tokens}",
+                        details={**capacity_values, "attempted_recoveries": 1, "cap": 1},
+                    )
             if reason == "OUTPUT_LENGTH_EXCEEDED":
                 count = conn.execute(
                     """SELECT COUNT(*) FROM agent_provider_sessions
@@ -1392,7 +1443,7 @@ class AgentService:
                     "hard-cap retirement is unnecessary when the current session has a checkpoint"
                 )
             if iteration is not None and checkpoint is None:
-                if reason not in {"HARD_CONTEXT_CAPACITY", "OUTPUT_LENGTH_EXCEEDED"}:
+                if reason not in {"HARD_CONTEXT_CAPACITY", "HARD_CONTEXT_REFUSAL", "OUTPUT_LENGTH_EXCEEDED"}:
                     raise StateError(
                         "refusing to retire a session that has not checkpointed its open iteration"
                     )
@@ -1404,7 +1455,7 @@ class AgentService:
                 # the same audited recovery rather than querying the failed session again.
                 serialized, digest = self._hard_capacity_recovery_checkpoint(
                     conn, int(iteration[0]),
-                    capacity_values if reason == "HARD_CONTEXT_CAPACITY" else {
+                    capacity_values if reason in {"HARD_CONTEXT_CAPACITY", "HARD_CONTEXT_REFUSAL"} else {
                         "attempt": recovery_attempt,
                         "cap": max_output_length_recoveries_per_iteration,
                     }, mode=reason,
@@ -1415,7 +1466,7 @@ class AgentService:
                        provider_requests,checkpoint_json,checkpoint_sha256,created_at)
                        VALUES (?,?,?,?,?,?,?,?)""",
                     (iteration[0], session_id,
-                     "CONTEXT_THRESHOLD" if reason == "HARD_CONTEXT_CAPACITY" else "TURN_THRESHOLD",
+                     "CONTEXT_THRESHOLD" if reason in {"HARD_CONTEXT_CAPACITY", "HARD_CONTEXT_REFUSAL"} else "TURN_THRESHOLD",
                      observed_context_tokens, provider_requests,
                      serialized, digest, utcnow()),
                 )
@@ -1423,9 +1474,11 @@ class AgentService:
                     "SELECT * FROM agent_session_checkpoints WHERE checkpoint_id=?",
                     (cursor.lastrowid,),
                 ).fetchone()
-            if reason == "OUTPUT_LENGTH_EXCEEDED" and checkpoint is not None:
+            if reason in {"OUTPUT_LENGTH_EXCEEDED", "HARD_CONTEXT_REFUSAL"} and checkpoint is not None:
                 if hashlib.sha256(checkpoint["checkpoint_json"].encode()).hexdigest() != checkpoint["checkpoint_sha256"]:
-                    raise StateError("cannot recover output-length exhaustion from an invalid checkpoint")
+                    failure = ("output-length exhaustion" if reason == "OUTPUT_LENGTH_EXCEEDED"
+                               else "hard-context refusal")
+                    raise StateError(f"cannot recover {failure} from an invalid checkpoint")
             now = utcnow()
             if reason == "OUTPUT_LENGTH_EXCEEDED":
                 provider_metadata = json.loads(active["provider_metadata_json"])
@@ -1433,6 +1486,19 @@ class AgentService:
                     "attempt": recovery_attempt, "cap": max_output_length_recoveries_per_iteration,
                     "iteration_id": int(iteration[0]) if iteration else None,
                     "checkpoint_id": int(checkpoint["checkpoint_id"]) if checkpoint else None,
+                    "recovered_at": now, "status": "AWAITING_SUCCESSOR", "successor_session_id": None,
+                }
+                conn.execute(
+                    "UPDATE agent_provider_sessions SET provider_metadata_json=? WHERE session_id=?",
+                    (canonical_json(provider_metadata), session_id),
+                )
+            if reason == "HARD_CONTEXT_REFUSAL":
+                provider_metadata = json.loads(active["provider_metadata_json"])
+                provider_metadata["hard_context_recovery"] = {
+                    "attempt": 1, "cap": 1, "progress_fingerprint": progress_fingerprint,
+                    "iteration_id": int(iteration[0]) if iteration else None,
+                    "checkpoint_id": int(checkpoint["checkpoint_id"]) if checkpoint else None,
+                    "capacity_evidence": capacity_values,
                     "recovered_at": now, "status": "AWAITING_SUCCESSOR", "successor_session_id": None,
                 }
                 conn.execute(

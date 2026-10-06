@@ -12,6 +12,7 @@ import re
 import selectors
 import signal
 import secrets
+import sqlite3
 import shlex
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import ConfigurationError, LocalProviderError, StateError
+from .errors import ConfigurationError, HardContextRefusalError, LocalProviderError, StateError
 from .local_provider import (LOCAL_API_KEY_ENV, LOCAL_PREFLIGHT_METADATA_ENV,
                              DEFAULT_PREFLIGHT_SAMPLES, LOCAL_SYSTEM_PROMPT,
                              LocalHTTPProvider, LocalProviderConfig)
@@ -1135,6 +1136,28 @@ class AutonomousRunner:
         """
         iteration = (run_state.get("latest_iteration") or {})
         iteration_id = iteration.get("iteration_id")
+        projection = state.get("last_rollover_projection")
+        if (self.config.agent == "local" and isinstance(projection, dict)
+                and projection.get("classification") == "HARD_CONTEXT_REFUSAL"):
+            # Also covers restart after refusal, before retirement was committed.
+            try:
+                return self._retire_current_session(
+                    state, "HARD_CONTEXT_REFUSAL",
+                    observed_context_tokens=projection.get("observed_context_tokens"),
+                    projected_context_tokens=projection.get("projected_context_tokens"),
+                    threshold_tokens=projection.get("threshold_tokens"),
+                    provider_requests=int(state.get("provider_requests_since_rollover", 0)),
+                )
+            except (StateError, ConfigurationError, OSError, sqlite3.Error) as recovery_error:
+                self._archive_provider_event(
+                    state.get("session_id"), {
+                        "type": "local.recovery.failed", "reason": "HARD_CONTEXT_REFUSAL",
+                        "iteration_id": iteration_id, "error": type(recovery_error).__name__,
+                        "status": "FAILED", "recovery_cap": 1, "capacity_evidence": projection,
+                    }, utcnow(), event_key=f"context-recovery:{secrets.token_hex(16)}",
+                    provider_invocation_id=secrets.token_hex(16), provider_turn_index=None,
+                )
+                raise
         reason = (
             "CONTEXT_THRESHOLD"
             if (state.get("context_rollover_required") is True
@@ -1159,7 +1182,6 @@ class AutonomousRunner:
             # second time cannot advance the checkpoint id and can deadlock at the
             # hard input cap.
             return self._retire_current_session(state, reason)
-        projection = state.get("last_rollover_projection")
         if (isinstance(projection, dict)
                 and projection.get("reason") == "hard-context-capacity"):
             # No provider request can fit, including the checkpoint prompt. Ask the
@@ -1175,9 +1197,16 @@ class AutonomousRunner:
         token = secrets.token_urlsafe(32) if self.management_token is not None else None
         if token is not None:
             self._register_provider_session(session_id, model, token)
-        exit_code, _discovered, telemetry = self._run_turn(
-            state, checkpoint_prompt, session_token=token,
-        )
+        try:
+            exit_code, _discovered, telemetry = self._run_turn(
+                state, checkpoint_prompt, session_token=token,
+            )
+        except HardContextRefusalError:
+            if self.config.agent != "local":
+                raise
+            return self._checkpoint_and_retire(
+                state, self._tool_call("inspect_run_state", {}), model, checkpoint_prompt,
+            )
         state["provider_requests_since_rollover"] = (
             int(state.get("provider_requests_since_rollover", 0))
             + telemetry["provider_requests"]
@@ -1582,10 +1611,16 @@ class AutonomousRunner:
                 reason="hard-context-capacity",
             )
             state["local_messages"] = messages
+            state["last_rollover_projection"]["classification"] = "HARD_CONTEXT_REFUSAL"
+            state["provider_requests_since_rollover"] = (
+                int(state.get("provider_requests_since_rollover", 0)) + provider_requests
+            )
+            state["observed_context_tokens"] = observed_tokens
             _atomic_json(self.state_path, state)
-            raise StateError(
+            raise HardContextRefusalError(
                 "local prompt projection exceeds the configured hard input "
-                "capacity; refusing to issue an oversized provider request"
+                "capacity; refusing to issue an oversized provider request",
+                details=dict(state["last_rollover_projection"]),
             )
 
         # A refused first request never reached the provider. Do not archive or
@@ -1929,6 +1964,18 @@ class AutonomousRunner:
                     exit_code, discovered, telemetry = self._run_turn(
                         state, prompt, persist_session, session_token=turn_session_token
                     )
+                except HardContextRefusalError:
+                    if self.config.agent != "local":
+                        raise
+                    current = self._tool_call("inspect_run_state", {})
+                    if current["stopped"]:
+                        raise
+                    if not self._checkpoint_and_retire(
+                            state, current, recorded_model, checkpoint_prompt):
+                        raise StateError("hard-context recovery has no active session")
+                    current_state = self._tool_call("inspect_run_state", {})
+                    previous_fingerprint = self._progress_fingerprint(current_state)
+                    continue
                 except LocalProviderError as exc:
                     if exc.details.get("category") != "OUTPUT_LENGTH_EXCEEDED":
                         raise
