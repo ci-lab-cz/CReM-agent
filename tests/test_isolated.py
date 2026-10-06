@@ -85,6 +85,17 @@ def _mount_pairs(command):
     return pairs
 
 
+@pytest.mark.parametrize("agent", ["local", "claude", "codex"])
+def test_isolated_rollover_defaults_are_disabled(tmp_path, agent):
+    config = replace(_isolated_config(tmp_path, agent=agent), rollover_context_tokens=None)
+    assert config.rollover_context_tokens == 0
+    assert config.rollover_provider_requests == 0
+    assert config.run_config.session_rollover_every == 0
+    explicit = replace(config, rollover_context_tokens=16_384, rollover_provider_requests=10)
+    assert explicit.rollover_context_tokens == 16_384
+    assert explicit.rollover_provider_requests == 10
+
+
 def test_private_directory_removal_retries_transient_nfs_error(tmp_path, monkeypatch):
     directory = tmp_path / "private"
     directory.mkdir()
