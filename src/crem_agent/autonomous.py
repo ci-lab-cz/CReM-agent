@@ -31,6 +31,7 @@ from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
                              summarize_provider_usage, usage_value)
 from .rpc import DEFAULT_SOCKET, call as rpc_call
 from .service import AgentService
+from .crem_adapter import CREM_SIZE_GUIDANCE
 from .tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, TOOL_PARAM_SCHEMAS,
                        dispatch_tool)
 from .util import canonical_json, sanitize_provider_event, utcnow
@@ -257,7 +258,8 @@ _TOOL_NOTES = {
         "CReM constraints such as min_freq/size (use min_freq, not min_frequency); timeout is non-authoritative "
         "and direct row proposals remain allowed; each returned fragment_row_id is compatible only with the exact "
         "queried parent, operation, radius, replace_ids, replace_ids_2, second_smiles, and parameters, so never "
-        "transfer a row ID to another site or parent because its fragment looks suitable"
+        "transfer a row ID to another site or parent because its fragment looks suitable. "
+        + CREM_SIZE_GUIDANCE
     ),
     "apply_crem_operation": (
         "enumerates products for one fragment_row_id and agent-selected site; fragment_id, membership_row_id and "
@@ -266,7 +268,7 @@ _TOOL_NOTES = {
         "identical request; it does not create a candidate token: pass the same operation/site/fragment fields to "
         "apply_multistep_path and select the enumerated product with its zero-based product_index (and matching "
         "product_offset when paging); apply_multistep_path is the token issuer; scope is IN_RUN or POSTHOC, while "
-        "CReM constraints belong in parameters"
+        "CReM constraints belong in parameters; see query_compatible_fragments notes for operation-specific size fields"
     ),
     "apply_multistep_path": (
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "

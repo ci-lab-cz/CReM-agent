@@ -15,6 +15,14 @@ from .errors import AgentToolError, ChemistryError, ConfigurationError, QueryToo
 from .crem_sqlite import crem, connect_immutable, get_db_info, validate_sealed_database
 
 OPERATIONS = ("mutate", "grow", "link", "make_cycle")
+CREM_SIZE_GUIDANCE = (
+    "Size parameters: grow uses min_atoms/max_atoms (added atoms, defaults 1/2); "
+    "link uses min_atoms/max_atoms (linker atoms, defaults 1/2); make_cycle uses "
+    "min_atoms/max_atoms (linker atoms, defaults 1/10). Mutate uses min_size/max_size "
+    "(removed fragment, defaults 0/10) and min_inc/max_inc (net atom change, defaults -2/2). "
+    "Grow does not accept mutate's four size fields. min_freq and valid database-property "
+    "filters remain available. Radius controls environment matching, not fragment size."
+)
 LOGGER = logging.getLogger(__name__)
 _QUERY_MEMORY_EXIT = 86
 _QUERY_REFINEMENTS = [
@@ -427,6 +435,7 @@ class CReMDatabase:
     ) -> None:
         self._validate_operation(operation, radius, second_smiles)
         self._require_agent_site(operation, replace_ids, replace_ids_2)
+        self._validate_parameters(operation, parameters)
         if not 1 <= limit <= 500 or offset < 0:
             raise ConfigurationError("limit must be 1..500 and offset must be non-negative")
 
@@ -476,6 +485,7 @@ class CReMDatabase:
     ) -> dict:
         self._validate_operation(operation, radius, second_smiles)
         self._require_agent_site(operation, replace_ids, replace_ids_2)
+        self._validate_parameters(operation, parameters)
         if not 1 <= max_products <= 1000 or offset < 0:
             raise ConfigurationError("max_products must be 1..1000 and offset must be non-negative")
         record = self._radius_records(radius, [fragment_row_id])
@@ -567,8 +577,12 @@ class CReMDatabase:
             )
             return [dict(x) for x in rows]
 
-    def _generate(self, *, operation: str, smiles: str, radius: int, second_smiles: str | None,
-                  replace_ids, replace_ids_2, protected_ids=None, protected_ids_2=None, parameters: dict, filter_func):
+    @staticmethod
+    def _validate_parameters(operation: str, parameters: dict | None) -> None:
+        if parameters is None:
+            return
+        if not isinstance(parameters, dict):
+            raise ConfigurationError("CReM parameters must be an object")
         controlled = {
             "db_name", "radius", "set_names", "ncores", "filter_func", "sample_func", "seed",
             "return_rxn", "return_rxn_freq", "return_mol", "replace_ids", "replace_ids_1",
@@ -578,6 +592,18 @@ class CReMDatabase:
         forbidden = sorted(controlled.intersection(parameters))
         if forbidden:
             raise ConfigurationError(f"CReM parameters cannot override deterministic controls: {forbidden}")
+        if operation == "grow":
+            conflicts = sorted({"min_size", "max_size", "min_inc", "max_inc"}.intersection(parameters))
+            if conflicts:
+                raise ConfigurationError(
+                    f"grow parameters cannot contain {conflicts}; use min_atoms/max_atoms "
+                    "for added-atom bounds (defaults 1/2). min_size/max_size and "
+                    "min_inc/max_inc are mutate size parameters; no automatic conversion is performed."
+                )
+
+    def _generate(self, *, operation: str, smiles: str, radius: int, second_smiles: str | None,
+                  replace_ids, replace_ids_2, protected_ids=None, protected_ids_2=None, parameters: dict, filter_func):
+        self._validate_parameters(operation, parameters)
         mol = mol_from_smiles(smiles)
         parameters = dict(parameters)
         min_freq = parameters.pop("min_freq", 0)

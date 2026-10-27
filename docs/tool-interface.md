@@ -82,6 +82,27 @@ unassigned stereochemistry.
 `inspect_run_state` reports `seeds`, `required_seeds`, and `missing_seeds`, so autonomous
 clients can size the required batch without a probing mutation.
 
+## CReM size parameters
+
+Use operation-specific fields inside `parameters` for queries and generation:
+
+| Operation | Fields | Existing defaults | Meaning |
+|---|---|---|---|
+| `grow` | `min_atoms`, `max_atoms` | 1, 2 | Added fragment atoms |
+| `link` | `min_atoms`, `max_atoms` | 1, 2 | Linker atoms |
+| `make_cycle` | `min_atoms`, `max_atoms` | 1, 10 | Linker atoms |
+| `mutate` | `min_size`, `max_size` | 0, 10 | Removed fragment atoms |
+| `mutate` | `min_inc`, `max_inc` | -2, 2 | Net atom-count change |
+
+For example, `"parameters": {"min_atoms": 1, "max_atoms": 6, "min_freq": 1}`
+requests grow fragments within an explicitly chosen size range. This is syntax guidance,
+not a recommended search range; the agent chooses scientifically justified bounds.
+Omitting fields preserves the defaults above. `grow` rejects the four mutate size fields
+with `ConfigurationError` before launching a query worker; it never silently renames them.
+The same validation applies to direct generation and multistep requests. Valid
+database-property filters remain supported. `radius` controls the chemical environment
+used for compatibility matching and does not specify fragment size.
+
 ## Interaction analysis
 
 `analyze_interactions` calculates ProLIF once and returns a compact summary with exact
