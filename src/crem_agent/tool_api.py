@@ -24,7 +24,7 @@ ALLOWED_TOOLS = frozenset({
     "get_interaction_details",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
     "register_provider_session", "archive_provider_event", "get_provider_usage",
-    "get_local_session_replay", "get_current_handoff",
+    "get_local_session_replay", "get_current_handoff", "list_ready_candidates",
     "record_open_iteration_checkpoint", "retire_provider_session",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
     "stop_run", "summary",
@@ -45,6 +45,7 @@ TOOL_PARAM_SCHEMAS = {
         "get_top100_status", "get_current_handoff", "get_provider_usage", "summary",
     )},
     "get_local_session_replay": _schema("session_id"),
+    "list_ready_candidates": _schema("iteration", "limit cursor"),
     "query_seed_fragments": _schema(optional="limit offset min_frequency"),
     "select_crem_seeds": _schema("selections"),
     "inspect_fragment": _schema("fragment_id radius"),
@@ -121,6 +122,7 @@ TOOL_PARAM_SCHEMAS = {
 # This boundary schema rejects wrong JSON shapes before Python, SQLite, or CReM
 # implementation details can turn a recoverable bad agent action into an internal error.
 TOOL_PARAM_TYPES = {
+    "list_ready_candidates": {"iteration": "integer", "limit": "integer", "cursor": "string_or_null"},
     "get_local_session_replay": {"session_id": "string"},
     "query_seed_fragments": {"limit": "integer", "offset": "integer", "min_frequency": "integer"},
     "select_crem_seeds": {"selections": "array"},
@@ -414,6 +416,8 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.inspect_run_state()
     if tool == "get_current_handoff":
         return service.get_current_handoff()
+    if tool == "list_ready_candidates":
+        return service.list_ready_candidates(**p)
     if tool == "record_open_iteration_checkpoint":
         return service.record_open_iteration_checkpoint(**p)
     if tool == "retire_provider_session":
