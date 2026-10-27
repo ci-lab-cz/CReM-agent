@@ -243,6 +243,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="safety cap across resumes; 0 continues until the run is terminal")
     run.add_argument("--max-stalled-turns", type=int, default=3,
                      help="fail resumably after this many no-progress Codex turns")
+    run.add_argument("--no-local-progress-reminders", dest="local_progress_reminders",
+                     action="store_false", help="disable experimental local typed-mode progress reminders")
     run.add_argument("--rollover-context-size", dest="rollover_context_tokens",
                      type=int, default=None,
                      help="checkpoint/roll over at this context size (default: disabled)")
@@ -319,6 +321,8 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--bwrap", dest="bwrap_executable", type=Path)
     isolated.add_argument("--max-agent-turns", type=int, default=0)
     isolated.add_argument("--max-stalled-turns", type=int, default=3)
+    isolated.add_argument("--no-local-progress-reminders", dest="local_progress_reminders",
+                          action="store_false", help="disable experimental local typed-mode progress reminders")
     isolated.add_argument("--rollover-context-size", dest="rollover_context_tokens",
                           type=int, default=None)
     isolated.add_argument("--rollover-provider-requests", type=int, default=0)
@@ -472,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace, analysis_prefix=args.analysis_prefix,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
+                local_progress_reminders=args.local_progress_reminders,
                 rollover_context_tokens=_rollover_context_tokens(args),
                 rollover_provider_requests=args.rollover_provider_requests,
                 max_output_length_recoveries_per_iteration=args.max_output_length_recoveries_per_iteration,
@@ -542,6 +547,7 @@ def main(argv: list[str] | None = None) -> int:
                 bwrap_executable=args.bwrap_executable,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
+                local_progress_reminders=args.local_progress_reminders,
                 rollover_context_tokens=_rollover_context_tokens(args),
                 rollover_provider_requests=args.rollover_provider_requests,
                 max_output_length_recoveries_per_iteration=args.max_output_length_recoveries_per_iteration,

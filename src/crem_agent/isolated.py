@@ -114,6 +114,7 @@ class IsolatedRunConfig:
     local_thinking: bool | None = None
     local_preflight_max_output_tokens: int | None = None
     local_preflight_multiturn: bool = False
+    local_progress_reminders: bool = True
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -133,6 +134,7 @@ class IsolatedRunConfig:
             claude_tools=self.claude_tools,
             local_base_url=self.local_base_url,
             local_tool_mode=self.local_tool_mode,
+            local_progress_reminders=self.local_progress_reminders,
             local_allow_remote=self.local_allow_remote,
             local_timeout_seconds=self.local_timeout_seconds,
             local_max_context_tokens=self.local_max_context_tokens,
@@ -1347,6 +1349,8 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             "--claude-tools", config.claude_tools,
         ]
         if config.agent == "local":
+            if not config.local_progress_reminders:
+                child.append("--no-local-progress-reminders")
             if config.local_allow_remote:
                 child.append("--local-allow-remote")
             child.extend((

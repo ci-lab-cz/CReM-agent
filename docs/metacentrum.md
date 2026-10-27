@@ -22,6 +22,9 @@ can change; record the exact requested and reported model for each experiment.
 
 ## Optional settings
 
+- `--no-local-progress-reminders` on `run` or `isolated-run` disables the experimental
+  typed-mode advisory policy for a fresh comparison. The current default is preserved;
+  see [progress reminders](local-vllm.md#experimental-typed-tool-actions) for resume behaviour.
 - `--local-tool-mode structured-tool` enables experimental typed scientific tool
   actions alongside shell commands and yield actions, through the same authenticated
   scientific RPC boundary. The default `structured-command` retains the existing

@@ -444,6 +444,7 @@ class AutonomousConfig:
     local_preflight_max_output_tokens: int | None = None
     local_preflight_multiturn: bool = False
     local_tool_mode: str = "structured-command"
+    local_progress_reminders: bool = True
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -497,6 +498,10 @@ class AutonomousConfig:
             raise ConfigurationError("local thinking requires --agent local")
         if self.local_tool_mode != "structured-command" and self.agent != "local":
             raise ConfigurationError("local tool mode requires --agent local")
+        if not isinstance(self.local_progress_reminders, bool):
+            raise ConfigurationError("local_progress_reminders must be a boolean")
+        if not self.local_progress_reminders and self.agent != "local":
+            raise ConfigurationError("local progress reminders require --agent local")
         if self.agent == "local":
             if self.local_base_url is None or self.model is None:
                 raise ConfigurationError("local provider requires local_base_url and model")
@@ -1676,6 +1681,16 @@ class AutonomousRunner:
     def _run_local_turn(self, state: dict, prompt: str, session_callback=None, *,
                         session_token: str | None = None) -> tuple[int, str | None, dict]:
         assert self.local_provider is not None
+        progress_enabled = (getattr(self.config, "local_tool_mode", "structured-command") == "structured-tool"
+                            and getattr(self.config, "local_progress_reminders", True))
+        state["local_progress_reminders_enabled"] = progress_enabled
+        if progress_enabled:
+            from .local_progress import (PROGRESS_REMINDER_TEXT,
+                                         advance_progress, initialize_progress)
+            state["local_progress_advisory"] = initialize_progress(
+                self._tool_call("inspect_run_state", {}), state.get("local_progress_advisory"),
+            )
+            _atomic_json(self.state_path, state)
         session_id = state.get("session_id")
         if session_id is None:
             session_id = f"local-{uuid.uuid4()}"
@@ -1978,6 +1993,38 @@ class AutonomousRunner:
                     break
                 if state.get("context_rollover_required") is True:
                     break
+                if progress_enabled:
+                    progress_state = (
+                        command_value if action.get("tool") == "inspect_run_state"
+                        and isinstance(command_value, dict) else self._tool_call("inspect_run_state", {})
+                    )
+                    advisory, decision = advance_progress(state["local_progress_advisory"], progress_state)
+                    state["local_progress_advisory"] = advisory
+                    _atomic_json(self.state_path, state)
+                    if progress_state.get("stopped"):
+                        break
+                    if decision is not None:
+                        content = PROGRESS_REMINDER_TEXT
+                        progress_event = {
+                            "type": "local.prompt", "content": content,
+                            "classification": "LOCAL_PROGRESS_REMINDER",
+                            "progress_advisory": advisory,
+                        }
+                        progress_at = utcnow()
+                        progress_key = f"{invocation_id}:{sequence}:progress-advisory"
+                        self._archive_provider_event(
+                            session_id, progress_event, progress_at, event_key=progress_key,
+                            provider_invocation_id=invocation_id, provider_turn_index=provider_requests,
+                        )
+                        log.write(canonical_json({
+                            "recorded_at": progress_at, "provider_session_id": session_id,
+                            "provider_event_key": progress_key, "provider_invocation_id": invocation_id,
+                            "provider_turn_index": provider_requests, "event": progress_event,
+                        }) + "\n")
+                        log.flush()
+                        messages.append({"role": "user", "content": content})
+                        state["local_messages"] = messages
+                        _atomic_json(self.state_path, state)
                 if identical_command_results >= 3:
                     guard_content = (
                         "Safety guard: the previous command and its result were identical "

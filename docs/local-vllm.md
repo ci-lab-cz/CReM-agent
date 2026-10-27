@@ -105,6 +105,20 @@ Typed mode is experimental. Small live MetaCentrum syntax probes exercised it on
 Preflight also checks one typed inspection proposal without executing it. Validate
 with a fresh disposable pilot before a scientific campaign.
 
+Typed mode currently enables experimental decision-directed reminders after 8 and 16 completed
+actions without a recorded seed, candidate-generation, submission, or docking
+milestone. At most two reminders are issued until a milestone changes; the allowance
+persists in runner state across restart and session rollover. Analysis and hypothesis
+records alone do not reset it. These are advisory: there is no 24-action stop, forced
+scientific action, or additional retry allowance. Existing context/recovery guards
+remain enabled; an operator wall-clock cap must be set separately when desired.
+The check uses one read-only run-state query per action, reusing explicit state reads.
+Use `--no-local-progress-reminders` on `run` or `isolated-run` to compare behaviour
+without this unproven policy. Disabling it skips the extra state reads and new reminder
+messages; persisted reminder counters are retained for a later resume with reminders.
+Earlier messages stay in an existing conversation, so use a fresh run for a clean comparison.
+This is a runner option, not a provider reasoning or scientific configuration change.
+
 The generated schema describes the existing agent-accessible tool parameters and
 excludes runner-managed capabilities and test-only docking options. Nested scientific
 state and chemistry remain subject to service validation. The initial hard-context
