@@ -106,6 +106,26 @@ def _quote_identifier(value: str) -> str:
     return '"' + value + '"'
 
 
+def _crem_products(function, *args, **kwargs):
+    """Expose upstream argument errors without hiding unexpected defects."""
+    try:
+        yield from function(*args, **kwargs)
+    except (ValueError, TypeError) as exc:
+        message = str(exc)
+        parameter_error = (
+            isinstance(exc, ValueError) and message.startswith((
+                "Column ", "Column(s) ", "Value for ", "dist must ",
+                "ring_size must ", "replace_cycles must ",
+            ))
+        ) or (isinstance(exc, TypeError) and any(marker in message for marker in (
+            "got an unexpected keyword argument", "got multiple values for keyword argument",
+            "got multiple values for argument",
+        )))
+        if parameter_error:
+            raise ConfigurationError(f"invalid CReM parameters: {message}") from exc
+        raise
+
+
 class CReMDatabase:
     def __init__(self, path: Path | str, fragment_set: str, radius_min: int = 3, radius_max: int = 5,
                  compatible_query_timeout_seconds: float = 360.0,
@@ -582,19 +602,22 @@ class CReMDatabase:
         for name in ("dist", "ring_size"):
             if isinstance(parameters.get(name), list):
                 parameters[name] = tuple(parameters[name])
+        for name, value in parameters.items():
+            if isinstance(value, dict) and set(value) == {"range"}:
+                parameters[name] = tuple(value["range"])
         min_freq = parameters.pop("min_freq", 0)
         common = dict(db_name=str(self.path), radius=radius, min_freq=min_freq, set_names=self.fragment_set,
                       return_rxn=True, return_rxn_freq=True, ncores=1, seed=0xF00D,
                       filter_func=filter_func, **parameters)
         if operation == "mutate":
-            return crem.mutate_mol(mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
+            return _crem_products(crem.mutate_mol, mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
         if operation == "grow":
-            return crem.grow_mol(mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
+            return _crem_products(crem.grow_mol, mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
         if operation == "link":
-            return crem.link_mols(mol, mol_from_smiles(second_smiles), replace_ids_1=replace_ids,
+            return _crem_products(crem.link_mols, mol, mol_from_smiles(second_smiles), replace_ids_1=replace_ids,
                                   replace_ids_2=replace_ids_2, protected_ids_1=protected_ids,
                                   protected_ids_2=protected_ids_2, **common)
-        return crem.make_cycle(mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
+        return _crem_products(crem.make_cycle, mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
 
     def _effective_parameters(self, operation: str, parameters: dict | None) -> dict:
         if parameters is None:

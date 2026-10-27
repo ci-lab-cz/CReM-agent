@@ -21,8 +21,10 @@ _RANGE_PARAMETERS = {"dist", "ring_size"}
 
 def parameter_choices(name: str, value):
     if isinstance(value, dict):
+        if set(value) == {"range"}:
+            return None
         if set(value) != {"choices"} or not isinstance(value["choices"], list):
-            raise ConfigurationError(f"CReM {name} choice rule must contain only a choices list")
+            raise ConfigurationError(f"CReM {name} rule must contain only a choices list or range")
         choices = value["choices"]
     elif isinstance(value, list) and name not in _RANGE_PARAMETERS:
         choices = value
@@ -51,18 +53,27 @@ def validate_parameters(policy: dict, *, check_defaults: bool = False, allow_cho
         for name, rule in parameters.items():
             if name in CONTROLLED:
                 raise ConfigurationError(f"CReM parameters cannot override deterministic controls: {name}")
-            if name not in allowed:
-                raise ConfigurationError(
-                    f"unsupported or controlled CReM {operation} parameter: {name}; "
-                    f"allowed: {', '.join(sorted(allowed))}"
-                )
-            default = allowed[name].default
+            # Upstream accepts fragment-property filters via **kwargs and checks
+            # their names against the actual DB schema. Do not restrict that API
+            # to parameters explicitly present in the Python signature.
+            default = allowed[name].default if name in allowed else inspect.Parameter.empty
             choices = parameter_choices(name, rule)
             if choices is not None and not allow_choices:
                 raise ConfigurationError(f"CReM {operation}.{name} requires one concrete value")
             value_options[name] = choices if choices is not None else [rule]
             for value in value_options[name]:
-                if isinstance(default, bool):
+                if default is inspect.Parameter.empty:
+                    if isinstance(value, dict) and set(value) == {"range"}:
+                        bounds = value["range"]
+                        valid = (isinstance(bounds, list) and len(bounds) == 2
+                                 and all(isinstance(item, (int, float, str)) and not isinstance(item, bool)
+                                         for item in bounds)
+                                 and (all(isinstance(item, (int, float)) for item in bounds)
+                                      or all(isinstance(item, str) for item in bounds))
+                                 and bounds[0] <= bounds[1])
+                    else:
+                        valid = value is None or isinstance(value, (bool, int, float, str))
+                elif isinstance(default, bool):
                     valid = isinstance(value, bool)
                 elif isinstance(default, int) and not name.endswith("_rel_size"):
                     valid = isinstance(value, int) and not isinstance(value, bool)
@@ -82,7 +93,12 @@ def validate_parameters(policy: dict, *, check_defaults: bool = False, allow_cho
                     valid = not isinstance(value, dict)
                 if not valid:
                     raise ConfigurationError(f"invalid type for CReM {operation}.{name}")
-                if name in {"min_atoms", "max_atoms", "min_size", "max_size", "min_freq"} and value < 0:
+                if name == "replace_cycles":
+                    try:
+                        crem._normalize_replace_cycles(value)
+                    except ValueError as exc:
+                        raise ConfigurationError(str(exc)) from exc
+                if name in allowed and name in {"min_atoms", "max_atoms", "min_size", "max_size", "min_freq"} and value < 0:
                     raise ConfigurationError(f"CReM {operation}.{name} must be non-negative")
         for minimum, maximum in (("min_atoms", "max_atoms"), ("min_size", "max_size"),
                                  ("min_rel_size", "max_rel_size"), ("min_inc", "max_inc")):

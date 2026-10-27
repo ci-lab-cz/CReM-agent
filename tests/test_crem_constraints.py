@@ -26,7 +26,6 @@ def database():
 @pytest.mark.parametrize("changes", [
     {"radius_min": 0}, {"radius_min": 5, "radius_max": 3}, {"radius_max": 6},
     {"crem_parameters": {"grow": {"db_name": "other.db"}}},
-    {"crem_parameters": {"mutate": {"min_atoms": 1}}},
     {"crem_parameters": {"grow": {"min_atoms": 4, "max_atoms": 2}}},
     {"crem_parameters": {"grow": {"min_atoms": "2"}}},
     {"crem_parameters": {"grow": {"min_atoms": True}}},
@@ -286,3 +285,90 @@ def test_choice_policy_survives_resume(tmp_path):
         "min_atoms": 2, "max_atoms": 4}
     with pytest.raises(ConfigurationError, match="restart configuration mismatch.*crem_parameters"):
         AgentService.resume(config.output_db, expected=replace(config, crem_parameters={}))
+
+
+@pytest.mark.parametrize("rule", ["typo", ["no", "typo"], {"choices": [False, "typo"]}])
+def test_invalid_replace_cycles_rejected_before_initialization(tmp_path, rule):
+    config = RunConfig(output_db=tmp_path / "unused.db", crem_db=DB,
+                       crem_parameters={"mutate": {"replace_cycles": rule}})
+    with pytest.raises(ConfigurationError, match="replace_cycles must be one of"):
+        initialize_run(config)
+    assert not config.output_db.exists()
+
+
+def test_property_filter_choices_and_ranges_reach_upstream(monkeypatch):
+    database = CReMDatabase(DB, SET, fixed_parameters={"grow": {
+        "mw": [100.0, 150.0], "logp": {"range": [-1.0, 3.0]},
+    }})
+    captured = {}
+
+    def grow(mol, **kwargs):
+        captured.update(kwargs)
+        return iter(())
+
+    monkeypatch.setattr("crem_agent.crem_adapter.crem.grow_mol", grow)
+    list(database._generate(operation="grow", smiles="CCO", radius=3, second_smiles=None,
+                            replace_ids=[0], replace_ids_2=None, parameters={"mw": 100.0}, filter_func=None))
+    assert captured["mw"] == 100.0 and captured["logp"] == (-1.0, 3.0)
+    with pytest.raises(ConfigurationError, match="outside the allowed"):
+        database._effective_parameters("grow", {"mw": 200.0})
+
+
+def test_real_crem_property_filter_query():
+    database = CReMDatabase(DB, SET)
+    result = database.compatible_fragments(
+        operation="grow", smiles="CCO", radius=3, replace_ids=[0],
+        parameters={"mw": {"range": [0, 1000]}, "rtb": 0}, limit=1,
+    )
+    assert result["fragments"]
+    assert all(row["rtb"] == 0 and 0 <= row["mw"] <= 1000 for row in result["fragments"])
+
+
+def test_unknown_property_gets_upstream_structured_feedback():
+    database = CReMDatabase(DB, SET)
+    with pytest.raises(ConfigurationError, match="Column no_such_property not found"):
+        database.compatible_fragments(
+            operation="grow", smiles="CCO", radius=3, replace_ids=[0],
+            parameters={"no_such_property": 1}, limit=1,
+        )
+
+
+def test_non_signature_keywords_are_left_to_upstream_validation():
+    database = CReMDatabase(DB, SET)
+    assert database._effective_parameters("mutate", {"min_atoms": "not-a-column"}) == {
+        "min_atoms": "not-a-column"}
+
+
+@pytest.mark.parametrize("error", [
+    TypeError("upstream() got multiple values for keyword argument 'min_size'"),
+    TypeError("upstream() got an unexpected keyword argument 'unknown'"),
+    ValueError("Value for mw must be a single value or a tuple of two values"),
+])
+def test_upstream_parameter_errors_are_structured(error):
+    from crem_agent.crem_adapter import _crem_products
+
+    def products():
+        raise error
+        yield
+
+    with pytest.raises(ConfigurationError, match="invalid CReM parameters"):
+        list(_crem_products(products))
+
+
+@pytest.mark.parametrize("error", [ValueError("unexpected internal defect"), TypeError("unexpected defect")])
+def test_upstream_programming_errors_are_not_hidden(error):
+    from crem_agent.crem_adapter import _crem_products
+
+    def products():
+        raise error
+        yield
+
+    with pytest.raises(type(error), match="unexpected") as caught:
+        list(_crem_products(products))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("bounds", [[], [1], [3, 2], [1, "two"], [False, 2]])
+def test_malformed_property_range_rejected(bounds):
+    with pytest.raises(ConfigurationError, match="invalid type"):
+        CReMDatabase(DB, SET, fixed_parameters={"grow": {"mw": {"range": bounds}}})
