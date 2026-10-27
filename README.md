@@ -212,9 +212,12 @@ bound added/linker atoms for grow/link/make_cycle; mutate's `min_size`/`max_size
 bound the replaced fragment. These settings do not filter seed size. Specify
 compatible minimum/maximum values in requests. If only a minimum is fixed, the
 agent may choose a compatible maximum; omitting it uses the upstream default,
-and an incompatible default is rejected clearly. Other named upstream parameters
-may be supplied per operation; callbacks, database overrides, and deterministic
-controls remain reserved.
+and an incompatible default is rejected clearly. Other scientific CReM keyword
+arguments, including fragment-property filters such as `mw` and `logp`, may be
+supplied per operation. CReM validates those names against its database; ordinary
+parameter errors are returned as structured feedback. For a property interval use
+`mw: {range: [100, 200]}`; `mw: [100, 200]` instead offers two discrete choices.
+Callbacks, database overrides, and deterministic controls remain reserved.
 Administrator manifests can use `radius_min`, `radius_max`, and `crem_parameters`.
 
 ## Context cost

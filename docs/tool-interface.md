@@ -120,7 +120,18 @@ Grow, link, and make_cycle use `min_atoms`/`max_atoms` for added/linker atoms;
 mutate uses `min_size`/`max_size` for the replaced fragment. These parameters do
 not constrain seed size. If only one bound is fixed, the agent must choose a
 compatible other bound or accept the upstream default; incompatible bounds fail
-validation. Unsupported names, invalid types, and nonfinite values are rejected.
+validation. Known argument types, nonfinite values, and every `replace_cycles`
+choice are validated before initialization. Other scientific keywords are passed
+to CReM, including database-defined fragment-property filters; there is no
+signature-only name allowlist. Expected upstream argument/property errors become
+structured `ConfigurationError` feedback, while unexpected defects still raise.
+Reserved deterministic controls cannot be overridden.
+
+Use `{"range": [100, 200]}` as a property-filter value to pass a native CReM
+interval, or a scalar for equality. Bare scalar-property lists in configuration
+remain discrete choices. A choice list may also contain explicit range objects.
+Selected values and intervals are retained in JSON provenance; interval objects
+are converted to tuples only when invoking CReM.
 
 ## Seed selection
 
