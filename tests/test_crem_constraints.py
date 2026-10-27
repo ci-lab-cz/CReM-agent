@@ -131,7 +131,8 @@ def test_effective_parameters_are_recorded_in_product_provenance(database, monke
     assert result["products"][0]["parameters"] == POLICY["grow"]
 
 
-def test_worker_receives_fixed_policy(database, monkeypatch):
+@pytest.mark.parametrize("policy", [POLICY, {"grow": {"min_atoms": [1, 2]}}])
+def test_worker_receives_fixed_policy(policy, monkeypatch):
     request = {}
 
     class Pipe:
@@ -153,9 +154,9 @@ def test_worker_receives_fixed_policy(database, monkeypatch):
     _compatible_query_worker(Pipe(), {
         "path": str(DB), "fragment_set": SET, "radius_min": 4, "radius_max": 4,
         "memory_mb": 8192, "timeout_seconds": 360,
-        "fixed_parameters": POLICY, "query": {},
+        "fixed_parameters": policy, "query": {},
     })
-    assert request["fixed_parameters"] == POLICY
+    assert request["fixed_parameters"] == policy
 
 
 def test_service_restores_and_advertises_constraints_and_refuses_changed_policy(run_db):
@@ -189,3 +190,99 @@ def test_real_initialization_persists_constraints(tmp_path):
     assert resumed.crem._effective_parameters("grow", {}) == POLICY["grow"]
     with pytest.raises(ConfigurationError, match="fixed for this run"):
         resumed.crem._effective_parameters("grow", {"min_freq": 1})
+
+
+@pytest.mark.parametrize("rule", [[], [1, "2"], [-1, 2], {"choices": []},
+                                  {"choices": 3}, {"choices": [1], "other": 2}])
+def test_invalid_choice_lists_fail_configuration(rule):
+    with pytest.raises(ConfigurationError):
+        CReMDatabase(DB, SET, fixed_parameters={"grow": {"min_atoms": rule}})
+
+
+def test_singleton_choice_inherits_one_value():
+    database = CReMDatabase(DB, SET, fixed_parameters={"grow": {"min_atoms": [1]}})
+    assert database._effective_parameters("grow", {}) == {"min_atoms": 1}
+    assert database._effective_parameters("grow", {"min_atoms": 1}) == {"min_atoms": 1}
+    with pytest.raises(ConfigurationError, match="fixed for this run"):
+        database._effective_parameters("grow", {"min_atoms": 2})
+
+
+def test_boolean_and_string_choices_keep_upstream_parameter_types():
+    database = CReMDatabase(DB, SET, fixed_parameters={"mutate": {
+        "replace_cycles": [False, True, "partial_exo"], "symmetry_fixes": [True, False]}})
+    assert database._effective_parameters("mutate", {
+        "replace_cycles": True, "symmetry_fixes": False,
+    }) == {"replace_cycles": True, "symmetry_fixes": False}
+
+
+def test_multiple_choices_require_agent_decision_and_check_bounds():
+    database = CReMDatabase(DB, SET, fixed_parameters={"grow": {
+        "min_atoms": [2, 6], "max_atoms": {"choices": [3, 5]}}})
+    with pytest.raises(ConfigurationError, match="choose one.*explicitly"):
+        database._effective_parameters("grow", {})
+    with pytest.raises(ConfigurationError, match="outside the allowed"):
+        database._effective_parameters("grow", {"min_atoms": 1, "max_atoms": 3})
+    with pytest.raises(ConfigurationError, match="cannot exceed"):
+        database._effective_parameters("grow", {"min_atoms": 6, "max_atoms": 5})
+    assert database._effective_parameters("grow", {"min_atoms": 2, "max_atoms": 5}) == {
+        "min_atoms": 2, "max_atoms": 5}
+
+
+@pytest.mark.parametrize("entry", ["query", "apply", "path"])
+def test_allowed_choices_enforced_at_all_entry_points(entry):
+    database = CReMDatabase(DB, SET, fixed_parameters={"grow": {"min_atoms": [1, 2]}})
+    request = dict(operation="grow", radius=3, replace_ids=[0], parameters={"min_atoms": 3})
+    with pytest.raises(ConfigurationError, match="outside the allowed"):
+        if entry == "query":
+            database.compatible_fragments(smiles="CCO", **request)
+        elif entry == "apply":
+            database.apply(smiles="CCO", fragment_row_id=1, **request)
+        else:
+            database.apply_path("CCO", [{**request, "fragment_row_id": 1}])
+
+
+def test_selected_value_reaches_upstream_and_provenance(monkeypatch):
+    database = CReMDatabase(DB, SET, fixed_parameters={"grow": {
+        "min_atoms": [1, 2], "max_atoms": [4]}})
+    captured = {}
+
+    def grow(mol, **kwargs):
+        captured.update(kwargs)
+        return iter([("CCCO", "reaction", 10)])
+
+    monkeypatch.setattr("crem_agent.crem_adapter.crem.grow_mol", grow)
+    monkeypatch.setattr(database, "_radius_records", lambda *_: [{
+        "fragment_id": 1, "fragment_smiles": "C[*:1]"}])
+    result = database.apply(operation="grow", smiles="CCO", radius=3,
+                            fragment_row_id=1, replace_ids=[0], parameters={"min_atoms": 2})
+    assert captured["min_atoms"] == 2 and captured["max_atoms"] == 4
+    assert result["products"][0]["parameters"] == {"min_atoms": 2, "max_atoms": 4}
+
+
+def test_native_range_and_explicit_choices_for_native_parameter(monkeypatch):
+    policy = {"link": {"dist": [2, 4]}, "make_cycle": {"ring_size": {"choices": [5, 6]}}}
+    database = CReMDatabase(DB, SET, fixed_parameters=policy)
+    assert database._effective_parameters("link", {}) == {"dist": [2, 4]}
+    assert database._effective_parameters("make_cycle", {"ring_size": 6}) == {"ring_size": 6}
+    captured = {}
+
+    def link(*args, **kwargs):
+        captured.update(kwargs)
+        return iter(())
+
+    monkeypatch.setattr("crem_agent.crem_adapter.crem.link_mols", link)
+    list(database._generate(operation="link", smiles="CCO", radius=3, second_smiles="CCN",
+                            replace_ids=[0], replace_ids_2=[0], parameters={}, filter_func=None))
+    assert captured["dist"] == (2, 4)
+
+
+def test_choice_policy_survives_resume(tmp_path):
+    policy = {"grow": {"min_atoms": [1, 2], "max_atoms": [4]}}
+    config = RunConfig(output_db=tmp_path / "run.db", crem_db=DB, crem_parameters=policy)
+    initialize_run(config)
+    service = AgentService.resume(config.output_db, expected=config)
+    assert service.inspect_run_state()["crem_constraints"]["fixed_parameters"] == policy
+    assert service.crem._effective_parameters("grow", {"min_atoms": 2}) == {
+        "min_atoms": 2, "max_atoms": 4}
+    with pytest.raises(ConfigurationError, match="restart configuration mismatch.*crem_parameters"):
+        AgentService.resume(config.output_db, expected=replace(config, crem_parameters={}))

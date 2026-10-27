@@ -14,7 +14,7 @@ from rdkit import Chem
 
 from .chemistry import canonical_smiles, mol_from_smiles, properties
 from .errors import AgentToolError, ChemistryError, ConfigurationError, QueryTooBroadError
-from .crem_parameters import validate_parameters, validate_radii
+from .crem_parameters import parameter_choices, validate_parameters, validate_radii
 
 OPERATIONS = ("mutate", "grow", "link", "make_cycle")
 LOGGER = logging.getLogger(__name__)
@@ -578,6 +578,10 @@ class CReMDatabase:
                   replace_ids, replace_ids_2, protected_ids=None, protected_ids_2=None, parameters: dict, filter_func):
         parameters = self._effective_parameters(operation, parameters)
         mol = mol_from_smiles(smiles)
+        # JSON represents upstream's native range tuples as arrays.
+        for name in ("dist", "ring_size"):
+            if isinstance(parameters.get(name), list):
+                parameters[name] = tuple(parameters[name])
         min_freq = parameters.pop("min_freq", 0)
         common = dict(db_name=str(self.path), radius=radius, min_freq=min_freq, set_names=self.fragment_set,
                       return_rxn=True, return_rxn_freq=True, ncores=1, seed=0xF00D,
@@ -597,12 +601,20 @@ class CReMDatabase:
             parameters = {}
         if not isinstance(parameters, dict):
             raise ConfigurationError("CReM parameters must be an object")
-        fixed = self.fixed_parameters.get(operation, {})
-        conflicts = sorted(key for key in fixed if key in parameters and parameters[key] != fixed[key])
-        if conflicts:
-            raise ConfigurationError(f"CReM {operation} parameters are fixed for this run: {conflicts}")
-        effective = {**parameters, **fixed}
-        validate_parameters({operation: effective}, check_defaults=True)
+        effective = dict(parameters)
+        for name, rule in self.fixed_parameters.get(operation, {}).items():
+            choices = parameter_choices(name, rule)
+            if choices is not None and len(choices) > 1:
+                if name not in effective:
+                    raise ConfigurationError(f"CReM {operation}.{name}: choose one configured allowed value explicitly")
+                if effective[name] not in choices:
+                    raise ConfigurationError(f"CReM {operation}.{name} is outside the allowed values for this run")
+            else:
+                fixed = choices[0] if choices is not None else rule
+                if name in effective and effective[name] != fixed:
+                    raise ConfigurationError(f"CReM {operation} parameters are fixed for this run: {name}")
+                effective[name] = fixed
+        validate_parameters({operation: effective}, check_defaults=True, allow_choices=False)
         return effective
 
     def _validate_radius(self, radius: int) -> None:

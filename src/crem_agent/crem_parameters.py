@@ -15,9 +15,25 @@ CONTROLLED = {
     "return_mol", "replace_ids", "replace_ids_1", "replace_ids_2", "protected_ids",
     "protected_ids_1", "protected_ids_2", "max_replacements",
 }
+# These upstream parameters already use sequences as one range value.
+_RANGE_PARAMETERS = {"dist", "ring_size"}
 
 
-def validate_parameters(policy: dict, *, check_defaults: bool = False) -> None:
+def parameter_choices(name: str, value):
+    if isinstance(value, dict):
+        if set(value) != {"choices"} or not isinstance(value["choices"], list):
+            raise ConfigurationError(f"CReM {name} choice rule must contain only a choices list")
+        choices = value["choices"]
+    elif isinstance(value, list) and name not in _RANGE_PARAMETERS:
+        choices = value
+    else:
+        return None
+    if not choices:
+        raise ConfigurationError(f"CReM {name} choices must not be empty")
+    return choices
+
+
+def validate_parameters(policy: dict, *, check_defaults: bool = False, allow_choices: bool = True) -> None:
     if not isinstance(policy, dict) or any(op not in OPERATIONS for op in policy):
         raise ConfigurationError("crem_parameters must map grow/mutate/link/make_cycle to parameter objects")
     try:
@@ -31,7 +47,8 @@ def validate_parameters(policy: dict, *, check_defaults: bool = False) -> None:
         allowed = {name: param for name, param in signature.parameters.items()
                    if name not in CONTROLLED and param.kind not in (
                        inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)}
-        for name, value in parameters.items():
+        value_options = {}
+        for name, rule in parameters.items():
             if name in CONTROLLED:
                 raise ConfigurationError(f"CReM parameters cannot override deterministic controls: {name}")
             if name not in allowed:
@@ -40,29 +57,45 @@ def validate_parameters(policy: dict, *, check_defaults: bool = False) -> None:
                     f"allowed: {', '.join(sorted(allowed))}"
                 )
             default = allowed[name].default
-            if isinstance(default, bool):
-                valid = isinstance(value, bool)
-            elif isinstance(default, int) and not name.endswith("_rel_size"):
-                valid = isinstance(value, int) and not isinstance(value, bool)
-            elif isinstance(default, float) or name.endswith("_rel_size"):
-                valid = isinstance(value, (int, float)) and not isinstance(value, bool)
-            else:
-                valid = True
-            if not valid:
-                raise ConfigurationError(f"invalid type for CReM {operation}.{name}")
+            choices = parameter_choices(name, rule)
+            if choices is not None and not allow_choices:
+                raise ConfigurationError(f"CReM {operation}.{name} requires one concrete value")
+            value_options[name] = choices if choices is not None else [rule]
+            for value in value_options[name]:
+                if isinstance(default, bool):
+                    valid = isinstance(value, bool)
+                elif isinstance(default, int) and not name.endswith("_rel_size"):
+                    valid = isinstance(value, int) and not isinstance(value, bool)
+                elif isinstance(default, float) or name.endswith("_rel_size"):
+                    valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+                elif name == "replace_cycles":
+                    valid = isinstance(value, (bool, str))
+                elif isinstance(default, str):
+                    valid = isinstance(value, str)
+                elif name in _RANGE_PARAMETERS:
+                    valid = (value is None
+                             or (isinstance(value, int) and not isinstance(value, bool))
+                             or (isinstance(value, (list, tuple)) and len(value) == 2
+                                 and all(isinstance(item, int) and not isinstance(item, bool) for item in value)
+                                 and value[0] <= value[1]))
+                else:
+                    valid = not isinstance(value, dict)
+                if not valid:
+                    raise ConfigurationError(f"invalid type for CReM {operation}.{name}")
+                if name in {"min_atoms", "max_atoms", "min_size", "max_size", "min_freq"} and value < 0:
+                    raise ConfigurationError(f"CReM {operation}.{name} must be non-negative")
         for minimum, maximum in (("min_atoms", "max_atoms"), ("min_size", "max_size"),
                                  ("min_rel_size", "max_rel_size"), ("min_inc", "max_inc")):
             if not check_defaults and (minimum not in parameters or maximum not in parameters):
                 continue
-            low = parameters.get(minimum, signature.parameters.get(minimum))
-            high = parameters.get(maximum, signature.parameters.get(maximum))
-            low = low.default if isinstance(low, inspect.Parameter) else low
-            high = high.default if isinstance(high, inspect.Parameter) else high
+            low = value_options.get(minimum, [signature.parameters[minimum].default]
+                                    if minimum in signature.parameters else [None])
+            high = value_options.get(maximum, [signature.parameters[maximum].default]
+                                     if maximum in signature.parameters else [None])
+            low = min(low) if all(isinstance(value, (int, float)) for value in low) else None
+            high = max(high) if all(isinstance(value, (int, float)) for value in high) else None
             if isinstance(low, (int, float)) and isinstance(high, (int, float)) and low > high:
                 raise ConfigurationError(f"CReM {operation}.{minimum} cannot exceed {maximum}")
-        for name in ("min_atoms", "max_atoms", "min_size", "max_size", "min_freq"):
-            if name in parameters and parameters[name] < 0:
-                raise ConfigurationError(f"CReM {operation}.{name} must be non-negative")
 
 
 def validate_radii(minimum: int, maximum: int) -> None:
