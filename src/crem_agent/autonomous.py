@@ -435,6 +435,7 @@ class AutonomousConfig:
     local_backend_version: str | None = None
     local_preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
     local_reasoning_api: str | None = None
+    local_thinking: bool | None = None
     local_preflight_max_output_tokens: int | None = None
     local_preflight_multiturn: bool = False
 
@@ -486,6 +487,8 @@ class AutonomousConfig:
                     "claude_tools must include Bash; it is the only way the agent can "
                     "reach the typed crem-agent CLI"
                 )
+        if self.local_thinking is not None and self.agent != "local":
+            raise ConfigurationError("local thinking requires --agent local")
         if self.agent == "local":
             if self.local_base_url is None or self.model is None:
                 raise ConfigurationError("local provider requires local_base_url and model")
@@ -502,6 +505,7 @@ class AutonomousConfig:
                 backend_version=self.local_backend_version,
                 preflight_samples=self.local_preflight_samples,
                 reasoning_api=self.local_reasoning_api,
+                thinking=self.local_thinking,
                 preflight_max_output_tokens=self.local_preflight_max_output_tokens,
                 preflight_multiturn=self.local_preflight_multiturn,
             ).validate()
@@ -854,6 +858,7 @@ class AutonomousRunner:
                 backend_version=config.local_backend_version,
                 preflight_samples=config.local_preflight_samples,
                 reasoning_api=config.local_reasoning_api,
+                thinking=config.local_thinking,
                 preflight_max_output_tokens=config.local_preflight_max_output_tokens,
                 preflight_multiturn=config.local_preflight_multiturn,
             ), api_key=api_key)

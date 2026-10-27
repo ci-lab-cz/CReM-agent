@@ -84,6 +84,7 @@ class LocalProviderConfig:
     preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
     allow_remote: bool = False
     reasoning_api: str | None = None
+    thinking: bool | None = None
     preflight_max_output_tokens: int | None = None
     preflight_multiturn: bool = False
 
@@ -119,6 +120,11 @@ class LocalProviderConfig:
             raise ConfigurationError("local backend must contain 1 to 128 printable characters")
         if self.reasoning_effort not in (None, "low", "medium", "high"):
             raise ConfigurationError("local reasoning effort must be low, medium, high, or omitted")
+        if self.thinking is not None:
+            if not isinstance(self.thinking, bool) or self.backend != "metacentrum":
+                raise ConfigurationError("local thinking requires a boolean and backend=metacentrum")
+            if self.reasoning_effort is not None or self.reasoning_api is not None:
+                raise ConfigurationError("local thinking cannot be combined with reasoning effort/API")
         if self.reasoning_api not in (None, "openai"):
             raise ConfigurationError("local reasoning API must be openai or omitted")
         if self.reasoning_api is not None and self.reasoning_effort is None:
@@ -170,6 +176,8 @@ class LocalProviderConfig:
             provenance["allow_remote"] = True
         if self.reasoning_api is not None:
             provenance["reasoning_api"] = self.reasoning_api
+        if self.thinking is not None:
+            provenance["thinking"] = self.thinking
         if self.preflight_max_output_tokens is not None:
             provenance["preflight_max_output_tokens"] = self.preflight_max_output_tokens
         if self.preflight_multiturn:
@@ -292,6 +300,8 @@ class LocalHTTPProvider:
                 "json_schema": {"name": "crem_agent_action", "strict": True, "schema": _ACTION_SCHEMA},
             },
         }
+        if self.config.thinking is not None:
+            payload["chat_template_kwargs"] = {"thinking": self.config.thinking}
         if self.config.reasoning_effort is not None:
             payload["reasoning_effort"] = self.config.reasoning_effort
             if self.config.reasoning_api is None:

@@ -110,6 +110,7 @@ class IsolatedRunConfig:
     local_backend_version: str | None = None
     local_preflight_samples: int = DEFAULT_PREFLIGHT_SAMPLES
     local_reasoning_api: str | None = None
+    local_thinking: bool | None = None
     local_preflight_max_output_tokens: int | None = None
     local_preflight_multiturn: bool = False
 
@@ -142,6 +143,7 @@ class IsolatedRunConfig:
             local_backend_version=self.local_backend_version,
             local_preflight_samples=self.local_preflight_samples,
             local_reasoning_api=self.local_reasoning_api,
+            local_thinking=self.local_thinking,
             local_preflight_max_output_tokens=self.local_preflight_max_output_tokens,
             local_preflight_multiturn=self.local_preflight_multiturn,
         ).validate()
@@ -163,6 +165,7 @@ class IsolatedRunConfig:
                 backend_version=self.local_backend_version,
                 preflight_samples=self.local_preflight_samples,
                 reasoning_api=self.local_reasoning_api,
+                thinking=self.local_thinking,
                 preflight_max_output_tokens=self.local_preflight_max_output_tokens,
                 preflight_multiturn=self.local_preflight_multiturn,
             ).provenance()
@@ -173,6 +176,7 @@ class IsolatedRunConfig:
         if self.agent != "local" and (
                 self.local_base_url is not None or self.local_api_key_file is not None
                 or self.local_allow_remote or self.local_reasoning_api is not None
+                or self.local_thinking is not None
                 or self.local_preflight_max_output_tokens is not None or self.local_preflight_multiturn):
             raise ConfigurationError("local provider options require --agent local")
         if self.local_api_key_file is not None:
@@ -1354,6 +1358,8 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
             ))
             if config.local_reasoning_api is not None:
                 child.extend(("--local-reasoning-api", config.local_reasoning_api))
+            if config.local_thinking is not None:
+                child.extend(("--local-thinking", "on" if config.local_thinking else "off"))
             if config.local_preflight_max_output_tokens is not None:
                 child.extend(("--local-preflight-max-output-tokens", str(config.local_preflight_max_output_tokens)))
             if config.local_preflight_multiturn:
@@ -1581,6 +1587,7 @@ for path in sys.argv[1:]:
                 backend_version=config.local_backend_version,
                 preflight_samples=config.local_preflight_samples,
                 reasoning_api=config.local_reasoning_api,
+                thinking=config.local_thinking,
                 preflight_max_output_tokens=config.local_preflight_max_output_tokens,
                 preflight_multiturn=config.local_preflight_multiturn,
             )

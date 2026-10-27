@@ -22,6 +22,14 @@ can change; record the exact requested and reported model for each experiment.
 
 ## Optional settings
 
+- `--local-backend metacentrum --local-thinking off` explicitly sends
+  `chat_template_kwargs: {"thinking": false}`; `on` sends `true`. Omit the option
+  to retain existing behavior. Do not combine it with `--effort` or
+  `--local-reasoning-api`: precedence is not established. The setting is recorded
+  in immutable provider provenance and forwarded through isolation. It does not
+  change context/output limits, rollover, or recovery caps. Validate the exact
+  endpoint/model with preflight and a disposable pilot; acceptance alone does not
+  prove the control is honored, and disabling thinking may affect scientific quality.
 - `--local-allow-remote` permits HTTPS endpoints and records that opt-in and the real
   endpoint in immutable provider provenance. External plain HTTP remains rejected.
 - `--local-reasoning-api openai --effort low` sends standard `reasoning_effort`

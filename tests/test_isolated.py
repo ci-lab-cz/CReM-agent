@@ -1267,8 +1267,9 @@ def test_cli_preserves_local_vllm_reasoning_effort_in_immutable_config(
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
+@pytest.mark.parametrize("thinking", [None, False, True])
 def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, thinking):
     ca_bundle = tmp_path / "ca-certificates.pem"
     ca_bundle.write_text("test CA bundle")
     monkeypatch.setattr("crem_agent.isolated.ssl.get_default_verify_paths",
@@ -1282,7 +1283,8 @@ def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
         "--state-root", str(tmp_path / "state"), "--crem-db", str(crem),
         "--agent", "local", "--model", "gpt-oss-120b",
         "--local-base-url", "https://llm.ai.e-infra.cz/v1", "--local-allow-remote",
-        "--local-reasoning-api", "openai", "--effort", "low",
+        *(["--local-reasoning-api", "openai", "--effort", "low"] if thinking is None
+          else ["--local-backend", "metacentrum", "--local-thinking", "on" if thinking else "off"]),
         "--local-preflight-samples", "3", "--local-preflight-max-output-tokens", "512",
         "--local-preflight-multiturn",
     ])
@@ -1291,7 +1293,12 @@ def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
     config.validate()
     assert config.local_allow_remote is True
     assert config.run_config.agent_provider_config["allow_remote"] is True
-    assert config.run_config.agent_provider_config["reasoning_api"] == "openai"
+    if thinking is None:
+        assert config.run_config.agent_provider_config["reasoning_api"] == "openai"
+        assert "thinking" not in config.run_config.agent_provider_config
+    else:
+        assert config.local_thinking is thinking
+        assert config.run_config.agent_provider_config["thinking"] is thinking
     assert config.run_config.agent_provider_config["preflight_max_output_tokens"] == 512
     assert config.run_config.agent_provider_config["preflight_multiturn"] is True
     command = build_bwrap_command(
@@ -1300,7 +1307,11 @@ def test_cli_remote_endpoint_opt_in_reaches_isolated_configuration(
     )
     assert "--local-allow-remote" in command
     assert command[command.index("--local-preflight-samples") + 1] == "3"
-    assert command[command.index("--local-reasoning-api") + 1] == "openai"
+    if thinking is None:
+        assert command[command.index("--local-reasoning-api") + 1] == "openai"
+        assert "--local-thinking" not in command
+    else:
+        assert command[command.index("--local-thinking") + 1] == ("on" if thinking else "off")
     assert command[command.index("--local-preflight-max-output-tokens") + 1] == "512"
     assert "--local-preflight-multiturn" in command
     assert ["--ro-bind", str(ca_bundle), "/workspace/tool/ca-certificates.pem"] == command[

@@ -157,6 +157,7 @@ def test_local_provider_uses_one_transport_for_backend_provenance(backend):
     assert payload["response_format"]["type"] == "json_schema"
     assert "reasoning_effort" not in payload
     assert "include_reasoning" not in payload
+    assert "chat_template_kwargs" not in payload
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
@@ -218,7 +219,41 @@ def test_optional_provider_settings_are_validated(options):
 def test_legacy_provider_provenance_omits_all_new_optional_settings():
     config = LocalProviderConfig(base_url="http://127.0.0.1/v1", model="test")
     assert not {"allow_remote", "reasoning_api", "preflight_max_output_tokens",
-                "preflight_multiturn"} & config.provenance().keys()
+                "preflight_multiturn", "thinking"} & config.provenance().keys()
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_metacentrum_thinking_is_opt_in_and_preserved(thinking):
+    provider = _provider({
+        "choices": [{"message": {"content": json.dumps({
+            "action": "yield", "command": "", "message": "ready", "timeout_seconds": 30,
+        })}}], "usage": {"prompt_tokens": 10, "completion_tokens": 30},
+    })
+    provider.config = replace(provider.config, backend="metacentrum", thinking=thinking)
+    provider.config.validate()
+    provider.complete([{"role": "user", "content": "ready"}])
+    payload = json.loads(provider._opener.requests[0][0].data)
+    assert payload["chat_template_kwargs"] == {"thinking": thinking}
+    assert "reasoning_effort" not in payload and "include_reasoning" not in payload
+    assert provider.config.provenance()["thinking"] is thinking
+
+
+@pytest.mark.parametrize("options", [
+    {"backend": "vllm", "thinking": False},
+    {"backend": "metacentrum", "thinking": 0},
+    {"backend": "metacentrum", "thinking": "off"},
+    {"backend": "metacentrum", "thinking": False, "reasoning_effort": "low", "reasoning_api": "openai"},
+    {"backend": "metacentrum", "thinking": True, "reasoning_api": "openai"},
+])
+def test_metacentrum_thinking_rejects_ambiguous_or_unsupported_options(options):
+    with pytest.raises(ConfigurationError, match="thinking"):
+        LocalProviderConfig(base_url="http://127.0.0.1/v1", model="test", **options).validate()
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_hosted_agents_reject_local_thinking(agent):
+    with pytest.raises(ConfigurationError, match="thinking requires --agent local"):
+        AutonomousConfig(run_id="test-thinking", agent=agent, local_thinking=False).validate()
 
 
 def test_explicit_multiturn_preflight_probes_nested_json_and_output_budget():

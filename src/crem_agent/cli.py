@@ -58,6 +58,10 @@ def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key:
         help="send standard reasoning_effort for any backend; requires --effort",
     )
     parser.add_argument(
+        "--local-thinking", choices=("on", "off"),
+        help="opt-in MetaCentrum thinking control; cannot be combined with --effort",
+    )
+    parser.add_argument(
         "--local-preflight-max-output-tokens", type=int,
         help="explicit preflight output allowance (default: 128, or configured output for reasoning)",
     )
@@ -82,6 +86,7 @@ def _local_provider_kwargs(args) -> dict:
         "local_backend_version": args.local_backend_version,
         "local_preflight_samples": args.local_preflight_samples,
         "local_reasoning_api": args.local_reasoning_api,
+        "local_thinking": None if args.local_thinking is None else args.local_thinking == "on",
         "local_preflight_max_output_tokens": args.local_preflight_max_output_tokens,
         "local_preflight_multiturn": args.local_preflight_multiturn,
     }
@@ -421,11 +426,14 @@ def main(argv: list[str] | None = None) -> int:
                         "preflight_samples": local_values["local_preflight_samples"],
                         "allow_remote": local_values["local_allow_remote"],
                         "reasoning_api": local_values["local_reasoning_api"],
+                        "thinking": None if local_values["local_thinking"] is None else local_values["local_thinking"] == "on",
                         "preflight_max_output_tokens": local_values["local_preflight_max_output_tokens"],
                         "preflight_multiturn": local_values["local_preflight_multiturn"],
                     },
                 )
                 kwargs["agent_provider_config"] = provider_config.provenance()
+            elif local_values["local_thinking"] is not None:
+                raise CLIError("InvalidArguments", "initialize_run --local-thinking requires --agent-provider local")
             elif effort is not None:
                 raise CLIError("InvalidArguments", "initialize_run --effort requires --agent-provider local")
             kwargs["session_rollover_every"] = _session_rollover_every(
@@ -500,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
                     preflight_samples=args.local_preflight_samples,
                     allow_remote=args.local_allow_remote,
                     reasoning_api=args.local_reasoning_api,
+                    thinking=None if args.local_thinking is None else args.local_thinking == "on",
                     preflight_max_output_tokens=args.local_preflight_max_output_tokens,
                     preflight_multiturn=args.local_preflight_multiturn,
                 ).provenance() if args.agent == "local" else {}),
