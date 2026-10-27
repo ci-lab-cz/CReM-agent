@@ -22,6 +22,21 @@ can change; record the exact requested and reported model for each experiment.
 
 ## Optional settings
 
+- `--local-tool-mode structured-tool` enables experimental typed scientific tool
+  actions alongside shell commands and yield actions, through the same authenticated
+  scientific RPC boundary. The default `structured-command` retains the existing
+  interface and provenance. The mode is recorded in immutable provider provenance
+  and forwarded through isolated preflight and launch; initialization and resume
+  must use the same mode. This option is local-provider-only and does not change
+  limits, reasoning settings, rollover thresholds, or recovery caps. Small live syntax
+  probes exercised typed mode on 2026-10-26; a disposable pilot remains necessary
+  before campaign use.
+  A tool action contains `action: "tool_call"`, `tool`, `params` (a JSON object),
+  `message`, and `timeout_seconds`, with no `command` field. The runner validates
+  parameters and passes them through existing CLI stdin (`--json-file -`), retaining
+  command timeout and session-authorized RPC behavior. This is structured JSON
+  output, not the endpoint's native functions/tools API; see the
+  [typed action example](local-vllm.md#experimental-typed-tool-actions).
 - `--local-backend metacentrum --local-thinking off` explicitly sends
   `chat_template_kwargs: {"thinking": false}`; `on` sends `true`. Omit the option
   to retain existing behavior. Do not combine it with `--effort` or
@@ -131,3 +146,26 @@ reported 163 successful provider requests, 1,669,589 cumulative input tokens,
 include repeated input context; they are not a billing or cache-adjusted estimate.
 High effort is therefore not an established cost-effective default. A successful
 small pilot supports further controlled testing, not unattended campaign reliability.
+
+## Typed-action experiments — 2026-10-26
+
+Live syntax probes exercised the optional mode on DeepSeek (thinking on) and GPT-OSS
+(low effort). These synthetic proposals execute no tools and assess no scientific
+choices. The probes exposed a guided-decoder regex issue: `pattern: "\\S"` forced
+one-character rationales/event keys on this endpoint. The final schema uses
+`minLength: 1`, with authoritative service validation; two subsequent DeepSeek probes
+preserved the full requested rationale and generation event key exactly.
+
+Fresh DeepSeek pilots on 2026-10-27 completed 5 and then 30 generated dockings
+with thinking enabled, 131072 context tokens, 32768 output tokens, 3 seeds, and
+batches of at most 5. The 30-molecule pilot completed six iterations in approximately
+45 minutes, recovered twice from hard-context refusal, and ended normally at
+`BUDGET_EXHAUSTED`. Database checks found no pending molecules, duplicate molecule
+SMILES, or duplicate candidate-token bindings. It reported 11,220,334 cumulative input
+tokens and 125,299 output tokens, including 78,567 reasoning tokens; this is not a
+billing/cache-adjusted estimate. A fresh 100-molecule pilot is a separate scale-up
+experiment; its outcome is not established by the smaller runs.
+
+These functional results support continued testing, not unattended campaign reliability
+or scientific validation. The review identified hypothesis/conclusion mismatches and
+repeated help reads after recovery; no scientific policy was changed for the scale-up.

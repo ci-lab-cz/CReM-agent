@@ -6,6 +6,7 @@ import pytest
 from crem_agent.autonomous import _tool_manifest
 from crem_agent.errors import ConfigurationError
 from crem_agent.local_provider import _ACTION_SCHEMA
+from crem_agent.local_tools import action_schema
 from crem_agent.tool_api import (PATH_STEP_REQUIRED_TYPES, PATH_STEP_OPTIONAL_TYPES,
                                  validate_tool_params)
 
@@ -41,3 +42,10 @@ def test_manifest_step_fields_match_validator_and_are_not_mutable_aliases():
     with pytest.raises(ConfigurationError, match="fragment_row_id"):
         validate_tool_params("apply_multistep_path", path, isolated=True)
     assert "product_index" in _tool_manifest()["tools"]["apply_multistep_path"]["step_fields"]["optional"]
+
+
+def test_local_tool_schema_points_to_bounded_generation_help():
+    variants = action_schema(_ACTION_SCHEMA)["anyOf"]
+    variant = next(v for v in variants if v["properties"].get("tool", {}).get("enum") == ["apply_multistep_path"])
+    description = variant["properties"]["params"]["properties"]["steps"]["description"]
+    assert "step_fields" in description and "phases.GENERATION" in description

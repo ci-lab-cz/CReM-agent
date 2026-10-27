@@ -70,6 +70,61 @@ immutable run provenance.
 
 ## Request behavior
 
+### Experimental typed tool actions
+
+For a new local run, add `--local-tool-mode structured-tool` to opt into typed
+scientific tool actions alongside shell commands and yield actions. Typed actions
+use the same authenticated scientific RPC boundary and validation as CLI calls;
+scientific decisions remain with the agent. This avoids requiring shell quoting
+for those tool arguments. It does not change context/output limits, reasoning
+settings, rollover thresholds, or recovery caps.
+
+The typed JSON action has exactly these fields (no `command` field):
+
+```json
+{
+  "action": "tool_call",
+  "tool": "inspect_run_state",
+  "params": {},
+  "message": "Inspect authoritative run state",
+  "timeout_seconds": 30
+}
+```
+
+The runner validates the typed parameters and serializes them to the existing
+CLI's stdin (`--json-file -`). Calls therefore retain the existing command timeout,
+provider-session authorization, and RPC machinery. This uses structured JSON
+output, rather than the provider's native functions/tools API.
+
+The default is `--local-tool-mode structured-command`, preserving the existing
+action interface and provider provenance. The selected mode is immutable run
+provenance; use the same mode for initialization, launch, and resume. The option
+applies only to `--agent local` (`--agent-provider local` for `initialize_run`).
+Typed mode is experimental. Small live MetaCentrum syntax probes exercised it on
+2026-10-26; these do not establish campaign reliability or scientific quality.
+Preflight also checks one typed inspection proposal without executing it. Validate
+with a fresh disposable pilot before a scientific campaign.
+
+The generated schema describes the existing agent-accessible tool parameters and
+excludes runner-managed capabilities and test-only docking options. Nested scientific
+state and chemistry remain subject to service validation. The initial hard-context
+projection conservatively includes the schema payload (approximately 27 KB); check
+the measured context and latency rather than assuming a token saving.
+
+For a controlled syntax/usage comparison that executes no generated commands:
+
+```bash
+PYTHONPATH=src python example/benchmark_local_actions.py \
+  --model deepseek-v4.1-flash --thinking on \
+  --api-key-file /path/to/operator-api-key \
+  --output /path/to/disposable-results.json
+```
+
+This sends six small requests across both modes. The probe uses synthetic fragment
+IDs, checks required tool semantics, and allows different non-empty rationale wording.
+Its default 4096-token output allowance is specific to this probe, not a campaign
+default. It measures neither seed quality nor binding hypotheses.
+
 For `backend=vllm` with reasoning effort enabled, each Chat Completions request adds:
 
 ```json
@@ -79,7 +134,7 @@ For `backend=vllm` with reasoning effort enabled, each Chat Completions request 
 }
 ```
 
-The strict `crem_agent_action` JSON schema remains unchanged. CReM-agent consumes and
+With the default tool mode, the strict `crem_agent_action` JSON schema remains unchanged. CReM-agent consumes and
 archives only the final validated action, bounded usage metadata, and command result. It
 does not consume or persist private reasoning.
 

@@ -407,6 +407,10 @@ def test_local_provider_preflight_and_structured_completion():
     payload = json.loads(request.data)
     assert payload["response_format"]["json_schema"]["strict"] is True
     assert payload["max_tokens"] == 128
+    example = json.loads(payload["messages"][-1]["content"].split("Return exactly this JSON object: ", 1)[1])
+    assert example == json.loads(action)
+    assert set(example) == set(payload["response_format"]["json_schema"]["schema"]["required"])
+    provider._validate_action(example)
     assert provider.server_metadata["structured_output_preflight"] == {
         "sampled_requests": 1, "failed_requests": 0, "failure_rate": 0.0,
         "failure_categories": {},

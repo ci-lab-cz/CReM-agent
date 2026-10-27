@@ -87,6 +87,7 @@ class LocalProviderConfig:
     thinking: bool | None = None
     preflight_max_output_tokens: int | None = None
     preflight_multiturn: bool = False
+    tool_mode: str = "structured-command"
 
     def validate(self) -> None:
         validate_local_base_url(self.base_url, allow_remote=self.allow_remote)
@@ -154,6 +155,8 @@ class LocalProviderConfig:
             raise ConfigurationError("local preflight output allowance must be within the configured output limit")
         if not isinstance(self.preflight_multiturn, bool):
             raise ConfigurationError("local preflight_multiturn must be a boolean")
+        if self.tool_mode not in {"structured-command", "structured-tool"}:
+            raise ConfigurationError("local tool mode must be structured-command or structured-tool")
 
     def provenance(self) -> dict:
         provenance = {
@@ -168,7 +171,7 @@ class LocalProviderConfig:
             "temperature": self.temperature,
             "top_p": self.top_p,
             "seed": self.seed,
-            "tool_mode": "structured-command",
+            "tool_mode": self.tool_mode,
             "preflight_samples": self.preflight_samples,
         }
         # Keep legacy provider metadata byte-for-byte compatible at default settings.
@@ -297,7 +300,7 @@ class LocalHTTPProvider:
             "max_tokens": max_tokens or self.config.max_output_tokens,
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "crem_agent_action", "strict": True, "schema": _ACTION_SCHEMA},
+                "json_schema": {"name": "crem_agent_action", "strict": True, "schema": self.action_schema},
             },
         }
         if self.config.thinking is not None:
@@ -356,7 +359,7 @@ class LocalHTTPProvider:
             action = json.loads(content)
         except json.JSONDecodeError as exc:
             raise LocalProviderError("local model did not return a JSON action", category="MALFORMED_RESPONSE") from exc
-        self._validate_action(action)
+        self._validate_action(action, allow_tools=self.config.tool_mode == "structured-tool")
         usage = response.get("usage")
         if not isinstance(usage, dict):
             raise LocalProviderError(
@@ -410,8 +413,39 @@ class LocalHTTPProvider:
             },
         }
 
+    @property
+    def action_schema(self) -> dict:
+        if self.config.tool_mode == "structured-tool":
+            from .local_tools import action_schema
+            return action_schema(_ACTION_SCHEMA)
+        return _ACTION_SCHEMA
+
+    @property
+    def system_prompt(self) -> str:
+        if self.config.tool_mode == "structured-tool":
+            from .local_tools import TOOL_ACTION_GUIDANCE
+            return TOOL_ACTION_GUIDANCE.strip()
+        return LOCAL_SYSTEM_PROMPT
+
     @staticmethod
-    def _validate_action(action: object) -> None:
+    def _validate_action(action: object, *, allow_tools: bool = False) -> None:
+        if isinstance(action, dict) and action.get("action") == "tool_call" and allow_tools:
+            from .local_tools import LOCAL_AGENT_TOOLS
+            if (set(action) != {"action", "tool", "params", "message", "timeout_seconds"}
+                    or not isinstance(action["tool"], str) or action["tool"] not in LOCAL_AGENT_TOOLS
+                    or not isinstance(action["params"], dict)):
+                raise LocalProviderError("local tool action has invalid fields or tool", category="INVALID_ACTION")
+            try:
+                payload = json.dumps(action["params"], allow_nan=False, ensure_ascii=False)
+            except (ValueError, TypeError) as exc:
+                raise LocalProviderError("local tool parameters must be finite JSON", category="INVALID_ACTION") from exc
+            # Reuse the existing text, size and timeout validation without executing
+            # or changing the original tool arguments.
+            LocalHTTPProvider._validate_action({
+                "action": "command", "command": payload,
+                "message": action["message"], "timeout_seconds": action["timeout_seconds"],
+            })
+            return
         required = {"action", "command", "message", "timeout_seconds"}
         if not isinstance(action, dict) or set(action) != required:
             raise LocalProviderError("local model action has invalid fields", category="INVALID_ACTION")
@@ -448,8 +482,12 @@ class LocalHTTPProvider:
             else min(128, self.config.max_output_tokens)
         )
         prompt = [
-            {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
-            {"role": "user", "content": "Return action=yield, an empty command, and message=ready."},
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": (
+                "Return action=yield, an empty command, and message=ready. "
+                'Return exactly this JSON object: {"action": "yield", "command": "", '
+                '"message": "ready", "timeout_seconds": 30}'
+            )},
         ]
         failures: dict[str, int] = {}
         result = None
@@ -499,7 +537,8 @@ class LocalHTTPProvider:
                 category="STRUCTURED_OUTPUT_FAILURE_RATE",
                 details=sample_metadata,
             )
-        if self.config.reasoning_effort is not None or self.config.preflight_multiturn:
+        if (self.config.reasoning_effort is not None or self.config.preflight_multiturn
+                or self.config.tool_mode == "structured-tool"):
             prior_action = json.dumps({
                 "action": "command", "command": "printf ready", "message": "preflight",
                 "timeout_seconds": 30,
@@ -519,6 +558,18 @@ class LocalHTTPProvider:
                 return response
 
             try:
+                if self.config.tool_mode == "structured-tool":
+                    tool_response = check_follow_up([
+                        {"role": "system", "content": self.system_prompt},
+                        {"role": "user", "content": (
+                            "Propose exactly one tool_call to inspect_run_state with params={}, "
+                            "message=preflight and timeout_seconds=30. This is a syntax probe; "
+                            "no tool will be executed."
+                        )},
+                    ], "tool_call")
+                    if tool_response["action"]["tool"] != "inspect_run_state" or tool_response["action"]["params"] != {}:
+                        raise LocalProviderError("local typed-action preflight used unexpected tool parameters",
+                                                 category="INVALID_ACTION")
                 if self.config.preflight_multiturn:
                     command_output = json.dumps({
                         "probe": "ready", "selections": [{
@@ -532,12 +583,12 @@ class LocalHTTPProvider:
                         + command_output
                     )
                     command_response = check_follow_up([
-                        {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
+                        {"role": "system", "content": self.system_prompt},
                         {"role": "user", "content": prior_prompt},
                     ], "command")
                     prior_action = command_response["content"]
                 check_follow_up([
-                    {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
+                    {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": prior_prompt},
                     {"role": "assistant", "content": prior_action},
                     {"role": "user", "content": (

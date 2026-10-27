@@ -23,9 +23,10 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import ConfigurationError, HardContextRefusalError, LocalProviderError, StateError
+from .errors import AgentToolError, ConfigurationError, HardContextRefusalError, LocalProviderError, StateError
+from .cli_support import error_envelope
 from .local_provider import (LOCAL_API_KEY_ENV, LOCAL_PREFLIGHT_METADATA_ENV,
-                             DEFAULT_PREFLIGHT_SAMPLES, LOCAL_SYSTEM_PROMPT,
+                             DEFAULT_PREFLIGHT_SAMPLES, LOCAL_SYSTEM_PROMPT, MAX_COMMAND_BYTES,
                              LocalHTTPProvider, LocalProviderConfig)
 from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
                              summarize_provider_usage, usage_value)
@@ -442,6 +443,7 @@ class AutonomousConfig:
     local_thinking: bool | None = None
     local_preflight_max_output_tokens: int | None = None
     local_preflight_multiturn: bool = False
+    local_tool_mode: str = "structured-command"
 
     def __post_init__(self) -> None:
         if self.rollover_context_tokens is None:
@@ -493,6 +495,8 @@ class AutonomousConfig:
                 )
         if self.local_thinking is not None and self.agent != "local":
             raise ConfigurationError("local thinking requires --agent local")
+        if self.local_tool_mode != "structured-command" and self.agent != "local":
+            raise ConfigurationError("local tool mode requires --agent local")
         if self.agent == "local":
             if self.local_base_url is None or self.model is None:
                 raise ConfigurationError("local provider requires local_base_url and model")
@@ -512,6 +516,7 @@ class AutonomousConfig:
                 thinking=self.local_thinking,
                 preflight_max_output_tokens=self.local_preflight_max_output_tokens,
                 preflight_multiturn=self.local_preflight_multiturn,
+                tool_mode=self.local_tool_mode,
             ).validate()
             if (self.rollover_context_tokens
                     and self.rollover_context_tokens + self.local_max_output_tokens
@@ -936,6 +941,7 @@ class AutonomousRunner:
                 thinking=config.local_thinking,
                 preflight_max_output_tokens=config.local_preflight_max_output_tokens,
                 preflight_multiturn=config.local_preflight_multiturn,
+                tool_mode=config.local_tool_mode,
             ), api_key=api_key)
             try:
                 metadata = json.loads(os.environ.pop(LOCAL_PREFLIGHT_METADATA_ENV, "{}"))
@@ -1112,7 +1118,8 @@ class AutonomousRunner:
         if session_id is None:
             return False
         replay = self._tool_call("get_local_session_replay", {"session_id": session_id})
-        messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": self.local_provider.system_prompt
+                     if getattr(self.config, "local_tool_mode", "structured-command") == "structured-tool" else LOCAL_SYSTEM_PROMPT}]
         provider_requests = 0
         peak_context = 0
         for event in replay.get("events", []):
@@ -1649,6 +1656,23 @@ class AutonomousRunner:
             output += f"\n[output truncated: {total_bytes} bytes total]"
         return {"exit_code": returncode, "timed_out": timed_out, "output": output}
 
+    def _local_tool_command(self, action: dict) -> str:
+        """Serialize validated data for the existing CLI/RPC/session boundary.
+
+        Model arguments are quoted as one stdin payload. The tool and CLI prefix
+        are trusted selections; the model does not construct shell syntax here.
+        """
+        from .local_tools import LOCAL_AGENT_TOOLS
+        tool = action["tool"]
+        if tool not in LOCAL_AGENT_TOOLS:
+            raise ConfigurationError("unknown or disallowed local agent tool")
+        validate_tool_params(tool, action["params"], isolated=not self.config.local_dev)
+        payload = shlex.quote(canonical_json(action["params"]))
+        command = f"printf %s {payload} | {self._call_prefix()} {shlex.quote(tool)} --json-file -"
+        if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
+            raise ConfigurationError("serialized local tool call exceeds the 64 KiB command limit")
+        return command
+
     def _run_local_turn(self, state: dict, prompt: str, session_callback=None, *,
                         session_token: str | None = None) -> tuple[int, str | None, dict]:
         assert self.local_provider is not None
@@ -1659,7 +1683,8 @@ class AutonomousRunner:
                 session_callback(session_id, session_token)
         messages = state.get("local_messages")
         if messages is None:
-            messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}]
+            messages = [{"role": "system", "content": self.local_provider.system_prompt
+                         if getattr(self.config, "local_tool_mode", "structured-command") == "structured-tool" else LOCAL_SYSTEM_PROMPT}]
         if not isinstance(messages, list):
             raise StateError("persisted local provider messages are invalid")
         messages.append({"role": "user", "content": prompt})
@@ -1689,6 +1714,13 @@ class AutonomousRunner:
             projected_request_tokens = _projected_local_request_tokens(
                 messages, observed_tokens,
             )
+            if getattr(self.config, "local_tool_mode", "structured-command") == "structured-tool" and not observed_tokens:
+                # The schema is input context too. Later measured prompt usage
+                # already includes it; it stays fixed for this provider session.
+                projected_request_tokens += (
+                    len(canonical_json(self.local_provider.action_schema).encode("utf-8"))
+                    // _LOCAL_HARD_CAPACITY_BYTES_PER_TOKEN + _LOCAL_CHAT_TEMPLATE_RESERVE_TOKENS
+                )
             if projected_request_tokens <= hard_input_limit:
                 return
             if remove_unsent_prompt:
@@ -1853,12 +1885,26 @@ class AutonomousRunner:
                         "observed_context_tokens": peak_context,
                         "provider_requests": provider_requests,
                     }
-                command_result = sanitize_provider_event(self._run_local_command(
-                    action["command"], action["timeout_seconds"], session_token,
-                ))
+                command = action.get("command", "")
+                validation_error = None
+                if action["action"] == "tool_call":
+                    if getattr(self.config, "local_tool_mode", "structured-command") != "structured-tool":
+                        raise LocalProviderError("local tool actions are disabled", category="INVALID_ACTION")
+                    try:
+                        command = self._local_tool_command(action)
+                    except AgentToolError as exc:
+                        validation_error = {"exit_code": 1, "timed_out": False,
+                                            "output": canonical_json(error_envelope(
+                                                getattr(exc, "error_code", type(exc).__name__), exc,
+                                            ))}
+                command_result = sanitize_provider_event(
+                    validation_error if validation_error is not None else self._run_local_command(
+                        command, action["timeout_seconds"], session_token,
+                    )
+                )
                 tool_content = canonical_json(command_result)
                 command_result_fingerprint = hashlib.sha256(
-                    (action["command"] + "\0" + tool_content).encode()
+                    ((canonical_json(action) if validation_error is not None else command) + "\0" + tool_content).encode()
                 ).hexdigest()
                 if command_result_fingerprint == previous_command_result:
                     identical_command_results += 1
@@ -1882,9 +1928,12 @@ class AutonomousRunner:
                 command_event = {
                     "type": "local.command.completed",
                     "request_id": event["request_id"],
-                    "command_sha256": hashlib.sha256(action["command"].encode()).hexdigest(),
+                    "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
                     "result": command_result,
                 }
+                if action["action"] == "tool_call":
+                    command_event["tool"] = action["tool"]
+                    command_event["action_mode"] = "structured-tool"
                 if model_result != command_result:
                     command_event["model_result"] = model_result
                 command_key = f"{invocation_id}:{sequence}:command"

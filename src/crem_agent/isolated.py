@@ -97,6 +97,7 @@ class IsolatedRunConfig:
     max_output_length_recoveries_per_iteration: int = 2
     claude_tools: str = "Bash,Read,Write"
     local_base_url: str | None = None
+    local_tool_mode: str = "structured-command"
     local_allow_remote: bool = False
     local_api_key_file: Path | None = None
     local_timeout_seconds: float = 900.0
@@ -131,6 +132,7 @@ class IsolatedRunConfig:
             max_output_length_recoveries_per_iteration=self.max_output_length_recoveries_per_iteration,
             claude_tools=self.claude_tools,
             local_base_url=self.local_base_url,
+            local_tool_mode=self.local_tool_mode,
             local_allow_remote=self.local_allow_remote,
             local_timeout_seconds=self.local_timeout_seconds,
             local_max_context_tokens=self.local_max_context_tokens,
@@ -154,6 +156,7 @@ class IsolatedRunConfig:
         expected_provider_config = (
             LocalProviderConfig(
                 base_url=self.local_base_url or "", model=self.model,
+                tool_mode=self.local_tool_mode,
                 allow_remote=self.local_allow_remote,
                 timeout_seconds=self.local_timeout_seconds,
                 max_context_tokens=self.local_max_context_tokens,
@@ -175,6 +178,7 @@ class IsolatedRunConfig:
             raise ConfigurationError("isolated local-provider configuration differs from run configuration")
         if self.agent != "local" and (
                 self.local_base_url is not None or self.local_api_key_file is not None
+                or self.local_tool_mode != "structured-command"
                 or self.local_allow_remote or self.local_reasoning_api is not None
                 or self.local_thinking is not None
                 or self.local_preflight_max_output_tokens is not None or self.local_preflight_multiturn):
@@ -1347,6 +1351,7 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
                 child.append("--local-allow-remote")
             child.extend((
                 "--local-base-url", config.local_base_url or "",
+                "--local-tool-mode", config.local_tool_mode,
                 "--local-timeout", str(config.local_timeout_seconds),
                 "--local-max-context-tokens", str(config.local_max_context_tokens),
                 "--local-max-output-tokens", str(config.local_max_output_tokens),
@@ -1576,6 +1581,7 @@ for path in sys.argv[1:]:
         if config.agent == "local":
             provider_config = LocalProviderConfig(
                 base_url=config.local_base_url or "", model=config.model,
+                tool_mode=config.local_tool_mode,
                 allow_remote=config.local_allow_remote,
                 timeout_seconds=config.local_timeout_seconds,
                 max_context_tokens=config.local_max_context_tokens,

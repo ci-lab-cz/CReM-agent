@@ -9,6 +9,7 @@ from crem_agent.crem_adapter import CReMDatabase, CREM_SIZE_GUIDANCE
 from crem_agent.crem_sqlite import crem
 from crem_agent.errors import ConfigurationError
 from crem_agent.local_provider import _ACTION_SCHEMA
+from crem_agent.local_tools import action_schema
 
 
 @pytest.fixture
@@ -92,3 +93,14 @@ def test_existing_control_rejections_remain_early(database, monkeypatch):
     with pytest.raises(ConfigurationError, match="deterministic controls"):
         database.compatible_fragments(operation="grow", smiles="CCO", radius=3,
                                       replace_ids=[0], parameters={"seed": 1})
+
+
+def test_size_help_reaches_manifest_and_local_action_schema():
+    manifest = _tool_manifest()
+    assert CREM_SIZE_GUIDANCE in manifest["tools"]["query_compatible_fragments"]["notes"]
+    variants = action_schema(_ACTION_SCHEMA)["anyOf"]
+    for name in ("query_compatible_fragments", "apply_crem_operation"):
+        variant = next(v for v in variants if v["properties"].get("tool", {}).get("enum") == [name])
+        parameters = variant["properties"]["params"]["properties"]["parameters"]
+        assert parameters["description"] == CREM_SIZE_GUIDANCE
+        assert parameters["anyOf"] == [{"type": "object"}, {"type": "null"}]

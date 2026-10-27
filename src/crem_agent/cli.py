@@ -26,6 +26,11 @@ MAX_CALL_PAYLOAD_BYTES = 1024 * 1024
 
 def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key: bool) -> None:
     parser.add_argument(
+        "--local-tool-mode", choices=("structured-command", "structured-tool"),
+        default="structured-command",
+        help="local action interface; structured-tool enables experimental typed scientific tool calls",
+    )
+    parser.add_argument(
         "--local-base-url", help="loopback HTTP or explicitly enabled HTTPS endpoint ending in /v1",
     )
     parser.add_argument(
@@ -73,6 +78,7 @@ def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key:
 
 def _local_provider_kwargs(args) -> dict:
     return {
+        "local_tool_mode": args.local_tool_mode,
         "local_base_url": args.local_base_url,
         "local_allow_remote": args.local_allow_remote,
         "local_timeout_seconds": args.local_timeout,
@@ -419,6 +425,7 @@ def main(argv: list[str] | None = None) -> int:
                     reasoning_effort=effort,
                     **{
                         "timeout_seconds": local_values["local_timeout"],
+                        "tool_mode": local_values["local_tool_mode"],
                         "max_context_tokens": local_values["local_max_context_tokens"],
                         "max_output_tokens": local_values["local_max_output_tokens"],
                         "temperature": local_values["local_temperature"],
@@ -436,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
                     },
                 )
                 kwargs["agent_provider_config"] = provider_config.provenance()
+            elif local_values["local_tool_mode"] != "structured-command":
+                raise CLIError("InvalidArguments", "initialize_run --local-tool-mode requires --agent-provider local")
             elif local_values["local_thinking"] is not None:
                 raise CLIError("InvalidArguments", "initialize_run --local-thinking requires --agent-provider local")
             elif effort is not None:
@@ -503,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
                     base_url=args.local_base_url or "", model=args.model,
                     reasoning_effort=args.effort,
                     timeout_seconds=args.local_timeout,
+                    tool_mode=args.local_tool_mode,
                     max_context_tokens=args.local_max_context_tokens,
                     max_output_tokens=args.local_max_output_tokens,
                     temperature=args.local_temperature, top_p=args.local_top_p,

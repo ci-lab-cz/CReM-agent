@@ -115,8 +115,6 @@ class RunConfig:
                         or sum(preflight["failure_categories"].values())
                         != preflight["failed_requests"]):
                     raise ConfigurationError("local structured-output preflight provenance is invalid")
-            if local_config.pop("tool_mode", "structured-command") != "structured-command":
-                raise ConfigurationError("unsupported local provider tool mode")
             try:
                 LocalProviderConfig(**local_config).validate()
             except TypeError as exc:
