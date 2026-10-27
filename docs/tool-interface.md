@@ -88,7 +88,7 @@ object keyed by operation, for example:
 {"grow":{"min_atoms":3},"mutate":{"min_size":1,"max_size":5}}
 ```
 
-Only supplied parameters are fixed. In this example the agent may choose
+Scalar rules fix supplied parameters. In this example the agent may choose
 `grow.max_atoms=5` and any other unspecified supported scientific parameters.
 `grow.min_atoms` must remain 3. With `--crem-radius 3`, every query and path step
 must also use radius 3. Existing reserved deterministic controls remain unavailable.
@@ -100,6 +100,21 @@ conflicting values before compatibility queries or generation; the same policy
 applies in query workers and every multistep transformation. Effective parameters
 are retained in generated-product/path provenance. Resume restores the saved
 constraints and rejects requests to change them.
+
+Parameter rules can also be lists. A singleton such as `min_atoms: [2]` behaves
+like the fixed scalar `2`. Multiple values such as `min_atoms: [1, 2, 3]` require
+the agent to supply one concrete member in each request; omission or a value
+outside the list is rejected. The service never selects an alternative itself.
+The same rules propagate to query workers, multistep paths, and resumed runs.
+Concrete selected parameters are recorded in product/path provenance. Both
+chosen and fixed values are checked against the operation's accepted types and
+minimum/maximum bounds.
+
+For `link.dist` and `make_cycle.ring_size`, bare arrays retain their upstream
+range meaning and are converted to native tuples when calling CReM. Use the
+unambiguous rule `{"choices": [5, 6]}` to offer individual sizes instead, or
+`{"choices": [[5, 8], [9, 12]]}` to offer whole ranges. Empty choice lists,
+malformed rules, and invalid members are rejected at configuration time.
 
 Grow, link, and make_cycle use `min_atoms`/`max_atoms` for added/linker atoms;
 mutate uses `min_size`/`max_size` for the replaced fragment. These parameters do

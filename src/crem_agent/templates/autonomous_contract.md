@@ -35,8 +35,12 @@ warrants stopping. The infrastructure must not make those choices.
 
 Read `inspect_run_state.crem_constraints` before proposing chemistry. The database and
 selected set are fixed; use only `allowed_radii`. User-specified `fixed_parameters` are
-enforced for every query, operation, and multistep path: omit them to inherit their
-values or repeat them exactly; never override them. Other parameters remain your choice;
+enforced for every query, operation, and multistep path. Scalars and singleton lists
+are fixed: omit them to inherit their value or repeat it exactly; never override them.
+For a list with several allowed values, explicitly choose one concrete value per request;
+do not omit the choice or pass the whole list. `choices: [...]` is the explicit form,
+required for choices of `dist`/`ring_size`, whose bare arrays represent a single range.
+Unspecified parameters remain your choice;
 choose a compatible maximum when a fixed minimum exceeds the upstream default maximum.
 For grow/link/make_cycle, use `min_atoms`/`max_atoms` for added/linker atoms; for mutate,
 use `min_size`/`max_size` for the fragment being replaced. These do not constrain seed size.

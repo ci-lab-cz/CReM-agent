@@ -173,13 +173,30 @@ the existing `--crem-db` and `--crem-set`:
 --crem-parameters '{"grow":{"min_atoms":2,"max_atoms":4,"min_freq":5},"mutate":{"min_size":1,"max_size":5}}'
 ```
 
-The database/set, fixed radius, and supplied parameters cannot be changed by the
-agent or on resume. Omitted parameters remain agent-selectable. The service
-injects supplied values into every compatibility query, generation operation,
-and multistep path and rejects conflicting requests. `inspect_run_state` exposes
-`crem_constraints` to the agent.
+The database/set, fixed radius, and supplied parameter rules cannot be changed
+on resume. The service enforces them for every compatibility query, generation
+operation, and multistep path. `inspect_run_state.crem_constraints.fixed_parameters`
+exposes these rules to the agent. Unspecified parameters remain agent-selectable.
 
-Only explicitly supplied CReM parameters are fixed. For example:
+Scalar values and single-element lists fix a parameter. Longer lists let the
+agent explicitly choose one allowed value per request, for example:
+
+```yaml
+crem_parameters:
+  grow:
+    min_atoms: [1, 2, 3]  # Agent must choose one; values outside this list fail.
+    max_atoms: [5]        # Fixed at 5; inherited if omitted from a request.
+    min_freq: 10          # Also fixed.
+```
+
+The service never chooses from a multi-value list on the agent's behalf. Empty
+lists and invalid choices fail validation. Chosen minimum/maximum values must
+remain compatible, and product/path provenance records concrete selected values.
+For native range parameters `link.dist` and `make_cycle.ring_size`, a bare array
+such as `[5, 8]` retains its range meaning. Use `ring_size: {choices: [5, 6]}` to
+offer discrete alternatives; this explicit form also works for scalar parameters.
+
+For a single fixed value, for example:
 
 ```bash
 --crem-radius 3 --crem-parameters '{"grow":{"min_atoms":3}}'

@@ -93,7 +93,7 @@ def _add_crem_constraints(parser) -> None:
     parser.add_argument("--crem-radius", type=int, choices=range(1, 6),
                         help="fix the CReM radius for this run (default: agent chooses 3..5)")
     parser.add_argument("--crem-parameters", type=parse_json_object, default={}, metavar="JSON",
-                        help='fixed parameters per operation, e.g. {"grow":{"min_atoms":2,"max_atoms":4}}')
+                        help='run constraints per operation; scalars fix values, lists allow choices, e.g. {"grow":{"min_atoms":[1,2]}}')
 
 
 def build_parser() -> argparse.ArgumentParser:
