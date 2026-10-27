@@ -13,6 +13,7 @@ from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
                           parse_json_object, translate_database_error,
                           translate_filesystem_error)
 from .config import RunConfig
+from .cli_config import parse_run_args
 from .errors import AgentToolError
 from .isolated import IsolatedRunConfig, run_isolated
 from .rpc import DEFAULT_SOCKET, call as rpc_call
@@ -99,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = StructuredArgumentParser(description="Deterministic CReM agent tool layer")
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("initialize_run")
+    init.add_argument("--config", type=Path, help="YAML run settings; explicit CLI options take precedence")
     init.add_argument("--output", type=Path, required=True)
     init.add_argument("--crem-db", type=Path, required=True)
     init.add_argument("--crem-set", default="chembl33_sa25_noalerts")
@@ -171,6 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="initialize/resume and run an autonomous agent in an automatic Bubblewrap sandbox",
     )
     isolated.add_argument("--run", dest="run_id", required=True)
+    isolated.add_argument("--config", type=Path, help="YAML run settings; explicit CLI options take precedence")
     isolated.add_argument(
         "--workspace-root", "--workspace", dest="workspace_root", type=Path, required=True,
         help="user-provided directory under which crem-agent creates disposable isolated state",
@@ -316,10 +319,11 @@ def _run_isolated(config: IsolatedRunConfig):
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        args = build_parser().parse_args(argv)
+        args = parse_run_args(build_parser(), argv)
         if args.command == "initialize_run":
             kwargs = vars(args).copy()
             kwargs.pop("command")
+            kwargs.pop("config")
             input_seeds = kwargs.pop("input_seeds")
             output = kwargs.pop("output")
             backend = kwargs.pop("backend")
