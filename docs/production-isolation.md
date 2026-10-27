@@ -72,6 +72,20 @@ sudo -u crem-agent-svc /opt/crem-agent-service/bin/crem-agent-server initialize 
   --runs-root /var/lib/crem-agent/runs --run abc123 --manifest /srv/run-staging/run.json
 ```
 
+The shared CReM fragment database is opened with SQLite `mode=ro&immutable=1`
+and `uri=True` for metadata, fragment queries, and all four transformations.
+URI filenames are escaped using `Path.as_uri()`. Pinned CReM checks ordinary
+filesystem paths and opens additional connections internally, so the adapter
+loads its installed implementation in a private namespace with an immutable
+SQLite connector; the external package and process-wide SQLite are untouched.
+Startup validates the header and rejects nonempty WAL/journal files, unsafe
+sidecar types, and orphan SHM files. A zero-byte WAL with SHM is accepted because
+it contains no pending transactions. Validation never deletes or repairs sidecars.
+An administrator must freeze the complete canonical database before readers
+start and leave it unchanged while jobs use it. This promise is essential:
+immutable SQLite readers bypass locking and change detection. Existing cheap
+identity checks remain in place; no per-query stat or full-file hash is added.
+
 The initializer rejects symlink/non-regular canonical inputs. The CReM DB must
 be root/administrator-owned with no filesystem write bits (for example,
 root:`crem-agent-svc` mode `0440`); this is checked using the production

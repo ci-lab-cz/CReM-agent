@@ -8,12 +8,11 @@ import sqlite3
 import time
 from pathlib import Path
 
-from crem import crem
-from crem.db import get_db_info
 from rdkit import Chem
 
 from .chemistry import canonical_smiles, mol_from_smiles, properties
 from .errors import AgentToolError, ChemistryError, ConfigurationError, QueryTooBroadError
+from .crem_sqlite import crem, connect_immutable, get_db_info, validate_sealed_database
 
 OPERATIONS = ("mutate", "grow", "link", "make_cycle")
 LOGGER = logging.getLogger(__name__)
@@ -118,7 +117,13 @@ class CReMDatabase:
             raise ConfigurationError("compatible query timeout must be positive")
         if self.compatible_query_memory_mb < 1024:
             raise ConfigurationError("compatible query memory limit must be at least 1024 MiB")
-        self.info = get_db_info(self.path)
+        validate_sealed_database(self.path)
+        try:
+            self.info = get_db_info(self.path)
+        except (sqlite3.Error, ValueError) as exc:
+            raise ConfigurationError(
+                f"CReM fragment DB immutable_read_only metadata read failed: {exc}"
+            ) from exc
         self.validate()
 
     def validate(self) -> None:
@@ -132,7 +137,7 @@ class CReMDatabase:
                 raise ConfigurationError(f"fragment set {self.fragment_set!r} is unavailable in {table}")
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True, timeout=90)
+        conn = connect_immutable(self.path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         return conn
