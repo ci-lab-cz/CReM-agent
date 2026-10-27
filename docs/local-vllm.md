@@ -104,6 +104,13 @@ and remediation in the vLLM deployment.
 Empty final content and output-length exhaustion fail closed; reasoning text is never
 used as a fallback action.
 
+Every response marked `finish_reason=length` is classified before action parsing,
+including a complete-looking JSON action. Safe failure telemetry is archived and the
+existing checkpoint/session recovery applies, with at most two recoveries per iteration
+by default. Other provider failures retain their existing policy. Local usage summaries
+include available failed-request counters, deduplicate request identities, and expose
+missing counters through `missing_usage_fields`; missing values are not estimated.
+
 GPT-OSS support in vLLM can also fail intermittently while parsing Harmony structured
 output. That is a deployment defect, not prompt-rendering feedback. Upgrade or change
 the operator-managed vLLM version or GPT-OSS serving configuration if it occurs;

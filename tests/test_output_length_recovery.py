@@ -53,7 +53,11 @@ def _runner(tmp_path, service, provider):
     "completion_tokens_details": {"reasoning_tokens": 400}, "total_tokens": 579,
     "cache_read_input_tokens": 12, "cache_creation_input_tokens": 34,
 }])
-@pytest.mark.parametrize("content", [None, '{"action":"command","command":"crem-agent'])
+@pytest.mark.parametrize("content", [
+    None, '{"action":"command","command":"crem-agent', '{"action":"command"}',
+    json.dumps({"action": "command", "command": "printf must-not-execute",
+                "message": "valid-looking truncated turn", "timeout_seconds": 30}),
+])
 def test_length_telemetry_survives_archival(tmp_path, run_db, repo, usage, content):
     service, iteration = _setup(run_db, repo)
     runner = _runner(tmp_path, service, _provider(_length_response(usage, content)))

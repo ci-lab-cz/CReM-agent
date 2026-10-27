@@ -194,64 +194,152 @@ def _summarize_codex_events(events: list[object]) -> dict | None:
 
 def _summarize_local_events(events: list[object]) -> dict | None:
     observed_sessions: set[str] = set()
-    requests: dict[tuple[str, str], set[tuple[int, int, int]]] = {}
-    failed_requests: set[tuple[str, str]] = set()
+    fields = (*USAGE_FIELDS, "total_tokens")
+    requests: dict[tuple, dict[str, set[int]]] = {}
+    sources: dict[tuple, set[str]] = {}
+    failed_requests: set[tuple] = set()
+    # A partial archive may lack the response ID. Resolve its runner identity
+    # only when that identity identifies exactly one reported request.
+    request_aliases: dict[tuple, set[str]] = {}
+    for stored in events:
+        if not isinstance(stored, dict):
+            continue
+        event = stored.get("event", stored)
+        if not isinstance(event, dict) or event.get("type") not in {
+            "local.request.completed", "local.request.failed",
+        }:
+            continue
+        details = event.get("details")
+        telemetry = details.get("telemetry") if isinstance(details, dict) else None
+        telemetry = telemetry if isinstance(telemetry, dict) else {}
+        session = stored.get("provider_session_id")
+        if not isinstance(session, str) or not session:
+            session = telemetry.get("provider_session_id")
+        session = session if isinstance(session, str) and session else "__unscoped"
+        request = (telemetry if event.get("type") == "local.request.failed" else event).get("request_id")
+        invocation, turn = stored.get("provider_invocation_id"), stored.get("provider_turn_index")
+        if (isinstance(request, str) and request and isinstance(invocation, str)
+                and invocation and isinstance(turn, int) and not isinstance(turn, bool)
+                and turn > 0):
+            request_aliases.setdefault((session, invocation, turn), set()).add(request)
     for index, stored in enumerate(events):
         event = stored.get("event", stored) if isinstance(stored, dict) else None
         if not isinstance(event, dict):
             continue
+        details = event.get("details")
+        telemetry = details.get("telemetry") if isinstance(details, dict) else None
+        telemetry = telemetry if isinstance(telemetry, dict) else {}
         session_id = stored.get("provider_session_id") if isinstance(stored, dict) else None
+        if not isinstance(session_id, str) or not session_id:
+            session_id = telemetry.get("provider_session_id")
         if not isinstance(session_id, str) or not session_id:
             session_id = "__unscoped"
         event_type = event.get("type")
         if event_type not in {"local.request.completed", "local.request.failed"}:
             continue
         observed_sessions.add(session_id)
-        if event_type == "local.request.failed":
-            event_key = stored.get("provider_event_key") if isinstance(stored, dict) else None
-            failed_requests.add((
-                session_id,
-                event_key if isinstance(event_key, str) and event_key else f"__event_{index}",
-            ))
-            continue
-        request_id = event.get("request_id")
-        if not isinstance(request_id, str) or not request_id:
-            request_id = f"__event_{index}"
-        usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+        failed = event_type == "local.request.failed"
+        request_id = telemetry.get("request_id") if failed else event.get("request_id")
+        if isinstance(request_id, str) and request_id:
+            identity = (session_id, "request", request_id)
+        else:
+            invocation = stored.get("provider_invocation_id")
+            turn = stored.get("provider_turn_index")
+            event_key = stored.get("provider_event_key")
+            if (isinstance(invocation, str) and invocation and isinstance(turn, int)
+                    and not isinstance(turn, bool) and turn > 0):
+                aliases = request_aliases.get((session_id, invocation, turn), set())
+                identity = (
+                    (session_id, "request", next(iter(aliases))) if len(aliases) == 1
+                    else (session_id, "turn", invocation, turn)
+                )
+            elif isinstance(event_key, str) and event_key:
+                identity = (session_id, "event", event_key)
+            else:
+                # No stable identity: do not collapse unrelated legacy requests.
+                identity = (session_id, "legacy", index)
+        if failed:
+            failed_requests.add(identity)
+        usage = telemetry if failed else event.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        names = (
+            ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+             "output_tokens", "reasoning_tokens", "total_tokens") if failed else
+            ("prompt_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+             "completion_tokens", "reasoning_output_tokens", "total_tokens")
+        )
+        counters = requests.setdefault(identity, {field: set() for field in fields})
+        for field, name in zip(fields, names, strict=True):
+            value = usage.get(name)
+            # Completed local events use zero as a placeholder for unreported
+            # reasoning. It must not conflict with later reported telemetry.
+            if (not failed and field == "reasoning_output_tokens"
+                    and usage.get("reasoning_output_tokens_source") == "unreported"
+                    and value == 0):
+                continue
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                counters[field].add(value)
         reasoning_source = usage.get("reasoning_output_tokens_source")
+        if failed:
+            value = usage.get("reasoning_tokens")
+            reasoning_source = (
+                "reported" if usage_value(value) > 0 else "reported_zero"
+                if isinstance(value, int) and not isinstance(value, bool) and value == 0
+                else "unreported"
+            )
         if reasoning_source not in {"reported", "reported_zero", "unreported"}:
             reasoning_source = "unreported"
-        requests.setdefault((session_id, request_id), set()).add((
-            usage_value(usage.get("prompt_tokens")),
-            usage_value(usage.get("completion_tokens")),
-            usage_value(usage.get("reasoning_output_tokens")),
-            reasoning_source,
-        ))
-    if not requests and not failed_requests:
+        sources.setdefault(identity, set()).add(reasoning_source)
+    if not requests:
         return None
-    conflicting = {identity for identity, values in requests.items() if len(values) > 1}
-    valid = {
-        identity: next(iter(values))
-        for identity, values in requests.items() if identity not in conflicting
+    conflicting = {
+        identity for identity, counters in requests.items()
+        if any(len(values) > 1 for values in counters.values())
     }
-    status = "INCONSISTENT" if conflicting else "INCOMPLETE" if failed_requests else "COMPLETE"
-    reasoning_sources = {value[3] for value in valid.values()}
+    valid = {
+        identity: {field: next(iter(values)) if values else None
+                   for field, values in counters.items()}
+        for identity, counters in requests.items() if identity not in conflicting
+    }
+    # Input/output are required for all requests. Failed telemetry also promises
+    # nullable reasoning/total counters: keep their absence explicitly incomplete.
+    # Optional cache counters do not determine terminal completeness.
+    missing = {
+        identity for identity, values in valid.items()
+        if any(values[field] is None for field in (
+            ("input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
+            if identity in failed_requests else ("input_tokens", "output_tokens")
+        ))
+    }
+    totals = {
+        field: sum(values[field] or 0 for values in valid.values()) for field in USAGE_FIELDS
+    }
+    missing_fields = {
+        field: sum(values[field] is None for values in valid.values()) for field in fields
+    }
+    status = "INCONSISTENT" if conflicting else "INCOMPLETE" if missing else "COMPLETE"
+    reasoning_sources = {
+        ("reported_zero" if values["reasoning_output_tokens"] == 0 else "reported")
+        if sources[identity] - {"unreported"} and values["reasoning_output_tokens"] is not None
+        else "unreported"
+        for identity, values in valid.items()
+    }
     reasoning_source = (
         next(iter(reasoning_sources)) if len(reasoning_sources) == 1
         else "mixed" if reasoning_sources else "unreported"
     )
     return {
         "provider": "local", "status": status, "complete": status == "COMPLETE",
-        "sessions_count": len(observed_sessions), "records": len(valid),
+        "sessions_count": len(observed_sessions),
+        "records": sum(any(value is not None for value in values.values())
+                       for values in valid.values()),
         "conflicting_terminal_sessions": 0,
         "missing_terminal_sessions": 0,
         "conflicting_terminal_turns": len(conflicting),
-        "missing_terminal_turns": len(failed_requests),
-        "turns_count": len(requests) + len(failed_requests),
-        "input_tokens": sum(value[0] for value in valid.values()),
-        "cache_write_tokens": 0, "cache_read_tokens": 0,
-        "output_tokens": sum(value[1] for value in valid.values()),
-        "reasoning_output_tokens": sum(value[2] for value in valid.values()),
+        "missing_terminal_turns": len(missing),
+        "turns_count": len(requests),
+        **totals,
+        "missing_usage_fields": missing_fields,
         "reasoning_output_tokens_source": reasoning_source,
     }
 

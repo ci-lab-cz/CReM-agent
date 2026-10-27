@@ -336,17 +336,15 @@ class LocalHTTPProvider:
                 }},
             )
 
+        if choices[0].get("finish_reason") == "length":
+            raise length_error()
         if not isinstance(content, str) or not content.strip():
-            if choices[0].get("finish_reason") == "length":
-                raise length_error()
             raise LocalProviderError(
                 "local chat response has no final text content", category="MALFORMED_RESPONSE"
             )
         try:
             action = json.loads(content)
         except json.JSONDecodeError as exc:
-            if choices[0].get("finish_reason") == "length":
-                raise length_error() from exc
             raise LocalProviderError("local model did not return a JSON action", category="MALFORMED_RESPONSE") from exc
         self._validate_action(action)
         usage = response.get("usage")
