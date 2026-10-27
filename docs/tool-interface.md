@@ -69,6 +69,16 @@ retained.
 
 ## Run-owned CReM constraints
 
+Run settings can be supplied as `crem-agent isolated-run --config run.yml` or
+`crem-agent initialize_run --config init.yml`. The YAML mapping uses each command's
+CLI option names with underscores. `crem_parameters` is a mapping keyed by operation,
+not an embedded JSON string. Explicit CLI values replace the corresponding YAML
+value, including entire parameter mappings or input lists. Relative paths in YAML
+resolve against that file's directory. Unknown keys, duplicate aliases, malformed
+YAML, and invalid value types are rejected before initialization. See
+[the example settings](../example/run_settings.yml) and
+[README configuration rules](../README.md#yaml-run-settings).
+
 At initialization, `--crem-db` and `--crem-set` select the database and set for
 the whole run. `--crem-radius N` optionally fixes one radius (1–5); without it,
 the agent chooses within the default range 3–5. `--crem-parameters` accepts a JSON

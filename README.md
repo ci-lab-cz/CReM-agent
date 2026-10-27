@@ -131,6 +131,36 @@ replacement, permission changes, protocol changes, and deterministic-code modifi
 > Same-user direct-library/`--local-dev` mode does not enforce the experimental trust
 > boundary and must not be used for production autonomous-agent runs.
 
+## YAML run settings
+
+`isolated-run` and `initialize_run` accept `--config FILE.yml`. Start from
+[example/run_settings.yml](example/run_settings.yml), adjust paths, and run:
+
+```bash
+crem-agent isolated-run --config /path/to/test/run_settings.yml
+# Override one setting for this invocation:
+crem-agent isolated-run --config /path/to/test/run_settings.yml --ncpu 20
+```
+
+The example includes commented CReM parameters for `grow`, `mutate`, `link`, and
+`make_cycle`. Remove entries you want the agent to choose freely.
+
+YAML keys follow CLI option names with underscores, such as `workspace_root`,
+`crem_radius`, and `max_successful_dockings`. `crem_parameters` is a nested mapping;
+repeatable `input` entries are a list of `LOGICAL_NAME=PATH` strings. Boolean flags
+use `true` or `false` (`true` supplies the flag; `false` leaves the normal default).
+Relative file/directory paths, including input and SIF paths, resolve against the
+YAML file's directory; paths supplied explicitly on the CLI retain normal CLI
+semantics. Environment-variable interpolation is not performed.
+
+Explicit CLI options override YAML, which overrides normal defaults. Lists and
+parameter maps are replaced as a whole rather than merged. Run constraints remain
+immutable: an override changing persisted constraints is rejected on resume.
+Unknown/duplicate keys, invalid types, and unsupported values fail before
+initialization. Loading YAML requires the existing PyYAML dependency from the
+docking extra. For `initialize_run`, use its own CLI settings such as `output`
+and `agent_model`; `run`, `workspace_root`, and `model` belong to `isolated-run`.
+
 ## Fixed CReM constraints
 
 `initialize_run` and `isolated-run` accept these optional run constraints alongside
