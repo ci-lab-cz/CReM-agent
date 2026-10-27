@@ -32,8 +32,9 @@ from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
 from .rpc import DEFAULT_SOCKET, call as rpc_call
 from .service import AgentService
 from .crem_adapter import CREM_SIZE_GUIDANCE
-from .tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, TOOL_PARAM_SCHEMAS,
-                       dispatch_tool)
+from .tool_api import (ALLOWED_TOOLS, ALIAS_TOOLS as _ALIAS_TOOLS, RUNNER_MANAGED_TOOLS, TOOL_PARAM_SCHEMAS, TOOL_PARAM_TYPES,
+                       PATH_STEP_REQUIRED_TYPES, PATH_STEP_OPTIONAL_TYPES,
+                       dispatch_tool, validate_tool_params)
 from .util import canonical_json, sanitize_provider_event, utcnow
 
 
@@ -278,7 +279,8 @@ _TOOL_NOTES = {
         "of its preceding step, so choose atom IDs and compatible rows for that intermediate rather than for the "
         "original parent; persisted link steps must use second_source_id for an authoritative molecule listed in "
         "source_mol_ids, not second_smiles, and both molecules' attachment sites are inspected and chosen "
-        "independently on their exact SMILES; returns a server token for one automatically stereo-assigned candidate"
+        "independently on their exact SMILES; returns a server token for one automatically stereo-assigned candidate; "
+        "exact fields are in this tool's step_fields; phases.GENERATION shows enumeration -> token -> submission -> docking"
     ),
     "record_hypothesis": "references is a JSON value/list describing evidence; returns hypothesis_id",
     "record_rejection": (
@@ -360,7 +362,9 @@ _TOOL_NOTES = {
         "calculates and records a ProLIF fingerprint once, reusing an existing analysis only when its pose, raw "
         "mapping data, receptor contents, interaction selection, and analysis runtime match; returns compact exact "
         "interaction-type and residue counts rather than raw occurrences; in isolated mode the service automatically "
-        "uses the immutable archived protein_h.pdb when supplied, so do not pass receptor"
+        "uses the immutable archived protein_h.pdb when supplied, so do not pass receptor; "
+        "iteration optionally links an existing optimization iteration: before iteration 1, "
+        "omit iteration or use null for seed analysis; do not invent an iteration ID"
     ),
     "get_interaction_details": (
         "retrieves stable bounded pages from a stored ProLIF analysis without recalculation; residues view groups "
@@ -542,18 +546,23 @@ def _child_environment(analysis_prefix: Path) -> dict[str, str]:
     return environment
 
 
-#: Still accepted by the service, but deliberately not advertised: it dispatches to
-#: finish_iteration, and offering two names for one action invites a second finalizing
-#: call per iteration, which the completed-iteration guard then rejects.
-_ALIAS_TOOLS = frozenset({"record_agent_state"})
-
-
 def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False) -> dict:
     tools = {}
     for name in sorted(ALLOWED_TOOLS - RUNNER_MANAGED_TOOLS - _ALIAS_TOOLS):
         required, optional = TOOL_PARAM_SCHEMAS[name]
         tools[name] = {"required": sorted(required), "optional": sorted(optional),
                        "notes": _TOOL_NOTES.get(name, "read-only inspection or direct typed operation")}
+    tools["apply_multistep_path"]["step_fields"] = {
+        "required": dict(PATH_STEP_REQUIRED_TYPES), "optional": dict(PATH_STEP_OPTIONAL_TYPES),
+        "guidance": (
+            "Each step acts on its parent's current exact SMILES; do not put smiles inside a step. "
+            "Copy the compatible row, sites, radius and parameters from the query/enumeration. "
+            "product_index is zero-based within the enumerated page, not a global index; match "
+            "product_offset to apply_crem_operation.offset and retain the page's max_products. "
+            "Choose an explicit product_index when multiple products, truncation or a nonzero offset exists. "
+            "Persisted link steps require second_source_id in root source_mol_ids, not second_smiles."
+        ),
+    }
     # import_artifact and export_readonly_snapshot are RPC-boundary operations owned by
     # the service process. Same-user --local-dev calls dispatch straight into the library
     # and cannot reach them, so advertising them there would offer unusable tools.
@@ -568,7 +577,73 @@ def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False
                 "required": [], "optional": [],
                 "notes": "exports a disposable non-authoritative SQLite snapshot for unrestricted analysis",
             }
-    return {"protocol": "crem-agent typed RPC", "tools": tools}
+    seeding_tools = ("query_seed_fragments", "select_crem_seeds", "dock_seeds")
+    examples = (
+        {"limit": 10},
+        {"selections": [{"fragment_id": 1, "membership_row_id": 2,
+                         "rationale": "State the target-binding/elaboration hypothesis"}]},
+        {},
+    )
+    generation_examples = (
+        ("apply_crem_operation", {
+            "operation": "grow", "smiles": "<exact_parent_smiles>", "radius": 3,
+            "replace_ids": [0], "fragment_row_id": 1, "parameters": {},
+            "max_products": 5, "offset": 0, "iteration": 1, "event_key": "example-enumerate",
+        }),
+        ("apply_multistep_path", {
+            "primary_parent_id": "<parent_mol_id>", "iteration": 1, "event_key": "example-token",
+            "steps": [{"operation": "grow", "radius": 3, "replace_ids": [0],
+                       "fragment_row_id": 1, "parameters": {}, "max_products": 5,
+                       "product_offset": 0, "product_index": 0}],
+        }),
+        ("submit_for_docking", {
+            "iteration": 1, "hypothesis_id": 1, "candidate_token": "<returned_READY_candidate_token>",
+            "rationale": "<distinct experimental role>", "expected_effect": "<hypothesis prediction>",
+            "event_key": "example-submit",
+        }),
+        ("dock_pending", {"iteration": 1}),
+    )
+    return {
+        "protocol": "crem-agent typed RPC", "tools": tools,
+        "phases": {"SEEDING": {
+            "prerequisite": "inspect_run_state: latest_iteration is null",
+            "guidance": (
+                "Query only when missing_seeds > 0. Selection examples are syntax only: "
+                "replace IDs with returned fragment_id/membership_row_id and supply exactly "
+                "missing_seeds entries with your own scientific rationales. If seeds are already "
+                "selected, skip selection; dock_seeds resumes pending seed docking. Finish seed "
+                "docking before start_iteration. Molecules and scientific choices are yours."
+            ),
+            "calls": [{
+                "tool": name, "required": tools[name]["required"],
+                "optional": [field for field in tools[name]["optional"]
+                             if field not in {"fake", "failures"}],
+                "types": {field: kind for field, kind in TOOL_PARAM_TYPES[name].items()
+                          if field not in {"fake", "failures"}}, "example_params": example,
+                **({"selection_fields": {
+                    "required": {"fragment_id": "integer", "membership_row_id": "integer",
+                                 "rationale": "non-empty string"},
+                    "optional": {"metrics": "object"},
+                }} if name == "select_crem_seeds" else {}),
+            } for name, example in zip(seeding_tools, examples)],
+        }, "GENERATION": {
+            "prerequisite": "Seeds docked; existing open iteration and an appropriate recorded hypothesis; compatible fragment query already returned rows.",
+            "guidance": (
+                "Syntax example only: replace every parent, SMILES, atom, row, iteration, hypothesis, "
+                "token and event key with authoritative values and your own scientific choices. Copy "
+                "the actual operation/radius/sites/parameters; grow and index 0 illustrate syntax, not "
+                "a search or selection policy. Enumerating products does not create a token: choose "
+                "a returned page-local product_index, then apply_multistep_path issues the proof. "
+                "Submit only a READY token whose eligible_for_docking is true. Repeat for the justified "
+                "intended batch before dock_pending; max_dock_batch is a ceiling, not a quota. Reuse "
+                "existing tokens and committed work. Event keys are reused only for identical retries."
+            ),
+            "calls": [{"tool": name, "required": tools[name]["required"],
+                       "optional": [field for field in tools[name]["optional"] if field not in {"fake", "failures"}],
+                       "types": {field: kind for field, kind in TOOL_PARAM_TYPES[name].items() if field not in {"fake", "failures"}},
+                       "example_params": example} for name, example in generation_examples],
+        }},
+    }
 
 
 def _sanitize_event(value):

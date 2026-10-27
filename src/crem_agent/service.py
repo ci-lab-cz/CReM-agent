@@ -2443,12 +2443,19 @@ class AgentService:
                 "a fresh provider session must be registered before starting the next iteration"
             )
         if self._seed_count() != self.metadata["n_seeds"]:
-            raise StateError("all 10 seeds must be selected once before optimization iterations")
+            raise StateError(
+                f"all {self.metadata['n_seeds']} seeds must be selected once before optimization "
+                "iterations; inspect_run_state for missing_seeds, then use select_crem_seeds "
+                "with returned query_seed_fragments IDs"
+            )
         with connect(self.db_path, readonly=True) as conn:
             pending = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='PENDING'").fetchone()[0]
             successful = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
         if pending:
-            raise StateError("seed docking must finish before optimization iteration 1")
+            raise StateError(
+                "seed docking must finish before optimization iteration 1; call dock_seeds "
+                "to resume pending seed docking, then inspect_run_state"
+            )
         if not successful:
             raise StateError("at least one seed must dock successfully before optimization")
         return self.repo.start_iteration(observation)
@@ -3017,7 +3024,11 @@ class AgentService:
                 if conn.execute(
                     "SELECT 1 FROM agent_iterations WHERE iteration_id=?", (iteration,)
                 ).fetchone() is None:
-                    raise StateError(f"unknown iteration: {iteration}")
+                    raise StateError(
+                        f"unknown iteration: {iteration}; iteration must refer to an existing "
+                        "optimization iteration. For seed analysis before iteration 1, omit "
+                        "iteration or use null; otherwise inspect_run_state for the existing ID"
+                    )
         molecule = self.repo.molecule(mol_id)["molecule"]
         logical_receptor = receptor_logical_name or "configured_receptor"
         try:

@@ -135,7 +135,11 @@ def _file_payload(path_text: str) -> str:
     try:
         descriptor = os.open(path, flags)
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise CLIError("InvalidArguments", "JSON payload path must be a regular file")
+            raise CLIError(
+                "InvalidArguments",
+                "JSON payload path must be a regular file; use --json-file - to read stdin, "
+                "or write a regular JSON file first",
+            )
         with os.fdopen(descriptor, "rb") as stream:
             descriptor = None  # fdopen now owns the descriptor.
             content = stream.read(MAX_CALL_PAYLOAD_BYTES + 1)

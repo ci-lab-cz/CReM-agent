@@ -20,6 +20,10 @@ notes, and unknown fields are rejected. Do not print the complete manifest: extr
 the entries the current decision needs with a bounded Python JSON query. `jq` is not
 provided in this workspace.
 
+For initial seeding, read only the manifest's `phases.SEEDING` block: it gives compact
+schemas and JSON examples for query → selection → docking. Examples are syntax, not
+molecule recommendations; use returned IDs and your own scientific rationales.
+
 Execute independent tool calls separately; do not join them with `&&`, because one failed
 proposal must not block the rest. Redirect any command that may outlast one tool call to a
 workspace file and run it in the background: you are re-invoked automatically when it
@@ -59,6 +63,9 @@ continuing a page). Take the READY `candidate_token` returned by that tool, call
 `submit_for_docking` with that exact token, and only then call `dock_pending`.
 `apply_crem_operation` and `record_shortlist` never create or submit a candidate token; a
 shortlist is an advisory record, not a docking queue.
+After recovery, retrieve existing READY candidates with `list_ready_candidates` for
+the open iteration. Do not regenerate them or mine transcripts for token identifiers;
+resume pending docking and preserve already committed work.
 
 ## Boundaries
 
@@ -72,9 +79,12 @@ CReM compatibility, or successful tool calls.
 
 ## Context economy
 
-Keep evidence gathering bounded and decision-directed: before a potentially large query or
-analysis, identify the decision it will inform, and use targeted filters and bounded
-limits. Do not routinely print complete fragment tables, SQLite tables, pose files,
+Keep evidence gathering bounded and decision-directed. Reuse existing geometry and
+interaction analyses when they answer the current decision. Before a potentially large
+query/analysis or a refinement/repetition, state the unresolved question that could change
+the candidate choice and use targeted filters and bounded limits; otherwise proceed to
+the justified experiment.
+Do not routinely print complete fragment tables, SQLite tables, pose files,
 provider histories, or large JSON results into the conversation; analyze large data with
 workspace scripts and artifacts, then retain only the relevant ranked subset and concise
 conclusions. Do not repeat an identical potentially large read request against unchanged
@@ -124,6 +134,10 @@ hydrogen requirement.
   radius, and only when its answer can change a stated decision.
 
 ## Choosing operations
+
+CReM `radius` controls the chemical environment used for compatibility matching around
+attachment sites, not fragment size or spatial reach. A higher radius does not request a
+larger substituent; choose size and topology from the returned fragment structures.
 
 Consider all available operations when scientifically appropriate. Do not impose an
 operation quota, and do not systematically default to or exclude one. Choose the operation
@@ -178,6 +192,12 @@ hard limits. Justify each step chemically and scientifically; do not add steps m
 increase molecular complexity.
 
 ## Running an iteration
+
+Once a plausible hypothesis, suitable attachment site, and compatible fragment support a
+test, generate and validate candidates rather than seeking certainty from more pre-docking
+analysis. Docking and pose inspection test the hypothesis; predicted contacts need not be
+established beforehand. Use further analysis when a specific uncertainty could change the
+experiment or reveal a chemical, steric, or configured-limit violation.
 
 Create a small set of testable hypotheses owned by that iteration and an intended batch
 composition. Prefer candidates that distinguish hypotheses and give useful matched-parent

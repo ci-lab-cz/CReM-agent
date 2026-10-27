@@ -113,7 +113,8 @@ def test_cli_rejects_non_regular_json_file(tmp_path, capsys):
     assert _envelope(capsys) == {
         "ok": False,
         "error": "InvalidArguments",
-        "message": "JSON payload path must be a regular file",
+        "message": "JSON payload path must be a regular file; use --json-file - to read stdin, "
+                   "or write a regular JSON file first",
     }
 
 

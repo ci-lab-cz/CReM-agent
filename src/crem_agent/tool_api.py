@@ -33,6 +33,10 @@ RUNNER_MANAGED_TOOLS = frozenset({
     "register_provider_session", "archive_provider_event", "get_provider_usage",
     "get_local_session_replay", "retire_provider_session",
 })
+ALIAS_TOOLS = frozenset({"record_agent_state"})
+SEED_SELECTION_REQUIRED_TYPES = {
+    "fragment_id": "integer", "membership_row_id": "integer", "rationale": "string",
+}
 
 
 def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], frozenset[str]]:
@@ -196,15 +200,18 @@ def _matches_param_type(value: object, expected: str) -> bool:
     raise AssertionError(f"unknown typed RPC schema: {expected}")
 
 
+PATH_STEP_REQUIRED_TYPES = {"operation": "string", "radius": "integer", "fragment_row_id": "integer"}
+PATH_STEP_OPTIONAL_TYPES = {
+    "second_smiles": "string_or_null", "second_source_id": "string_or_null",
+    "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null",
+    "protected_ids": "integer_array_or_null", "protected_ids_2": "integer_array_or_null",
+    "parameters": "object_or_null", "max_products": "integer",
+    "product_offset": "integer", "product_index": "integer",
+}
+
+
 def _validate_path_steps(steps: list[dict]) -> None:
-    required = {"operation": "string", "radius": "integer", "fragment_row_id": "integer"}
-    optional = {
-        "second_smiles": "string_or_null", "second_source_id": "string_or_null",
-        "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null",
-        "protected_ids": "integer_array_or_null", "protected_ids_2": "integer_array_or_null",
-        "parameters": "object_or_null", "max_products": "integer",
-        "product_offset": "integer", "product_index": "integer",
-    }
+    required, optional = PATH_STEP_REQUIRED_TYPES, PATH_STEP_OPTIONAL_TYPES
     for index, step in enumerate(steps, 1):
         missing = set(required) - step.keys()
         unknown = step.keys() - set(required) - set(optional)
@@ -246,9 +253,15 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
     missing = required - params.keys()
     unknown = params.keys() - required - optional
     if missing:
-        raise ConfigurationError(f"missing required parameters for {tool}: {sorted(missing)}")
+        raise ConfigurationError(
+            f"missing required parameters for {tool}: {sorted(missing)}; "
+            f"expected required: {sorted(required)}; optional: {sorted(optional)}"
+        )
     if unknown:
-        raise ConfigurationError(f"unknown parameters for {tool}: {sorted(unknown)}")
+        raise ConfigurationError(
+            f"unknown parameters for {tool}: {sorted(unknown)}; "
+            f"expected required: {sorted(required)}; optional: {sorted(optional)}"
+        )
     if tool in {"filter_candidates", "deduplicate_candidates"} and not isinstance(params["smiles"], list):
         raise InvalidArgumentsError(f"{tool}.smiles must be a list of SMILES strings")
     if tool in {"filter_candidates", "deduplicate_candidates"} and any(
@@ -268,26 +281,20 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         for selection in selections:
             if not isinstance(selection, dict):
                 raise ConfigurationError("each seed selection must be an object")
-            fragment_id = selection.get("fragment_id")
-            membership_row_id = selection.get("membership_row_id")
             rationale = selection.get("rationale")
-            if (
-                isinstance(fragment_id, bool) or not isinstance(fragment_id, int)
-                or isinstance(membership_row_id, bool) or not isinstance(membership_row_id, int)
-                or not isinstance(rationale, str) or not rationale.strip()
-            ):
+            if (any(not _matches_param_type(selection.get(name), kind)
+                    for name, kind in SEED_SELECTION_REQUIRED_TYPES.items())
+                    or not rationale.strip()):
                 raise ConfigurationError(
                     "each seed selection requires integer fragment_id, integer membership_row_id, "
                     "and a non-empty string rationale"
                 )
-    if tool == "apply_multistep_path" and any(
-        isinstance(step, dict) and "stereoisomer_smiles" in step for step in params["steps"]
-    ):
-        raise ConfigurationError("path stereochemistry is assigned automatically")
     for name, expected in TOOL_PARAM_TYPES.get(tool, {}).items():
         if name in params and not _matches_param_type(params[name], expected):
             raise ConfigurationError(f"{tool}.{name} must be {expected.replace('_', ' ')}")
     if tool == "apply_multistep_path":
+        if any("stereoisomer_smiles" in step for step in params["steps"]):
+            raise ConfigurationError("path stereochemistry is assigned automatically")
         _validate_path_steps(params["steps"])
     if tool == "record_rejection":
         validate_rejection_reason(params["reason"])

@@ -23,6 +23,10 @@ programming defects are not converted by the CLI and remain visible during devel
 
 The generated `tool-manifest.json` in the agent workspace carries each tool's exact
 required and optional fields plus operational notes. Unknown fields are rejected.
+Its `phases.SEEDING` block gives compact schemas and example JSON payloads for seed
+query, selection, and docking; example IDs must be replaced with returned query IDs.
+Missing/unknown parameter errors report the required and optional fields without
+repairing or executing the rejected action.
 
 ## Tools by area
 
@@ -109,6 +113,27 @@ with `ConfigurationError` before launching a query worker; it never silently ren
 The same validation applies to direct generation and multistep requests. Valid
 database-property filters remain supported. `radius` controls the chemical environment
 used for compatibility matching and does not specify fragment size.
+
+## From a compatible fragment to docking
+
+The manifest's `tools.apply_multistep_path.step_fields` lists exact required and optional
+step fields/types from the validator. `phases.GENERATION` gives typed JSON examples for:
+
+1. `apply_crem_operation`: enumerate products using the exact parent SMILES and query
+   operation, radius, sites, fragment row and parameters.
+2. `apply_multistep_path`: use the authoritative `primary_parent_id` and selected step(s)
+   to obtain a candidate token. Each step uses the current parent's SMILES implicitly;
+   do not include `smiles` inside a step. `product_index` is zero-based within the returned
+   page; match `product_offset` to enumeration `offset` and retain its `max_products`.
+3. `submit_for_docking`: submit the returned READY, eligible token with the same open
+   iteration, an appropriate recorded hypothesis, rationale and expected effect.
+4. `dock_pending`: dock after submitting the scientifically justified intended batch.
+
+Replace all illustrative IDs, sites, operation/parameter choices, indices and event keys
+with actual run values. A maximum batch size is not a quota. Keep scientific choices with
+the agent; reuse existing tokens/work and reuse an event key only for an identical retry.
+For persisted `link` steps, put the partner's `second_source_id` in root `source_mol_ids`;
+agent-provided `second_smiles` cannot replace authoritative source provenance.
 
 ## Interaction analysis
 

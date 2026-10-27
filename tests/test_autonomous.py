@@ -20,6 +20,36 @@ from crem_agent.tool_api import ALLOWED_TOOLS
 from crem_agent.util import source_tree_sha256
 
 
+def test_rollover_prompt_recovers_ready_candidates_without_transcript_replay():
+    prompt = _load_template("rollover_prompt")
+    assert "list_ready_candidates" in prompt
+    assert "without regenerating them" in prompt
+    assert "Resume\nexisting pending docking" in prompt
+    assert "do not\nreplay whole sessions" in prompt
+
+
+def test_seeding_phase_manifest_has_valid_schemas_and_examples():
+    from crem_agent.tool_api import TOOL_PARAM_SCHEMAS, TOOL_PARAM_TYPES, validate_tool_params
+
+    phase = autonomous._tool_manifest()["phases"]["SEEDING"]
+    assert [item["tool"] for item in phase["calls"]] == [
+        "query_seed_fragments", "select_crem_seeds", "dock_seeds",
+    ]
+    for item in phase["calls"]:
+        required, optional = TOOL_PARAM_SCHEMAS[item["tool"]]
+        assert item["required"] == sorted(required)
+        assert item["optional"] == sorted(optional - {"fake", "failures"})
+        assert item["types"] == {
+            field: kind for field, kind in TOOL_PARAM_TYPES[item["tool"]].items()
+            if field not in {"fake", "failures"}
+        }
+        validate_tool_params(item["tool"], item["example_params"], isolated=True)
+    assert "replace IDs" in phase["guidance"]
+    assert "exactly missing_seeds" in phase["guidance"]
+    assert "phases.SEEDING" in _load_template("contract")
+    assert "phases.SEEDING" in _load_template("rollover_prompt")
+
+
 def _environment(tmp_path):
     prefix = tmp_path / "analysis"
     (prefix / "bin").mkdir(parents=True)
@@ -334,6 +364,8 @@ def test_rollover_prompt_is_bounded_and_does_not_reload_full_contract():
     assert "inspect_run_state" in prompt and "get_current_handoff" in prompt
     assert "If no\nhandoff is available" in prompt
     assert "primary_parent_id" in prompt and "CONTEXT_THRESHOLD" in prompt
+    assert "Tool fields are JSON keys, not separate command-line flags" in prompt
+    assert "query_seed_fragments --json '{\"limit\": 10}'" in prompt
     assert len(prompt.encode("utf-8")) < 4_096
 
 
@@ -393,6 +425,7 @@ def test_isolated_contract_uses_only_logical_paths(tmp_path, monkeypatch):
     assert "scope is IN_RUN or POSTHOC" in manifest["tools"]["apply_crem_operation"]["notes"]
     assert "automatically uses" in manifest["tools"]["analyze_interactions"]["notes"]
     assert "rather than raw occurrences" in manifest["tools"]["analyze_interactions"]["notes"]
+    assert "omit iteration or use null for seed analysis" in manifest["tools"]["analyze_interactions"]["notes"]
     assert "without recalculation" in manifest["tools"]["get_interaction_details"]["notes"]
     assert "without ranking" in manifest["tools"]["get_interaction_details"]["notes"]
     assert "without atom coordinates" in manifest["tools"]["inspect_pose"]["notes"]
@@ -876,7 +909,9 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
     assert json.loads((workspace / "orchestrator.json").read_text())["turn_count"] == 2
 
 
-def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["local", "claude", "codex"])
+@pytest.mark.parametrize("selected_seeds", [0, 1, 3])
+def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, monkeypatch, provider, selected_seeds):
     prefix, _codex, client = _environment(tmp_path)
     monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
     workspace = tmp_path / "workspace"
@@ -884,14 +919,16 @@ def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, m
     retired = "0199aabb-1234-5678-9abc-0123456789ab"
     replacement = "0299aabb-1234-5678-9abc-0123456789ab"
     (workspace / "orchestrator.json").write_text(json.dumps({
-        "run_id": "run-1", "agent": "local", "model": "gpt-test",
-        "session_id": retired, "turn_count": 1, "created_at": "now",
+        "run_id": "run-1", "agent": provider, "model": "gpt-test",
+        "session_id": retired, "turn_count": 1, "created_at": "now", "claude_tools": "default",
     }))
     states = iter([
-        {**_active_state(), "agent_provider": "local", "active_provider_session": None,
+        {**_active_state(), "agent_provider": provider, "active_provider_session": None,
+         "seeds": selected_seeds, "required_seeds": 3, "missing_seeds": 3-selected_seeds,
+         "successfully_docked_seeds": 0,
          "last_retired_session": {"session_id": retired},
          "current_handoff": {"available": False}},
-        {**_active_state(), "agent_provider": "local", "stopped": True},
+        {**_active_state(), "agent_provider": provider, "stopped": True},
     ])
     calls = []
 
@@ -908,7 +945,9 @@ def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, m
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
     runner = AutonomousRunner(AutonomousConfig(
-        run_id="run-1", agent="local", model="gpt-test", workspace=workspace,
+        run_id="run-1", agent=provider, model="gpt-test", workspace=workspace,
+        codex_executable=client, claude_executable=client,
+        claude_tools="default",
         analysis_prefix=prefix, local_base_url="http://127.0.0.1:8080/v1",
     ))
     monkeypatch.setattr(runner, "_preflight_subscription", lambda: None)
@@ -933,8 +972,14 @@ def test_runner_bounds_retired_session_without_authoritative_handoff(tmp_path, m
     registration = next(params for tool, params in calls
                         if tool == "register_provider_session")
     assert registration["session_id"] == replacement
-    assert registration["provider"] == "local"
+    assert registration["provider"] == provider
     assert registration["model"] == "gpt-test"
+    assert 'If `latest_iteration` is null' in prompts[0]
+    assert '`missing_seeds` is positive' in prompts[0]
+    assert 'select_crem_seeds' in prompts[0] and 'dock_seeds' in prompts[0]
+    assert 'If authoritative state reports an open iteration' in prompts[0]
+    assert not any(tool in {"start_iteration", "select_crem_seeds", "dock_seeds",
+                           "record_open_iteration_checkpoint"} for tool, _ in calls)
 
 
 def test_rollover_removes_direct_transcript_and_preserves_usage_totals(tmp_path, monkeypatch):

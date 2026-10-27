@@ -20,7 +20,7 @@ from crem_agent.cli import main as cli_main
 from crem_agent.config import RunConfig
 from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationError,
                                DockingBackendError, InvalidArgumentsError,
-                               QueryTooBroadError, SessionRolloverRequiredError)
+                               QueryTooBroadError, SessionRolloverRequiredError, StateError)
 from crem_agent.rpc import call
 from crem_agent.repository import RunRepository
 from crem_agent.schema import connect
@@ -471,6 +471,27 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
         if required:
             with pytest.raises(ConfigurationError, match="missing required"):
                 validate_tool_params(tool, {name: None for name in sorted(required)[1:]})
+
+
+def test_parameter_errors_explain_expected_fields_without_dispatch(tmp_path, run_db):
+    server = AgentRPCServer(tmp_path / "agent.sock", _store_with_run(tmp_path, run_db),
+                            service_factory=lambda path: pytest.fail("invalid payload dispatched"))
+    for tool, params in (("query_seed_fragments", {"radius": 3}), ("select_crem_seeds", {})):
+        response = server.request_response({"run_id": "test-run", "tool": tool, "params": params})
+        required, optional = TOOL_PARAM_SCHEMAS[tool]
+        assert response["ok"] is False
+        assert f"expected required: {sorted(required)}" in response["message"]
+        assert f"optional: {sorted(optional)}" in response["message"]
+
+
+def test_seed_stage_state_errors_explain_prerequisites(run_db):
+    service = AgentService(run_db)
+    with pytest.raises(StateError, match="omit iteration or use null"):
+        service.analyze_interactions("nonexistent", Path("unused"), iteration=1)
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET n_seeds=3 WHERE id=1")
+    with pytest.raises(StateError, match="all 3 seeds.*missing_seeds"):
+        AgentService(run_db).start_iteration()
 
 
 def test_typed_rpc_schema_covers_every_declared_tool_parameter():
