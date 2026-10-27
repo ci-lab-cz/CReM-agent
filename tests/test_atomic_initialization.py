@@ -12,7 +12,7 @@ from crem_agent.util import (acquire_initialization_lock,
                              release_initialization_lock, resolve_run_path)
 
 
-def _fake_crem_database(*_args):
+def _fake_crem_database(*_args, **_kwargs):
     return SimpleNamespace(info={"version": 2})
 
 

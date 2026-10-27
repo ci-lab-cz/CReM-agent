@@ -111,7 +111,7 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     monkeypatch.setattr("crem_agent.boundary.shutil.which", lambda name: str(executable) if name == "qvina" else None)
     monkeypatch.setattr(
         "crem_agent.service.CReMDatabase",
-        lambda _path, fragment_set, *_args: SimpleNamespace(
+        lambda _path, fragment_set, *_args, **_kwargs: SimpleNamespace(
             info={"version": 2}, fragment_set=fragment_set
         ),
     )

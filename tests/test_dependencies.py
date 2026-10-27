@@ -59,7 +59,7 @@ def test_initialization_persists_external_dependency_records(tmp_path, monkeypat
 
     monkeypatch.setattr(
         "crem_agent.service.CReMDatabase",
-        lambda *_args: SimpleNamespace(info={"version": 2}),
+        lambda *_args, **_kwargs: SimpleNamespace(info={"version": 2}),
     )
     monkeypatch.setattr("crem_agent.service.AgentService", InitializedService)
     real_file_sha256 = file_sha256
@@ -101,7 +101,7 @@ def test_docking_protocol_is_run_scoped_and_frozen(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         "crem_agent.service.CReMDatabase",
-        lambda *_args: SimpleNamespace(info={"version": 2}),
+        lambda *_args, **_kwargs: SimpleNamespace(info={"version": 2}),
     )
     monkeypatch.setattr("crem_agent.service.AgentService", InitializedService)
     first = initialize_run(RunConfig(

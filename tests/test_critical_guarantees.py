@@ -430,6 +430,7 @@ def test_streamed_results_survive_later_interruption(repo, monkeypatch):
 
 def test_min_freq_is_agent_controlled_without_duplicate_keyword(monkeypatch):
     db = object.__new__(CReMDatabase)
+    db.fixed_parameters = {}
     db.path = Path("/tmp/unused.db")
     db.fragment_set = "chosen"
     captured = {}

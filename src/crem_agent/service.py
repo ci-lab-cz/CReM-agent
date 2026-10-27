@@ -428,6 +428,7 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
     crem_database = CReMDatabase(
         config.crem_db, config.crem_set, config.radius_min, config.radius_max,
         config.compatible_query_timeout_seconds, config.compatible_query_memory_mb,
+        fixed_parameters=config.crem_parameters,
     )
     migrate(config.output_db, utcnow())
     _initialization_stage("after_migration")
@@ -644,6 +645,7 @@ class AgentService:
             self.metadata["radius_min"], self.metadata["radius_max"],
             stored_config.get("compatible_query_timeout_seconds", 360.0),
             stored_config.get("compatible_query_memory_mb", 8192),
+            fixed_parameters=stored_config.get("crem_parameters", {}),
         )
 
     @property
@@ -674,11 +676,14 @@ class AgentService:
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
                 "allow_agent_early_stop": expected.allow_agent_early_stop,
                 "session_rollover_every": expected.session_rollover_every,
+                "crem_parameters": expected.crem_parameters,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
             for key, expected_value in comparisons.items():
-                if key == "allow_agent_early_stop":
+                if key == "crem_parameters":
+                    actual = stored_config.get(key, {})
+                elif key == "allow_agent_early_stop":
                     actual = bool(stored_config.get(key, False))
                 elif key.startswith("compatible_query_"):
                     actual = stored_config.get(key)
@@ -1859,6 +1864,12 @@ class AgentService:
             }
         return {
             "seeds": seeds,
+            "crem_constraints": {
+                "selected_set": self.metadata["crem_set"],
+                "allowed_radii": list(range(self.metadata["radius_min"], self.metadata["radius_max"] + 1)),
+                "seed_radius": self.metadata["radius_min"],
+                "fixed_parameters": json.loads(self.metadata["config_json"]).get("crem_parameters", {}),
+            },
             "required_seeds": int(run_state["n_seeds"]),
             "missing_seeds": max(int(run_state["n_seeds"]) - int(seeds), 0),
             "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),

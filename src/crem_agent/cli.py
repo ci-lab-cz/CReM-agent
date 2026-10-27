@@ -88,6 +88,13 @@ def _print(value) -> None:
     print(json.dumps(value, indent=2, sort_keys=True, default=str))
 
 
+def _add_crem_constraints(parser) -> None:
+    parser.add_argument("--crem-radius", type=int, choices=range(1, 6),
+                        help="fix the CReM radius for this run (default: agent chooses 3..5)")
+    parser.add_argument("--crem-parameters", type=parse_json_object, default={}, metavar="JSON",
+                        help='fixed parameters per operation, e.g. {"grow":{"min_atoms":2,"max_atoms":4}}')
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = StructuredArgumentParser(description="Deterministic CReM agent tool layer")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -95,6 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--output", type=Path, required=True)
     init.add_argument("--crem-db", type=Path, required=True)
     init.add_argument("--crem-set", default="chembl33_sa25_noalerts")
+    _add_crem_constraints(init)
     init.add_argument("--backend", default="qvina")
     init.add_argument("--docking-score-direction", choices=("minimize", "maximize"))
     init.add_argument("--docking-config", type=Path)
@@ -173,6 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     isolated.add_argument("--crem-db", type=Path, required=True)
     isolated.add_argument("--crem-set", default="chembl33_sa25_noalerts")
+    _add_crem_constraints(isolated)
     isolated.add_argument("--backend", default="qvina")
     isolated.add_argument("--docking-score-direction", choices=("minimize", "maximize"))
     isolated.add_argument("--docking-config", type=Path)
@@ -314,6 +323,9 @@ def main(argv: list[str] | None = None) -> int:
             input_seeds = kwargs.pop("input_seeds")
             output = kwargs.pop("output")
             backend = kwargs.pop("backend")
+            radius = kwargs.pop("crem_radius")
+            if radius is not None:
+                kwargs.update(radius_min=radius, radius_max=radius)
             if kwargs.get("ncpu") is None:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
@@ -348,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             run_kwargs = {
                 name: getattr(args, name)
                 for name in (
-                    "crem_db", "crem_set", "docking_score_direction", "docking_config",
+                    "crem_db", "crem_set", "crem_parameters", "docking_score_direction", "docking_config",
                     "receptor", "protonation", "seed", "n_seeds", "max_successful_dockings",
                     "allow_agent_early_stop", "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",
@@ -358,6 +370,8 @@ def main(argv: list[str] | None = None) -> int:
             }
             if args.ncpu is not None:
                 run_kwargs["ncpu"] = args.ncpu
+            if args.crem_radius is not None:
+                run_kwargs.update(radius_min=args.crem_radius, radius_max=args.crem_radius)
             run_config = RunConfig(
                 output_db=state_root / args.run_id / "run.sqlite",
                 docking_backend=args.backend,

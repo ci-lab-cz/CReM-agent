@@ -1,0 +1,191 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from crem_agent.cli import build_parser, main
+from crem_agent.config import RunConfig
+from crem_agent.crem_adapter import CReMDatabase, _compatible_query_worker
+from crem_agent.errors import ConfigurationError
+from crem_agent.schema import connect
+from crem_agent.service import AgentService, initialize_run
+from crem_agent.util import canonical_json
+
+
+DB = Path(__file__).parents[1] / "v2.db"
+SET = "chembl33_sa25_noalerts"
+POLICY = {"grow": {"min_atoms": 2, "max_atoms": 4, "min_freq": 7}}
+
+
+@pytest.fixture
+def database():
+    return CReMDatabase(DB, SET, 4, 4, fixed_parameters=POLICY)
+
+
+@pytest.mark.parametrize("changes", [
+    {"radius_min": 0}, {"radius_min": 5, "radius_max": 3}, {"radius_max": 6},
+    {"crem_parameters": {"grow": {"db_name": "other.db"}}},
+    {"crem_parameters": {"mutate": {"min_atoms": 1}}},
+    {"crem_parameters": {"grow": {"min_atoms": 4, "max_atoms": 2}}},
+    {"crem_parameters": {"grow": {"min_atoms": "2"}}},
+    {"crem_parameters": {"grow": {"min_atoms": True}}},
+    {"crem_parameters": {"grow": {"min_freq": -1}}},
+    {"crem_parameters": {"grow": {"max_rel_size": float("nan")}}},
+    {"crem_parameters": {"grow": []}},
+    {"crem_parameters": {"unknown": {}}},
+])
+def test_invalid_user_constraints_rejected(tmp_path, changes):
+    with pytest.raises(ConfigurationError):
+        replace(RunConfig(output_db=tmp_path / "run.db", crem_db=DB), **changes).validate()
+
+
+def test_cli_passes_constraints_to_initialization(tmp_path, monkeypatch):
+    captured = {}
+
+    def initialize(config, seeds):
+        captured["config"] = config
+        return {}
+
+    monkeypatch.setattr("crem_agent.cli._initialize", initialize)
+    assert main(["initialize_run", "--output", str(tmp_path / "run.db"),
+                 "--crem-db", str(DB), "--crem-radius", "4",
+                 "--crem-parameters", json.dumps(POLICY)]) == 0
+    config = captured["config"]
+    config.validate()
+    assert config.radius_min == config.radius_max == 4
+    assert config.crem_parameters == POLICY
+    arguments = [
+        "isolated-run", "--run", "test", "--workspace-root", str(tmp_path),
+        "--state-root", str(tmp_path / "state"), "--crem-db", str(DB),
+        "--model", "test-model", "--crem-radius", "4",
+        "--crem-parameters", json.dumps(POLICY),
+    ]
+    args = build_parser().parse_args(arguments)
+    assert args.crem_radius == 4 and args.crem_parameters == POLICY
+    monkeypatch.setattr("crem_agent.cli._run_isolated", lambda config: captured.update(isolated=config) or {})
+    assert main(arguments) == 0
+    assert captured["isolated"].run_config.crem_parameters == POLICY
+    assert captured["isolated"].run_config.radius_min == captured["isolated"].run_config.radius_max == 4
+
+
+def test_fixed_radius_also_selects_and_validates_seed_table(database):
+    assert database.inspect()["allowed_radii"] == [4]
+    row = database.seed_fragments(limit=1)[0]
+    assert row["membership_radius"] == 4
+    assert database.seed_fragment(row["fragment_id"], row["membership_row_id"])["membership_radius"] == 4
+    for radius in (3, 5):
+        with pytest.raises(ConfigurationError, match="no fallback"):
+            database.inspect_fragment(row["fragment_id"], radius)
+
+
+def test_effective_parameters_inherit_fixed_and_allow_unspecified(database):
+    assert database._effective_parameters("grow", None) == POLICY["grow"]
+    assert database._effective_parameters("grow", {"min_freq": 7, "symmetry_fixes": True}) == {
+        **POLICY["grow"], "symmetry_fixes": True}
+    assert database._effective_parameters("mutate", {"min_size": 2, "max_rel_size": 0.5}) == {
+        "min_size": 2, "max_rel_size": 0.5}
+
+
+def test_fixed_minimum_does_not_fix_unspecified_maximum():
+    database = CReMDatabase(DB, SET, fixed_parameters={"grow": {"min_atoms": 3}})
+    assert database._effective_parameters("grow", {"max_atoms": 5}) == {
+        "min_atoms": 3, "max_atoms": 5}
+    with pytest.raises(ConfigurationError, match="min_atoms cannot exceed max_atoms"):
+        database._effective_parameters("grow", {})
+
+
+@pytest.mark.parametrize("entry", ["query", "apply", "path"])
+def test_conflicting_parameters_rejected_in_all_entry_points(database, entry):
+    request = dict(operation="grow", radius=4, replace_ids=[0], parameters={"min_atoms": 1})
+    with pytest.raises(ConfigurationError, match="fixed for this run"):
+        if entry == "query":
+            database.compatible_fragments(smiles="CCO", **request)
+        elif entry == "apply":
+            database.apply(smiles="CCO", fragment_row_id=1, **request)
+        else:
+            database.apply_path("CCO", [{**request, "fragment_row_id": 1}])
+
+
+def test_generation_passes_fixed_values_to_upstream(database, monkeypatch):
+    captured = {}
+
+    def grow(mol, **kwargs):
+        captured.update(kwargs)
+        return iter(())
+
+    monkeypatch.setattr("crem_agent.crem_adapter.crem.grow_mol", grow)
+    list(database._generate(operation="grow", smiles="CC", radius=4, second_smiles=None,
+                            replace_ids=[0], replace_ids_2=None, parameters={}, filter_func=None))
+    assert {key: captured[key] for key in POLICY["grow"]} == POLICY["grow"]
+    assert captured["db_name"] == str(DB.resolve())
+    assert captured["set_names"] == SET and captured["radius"] == 4
+
+
+def test_effective_parameters_are_recorded_in_product_provenance(database, monkeypatch):
+    monkeypatch.setattr(database, "_radius_records", lambda *_: [{
+        "fragment_id": 1, "fragment_smiles": "C[*:1]"}])
+    monkeypatch.setattr(database, "_generate", lambda **_: iter([("CCCO", "reaction", 7)]))
+    result = database.apply(operation="grow", smiles="CCO", radius=4,
+                            fragment_row_id=1, replace_ids=[0])
+    assert result["products"][0]["parameters"] == POLICY["grow"]
+
+
+def test_worker_receives_fixed_policy(database, monkeypatch):
+    request = {}
+
+    class Pipe:
+        def send(self, result):
+            assert result["kind"] == "result"
+
+        def close(self):
+            pass
+
+    class WorkerDatabase:
+        def __init__(self, *args, **kwargs):
+            request.update(kwargs)
+
+        def _compatible_fragments_unbounded(self, **kwargs):
+            return {}
+
+    monkeypatch.setattr("crem_agent.crem_adapter.CReMDatabase", WorkerDatabase)
+    monkeypatch.setattr("crem_agent.crem_adapter._set_address_space_limit", lambda _: False)
+    _compatible_query_worker(Pipe(), {
+        "path": str(DB), "fragment_set": SET, "radius_min": 4, "radius_max": 4,
+        "memory_mb": 8192, "timeout_seconds": 360,
+        "fixed_parameters": POLICY, "query": {},
+    })
+    assert request["fixed_parameters"] == POLICY
+
+
+def test_service_restores_and_advertises_constraints_and_refuses_changed_policy(run_db):
+    with connect(run_db) as conn:
+        config = json.loads(conn.execute("SELECT config_json FROM run_metadata").fetchone()[0])
+        config["crem_parameters"] = POLICY
+        config.update(compatible_query_timeout_seconds=360.0, compatible_query_memory_mb=8192)
+        conn.execute("UPDATE run_metadata SET radius_min=4,radius_max=4,config_json=?,protonation_config=?",
+                     (json.dumps(config), canonical_json({"program": None, "kind": "none", "sha256": None})))
+    service = AgentService.resume(run_db)
+    assert service.inspect_run_state()["crem_constraints"] == {
+        "selected_set": SET, "allowed_radii": [4], "seed_radius": 4,
+        "fixed_parameters": POLICY,
+    }
+    assert service.crem._effective_parameters("grow", {}) == POLICY["grow"]
+    expected = RunConfig(
+        output_db=run_db, crem_db=DB, radius_min=4, radius_max=4,
+        max_successful_dockings=3, max_dock_batch=2, crem_parameters=POLICY,
+    )
+    assert AgentService.resume(run_db, expected=expected).crem.fixed_parameters == POLICY
+    with pytest.raises(ConfigurationError, match="restart configuration mismatch.*crem_parameters"):
+        AgentService.resume(run_db, expected=replace(expected, crem_parameters={}))
+
+
+def test_real_initialization_persists_constraints(tmp_path):
+    config = RunConfig(output_db=tmp_path / "run.db", crem_db=DB,
+                       radius_min=4, radius_max=4, crem_parameters=POLICY)
+    result = initialize_run(config)
+    assert result["crem_constraints"]["fixed_parameters"] == POLICY
+    resumed = AgentService.resume(config.output_db, expected=config)
+    assert resumed.crem._effective_parameters("grow", {}) == POLICY["grow"]
+    with pytest.raises(ConfigurationError, match="fixed for this run"):
+        resumed.crem._effective_parameters("grow", {"min_freq": 1})
