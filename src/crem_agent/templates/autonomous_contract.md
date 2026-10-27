@@ -29,9 +29,17 @@ terminal.
 ## What you decide
 
 You independently decide parents, atom sites, CReM operations, compatible fragments,
-radii 3--5, operation parameters, multi-step paths, candidate ranking, batch composition,
+radii and operation parameters within the run's constraints, multi-step paths, candidate ranking, batch composition,
 exploration/exploitation, target/pose/ProLIF analyses, hypotheses, and when evidence
 warrants stopping. The infrastructure must not make those choices.
+
+Read `inspect_run_state.crem_constraints` before proposing chemistry. The database and
+selected set are fixed; use only `allowed_radii`. User-specified `fixed_parameters` are
+enforced for every query, operation, and multistep path: omit them to inherit their
+values or repeat them exactly; never override them. Other parameters remain your choice;
+choose a compatible maximum when a fixed minimum exceeds the upstream default maximum.
+For grow/link/make_cycle, use `min_atoms`/`max_atoms` for added/linker atoms; for mutate,
+use `min_size`/`max_size` for the fragment being replaced. These do not constrain seed size.
 
 You may inspect the approved CReM database read-only and propose fragment row IDs
 directly; call `query_compatible_fragments`, whose timeout is only a safety guard; create
@@ -104,7 +112,8 @@ hydrogen requirement.
 - Record each seed's target rationale, expected interaction or pocket role, elaboration
   potential, diversity role, and uncertainty in the rationale and metrics fields. These
   are scientific hypotheses, not established facts.
-- Select seeds directly from one bounded radius-3 `query_seed_fragments` result. Do not
+- Select seeds directly from one bounded `query_seed_fragments` result at the run's
+  `seed_radius` (3 by default). Do not
   call `inspect_fragment` to rank or revalidate seeds: it adds no authority beyond that
   result and exact seed membership is revalidated during selection. Use
   `inspect_fragment` only for a specific later environment question, at one explicit

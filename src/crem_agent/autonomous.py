@@ -106,13 +106,13 @@ _TOOL_NOTES = {
     ),
     "select_crem_seeds": (
         "selections must contain exactly the missing seed count; each item has fragment_id, "
-        "membership_row_id from its radius-3 query_seed_fragments result, rationale, "
+        "membership_row_id from its run-configured seed-radius query_seed_fragments result, rationale, "
         "and optional metrics; unassigned stereochemistry is sampled automatically"
     ),
     "inspect_fragment": (
         "detailed fragment/environment record at one required explicit radius; seeding does not need it, so do not "
         "use it to rank or revalidate seeds, because query_seed_fragments already returns the authoritative "
-        "radius-3 membership and select_crem_seeds revalidates that exact row"
+        "seed-radius membership and select_crem_seeds revalidates that exact row"
     ),
     "query_compatible_fragments": (
         "requires an agent-selected replace_ids atom set (and replace_ids_2 plus second_smiles for link); "

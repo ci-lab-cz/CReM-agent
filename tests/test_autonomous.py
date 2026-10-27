@@ -141,7 +141,9 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "Do not impose an operation quota" in contract
     assert "local negative evidence" in contract
     assert "merely to increase molecular size, rigidity, or complexity" in contract
-    assert "radii 3--5" in contract
+    assert "within the run's constraints" in contract
+    assert "inspect_run_state.crem_constraints" in contract
+    assert "never override them" in contract
     assert "may exceed the configured physicochemical limits" in contract
     assert "only the concrete endpoint selected for docking must pass those hard limits" in contract
 
@@ -217,7 +219,7 @@ def test_contract_delegates_api_mechanics_to_the_manifest(tmp_path, monkeypatch)
         "idempotent retry of the identical request": "apply_crem_operation",
         "each step operates on the exact selected product": "apply_multistep_path",
         "second_source_id": "apply_multistep_path",
-        "radius-3 query_seed_fragments result": "select_crem_seeds",
+        "seed-radius query_seed_fragments result": "select_crem_seeds",
         "seeding does not need it": "inspect_fragment",
         "missing_seeds to size the initial": "inspect_run_state",
         "smaller better for minimize": "list_best_molecules",

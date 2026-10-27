@@ -67,11 +67,42 @@ queries and fragments, credential fields, and identifying local paths are remove
 package versions, remote repository paths, requested revisions, and commit IDs are
 retained.
 
+## Run-owned CReM constraints
+
+At initialization, `--crem-db` and `--crem-set` select the database and set for
+the whole run. `--crem-radius N` optionally fixes one radius (1–5); without it,
+the agent chooses within the default range 3–5. `--crem-parameters` accepts a JSON
+object keyed by operation, for example:
+
+```json
+{"grow":{"min_atoms":3},"mutate":{"min_size":1,"max_size":5}}
+```
+
+Only supplied parameters are fixed. In this example the agent may choose
+`grow.max_atoms=5` and any other unspecified supported scientific parameters.
+`grow.min_atoms` must remain 3. With `--crem-radius 3`, every query and path step
+must also use radius 3. Existing reserved deterministic controls remain unavailable.
+
+`inspect_run_state.crem_constraints` reports `selected_set`, `allowed_radii`,
+`seed_radius`, and `fixed_parameters`. The agent must inspect these constraints
+before proposing chemistry. The service injects omitted fixed values and rejects
+conflicting values before compatibility queries or generation; the same policy
+applies in query workers and every multistep transformation. Effective parameters
+are retained in generated-product/path provenance. Resume restores the saved
+constraints and rejects requests to change them.
+
+Grow, link, and make_cycle use `min_atoms`/`max_atoms` for added/linker atoms;
+mutate uses `min_size`/`max_size` for the replaced fragment. These parameters do
+not constrain seed size. If only one bound is fixed, the agent must choose a
+compatible other bound or accept the upstream default; incompatible bounds fail
+validation. Unsupported names, invalid types, and nonfinite values are rejected.
+
 ## Seed selection
 
 `select_crem_seeds` inserts the complete requested seed batch atomically. A selection must
-include the `fragment_id` and `membership_row_id` from a radius-3 `query_seed_fragments`
-result. The service assigns exactly one reproducible random stereoisomer when a selected
+include the `fragment_id` and `membership_row_id` from the run's seed-radius `query_seed_fragments`
+result. The seed table uses the lowest allowed radius: 3 by default, or the fixed
+radius when supplied. The service assigns exactly one reproducible random stereoisomer when a selected
 or user-supplied seed has unassigned stereochemistry.
 
 `inspect_run_state` reports `seeds`, `required_seeds`, and `missing_seeds`, so autonomous

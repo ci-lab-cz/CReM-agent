@@ -131,6 +131,45 @@ replacement, permission changes, protocol changes, and deterministic-code modifi
 > Same-user direct-library/`--local-dev` mode does not enforce the experimental trust
 > boundary and must not be used for production autonomous-agent runs.
 
+## Fixed CReM constraints
+
+`initialize_run` and `isolated-run` accept these optional run constraints alongside
+the existing `--crem-db` and `--crem-set`:
+
+```bash
+--crem-db /path/to/v2.db \
+--crem-set chembl33_sa25_noalerts \
+--crem-radius 4 \
+--crem-parameters '{"grow":{"min_atoms":2,"max_atoms":4,"min_freq":5},"mutate":{"min_size":1,"max_size":5}}'
+```
+
+The database/set, fixed radius, and supplied parameters cannot be changed by the
+agent or on resume. Omitted parameters remain agent-selectable. The service
+injects supplied values into every compatibility query, generation operation,
+and multistep path and rejects conflicting requests. `inspect_run_state` exposes
+`crem_constraints` to the agent.
+
+Only explicitly supplied CReM parameters are fixed. For example:
+
+```bash
+--crem-radius 3 --crem-parameters '{"grow":{"min_atoms":3}}'
+```
+
+The agent must use radius 3 and `grow.min_atoms=3`, but may choose a compatible
+`max_atoms` (for example, 5), `min_freq`, and other unspecified scientific
+parameters. Parameters for other operations remain agent-selectable too.
+
+Without `--crem-radius`, the agent still chooses radii 3–5. Seeds come from the
+lowest allowed radius (3 by default, 4 in this example). `min_atoms`/`max_atoms`
+bound added/linker atoms for grow/link/make_cycle; mutate's `min_size`/`max_size`
+bound the replaced fragment. These settings do not filter seed size. Specify
+compatible minimum/maximum values in requests. If only a minimum is fixed, the
+agent may choose a compatible maximum; omitting it uses the upstream default,
+and an incompatible default is rejected clearly. Other named upstream parameters
+may be supplied per operation; callbacks, database overrides, and deterministic
+controls remain reserved.
+Administrator manifests can use `radius_min`, `radius_max`, and `crem_parameters`.
+
 ## Context cost
 
 Provider cost is dominated by context re-read per turn, not by output. Two launcher
