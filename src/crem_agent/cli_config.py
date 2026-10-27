@@ -2,6 +2,8 @@
 import argparse
 import json
 import math
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -32,14 +34,22 @@ def parse_run_args(parser, argv=None):
             return result
 
     path = config.config.expanduser().resolve()
+    descriptor = None
     try:
-        with path.open("rb") as stream:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise CLIError("InvalidArguments", "YAML run settings must be a regular file")
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = None
             content = stream.read(1024 * 1024 + 1)
         if len(content) > 1024 * 1024:
             raise CLIError("InvalidArguments", "YAML run settings exceed 1 MiB")
         values = yaml.load(content, Loader=Loader)
     except (OSError, UnicodeError, RecursionError, yaml.YAMLError) as exc:
         raise CLIError("InvalidArguments", "cannot read or parse YAML run settings") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     if not isinstance(values, dict):
         raise CLIError("InvalidArguments", "YAML run settings must be a mapping")
 

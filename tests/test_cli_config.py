@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -144,3 +147,20 @@ def test_false_flag_keeps_normal_default(settings):
     settings.write_text(settings.read_text().replace("no_session_rollover: true", "no_session_rollover: false"))
     args = parse_run_args(build_parser(), ["isolated-run", "--config", str(settings)])
     assert args.session_rollover_every == 1
+
+
+def test_fifo_config_fails_without_blocking(tmp_path):
+    path = tmp_path / "settings.yml"
+    os.mkfifo(path)
+    result = subprocess.run(
+        [sys.executable, "-m", "crem_agent.cli", "isolated-run", "--config", str(path)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 2
+    error = json.loads(result.stdout)
+    assert error["error"] == "InvalidArguments" and "regular file" in error["message"]
+
+
+def test_directory_config_is_rejected(tmp_path):
+    with pytest.raises(CLIError, match="regular file"):
+        parse_run_args(build_parser(), ["isolated-run", "--config", str(tmp_path)])
