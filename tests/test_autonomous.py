@@ -1524,3 +1524,32 @@ def test_contract_allows_bounded_seed_refinement_and_limits_stopping_autonomy(tm
     assert "from one bounded `query_seed_fragments` result" not in contract
     checkpoint = _flat(_load_template("checkpoint_prompt"))
     assert "using the exact `trigger` supplied by the runner" in checkpoint
+
+
+@pytest.mark.parametrize("mode", [{}, {"filesystem_isolated": True}, {"local_dev": True}])
+def test_manifest_multistep_example_is_bounded_valid_and_kept_out_of_contract(tmp_path, mode):
+    from crem_agent.autonomous import _tool_manifest
+    from crem_agent.tool_api import validate_tool_params
+
+    entry = _tool_manifest(**mode)["tools"]["apply_multistep_path"]
+    example = entry["example"]
+    validate_tool_params("apply_multistep_path", example, isolated=mode.get("filesystem_isolated", False))
+    assert len(json.dumps({"example": example, "example_notes": entry["example_notes"]}).encode()) < 2048
+    first, second = example["steps"]
+    assert first["operation"] == "grow" and second["operation"] == "link"
+    for step in example["steps"]:
+        assert {"operation", "radius", "fragment_row_id", "replace_ids", "parameters",
+                "product_index", "product_offset", "max_products"} <= step.keys()
+        assert 0 <= step["product_index"] < step["max_products"]
+        assert "smiles" not in step and "second_smiles" not in step
+    assert first["product_offset"] > first["product_index"]  # Page-relative, not global.
+    assert second["second_source_id"] in example["source_mol_ids"]
+    assert second["second_source_id"] != example["primary_parent_id"]
+    assert second["replace_ids_2"]
+    notes = entry["example_notes"]
+    for guidance in ("Syntax only", "run constraints", "fresh event_key", "preceding product",
+                     "offset to product_offset", "zero-based within that page", "second product",
+                     "persisted molecule", "molecule's atom IDs"):
+        assert guidance in notes
+    contract = _contract("run-1", "crem-agent call --run run-1", tmp_path)
+    assert "example-path-0001" not in contract and "<second_source_mol_id>" not in contract

@@ -364,6 +364,30 @@ def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False
         required, optional = TOOL_PARAM_SCHEMAS[name]
         tools[name] = {"required": sorted(required), "optional": sorted(optional),
                        "notes": _TOOL_NOTES.get(name, "read-only inspection or direct typed operation")}
+    tools["apply_multistep_path"]["example"] = {
+        "iteration": 1,
+        "event_key": "example-path-0001",
+        "primary_parent_id": "<parent_mol_id>",
+        "source_mol_ids": ["<parent_mol_id>", "<second_source_mol_id>"],
+        "steps": [
+            {"operation": "grow", "radius": 3, "fragment_row_id": 101,
+             "replace_ids": [0], "parameters": {},
+             "product_index": 1, "product_offset": 5, "max_products": 5},
+            {"operation": "link", "radius": 3, "fragment_row_id": 202,
+             "replace_ids": [2], "replace_ids_2": [0],
+             "second_source_id": "<second_source_mol_id>", "parameters": {},
+             "product_index": 0, "product_offset": 0, "max_products": 5},
+        ],
+    }
+    tools["apply_multistep_path"]["example_notes"] = (
+        "Syntax only, not a chemistry recommendation: replace all example IDs, sites, radii and parameters "
+        "with valid choices under the run constraints, and use the current iteration and a fresh event_key. "
+        "Each step uses the exact preceding product; choose its sites/compatible row for that intermediate. "
+        "If reproducing enumeration, retain its max_products and map offset to product_offset; product_index "
+        "is zero-based within that page (1 selects its second product), not a global index. "
+        "For link, second_source_id names a persisted molecule in source_mol_ids; replace_ids_2 uses that "
+        "molecule's atom IDs. Do not put smiles/second_smiles inside persisted steps."
+    )
     # import_artifact and export_readonly_snapshot are RPC-boundary operations owned by
     # the service process. Same-user --local-dev calls dispatch straight into the library
     # and cannot reach them, so advertising them there would offer unusable tools.
