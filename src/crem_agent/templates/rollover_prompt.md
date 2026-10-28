@@ -16,7 +16,9 @@ Call `inspect_run_state` and `get_current_handoff`. If a handoff exists, verify 
 reported hash and recover strategy from it. Otherwise use authoritative run records.
 If no iteration exists, complete remaining seed selection and `dock_seeds`; preserve
 existing seeds. Continue an existing open iteration rather than creating another.
-Resume pending `dock_pending` work without resubmitting completed molecules.
+Recover its READY tokens with `list_ready_candidates`; submit selected existing tokens
+without regenerating them or searching transcripts for identifiers. Resume pending
+`dock_pending` work without resubmitting completed molecules.
 
 Read `crem_constraints`: database/set and configured parameter values or choices remain
 fixed. Use allowed radii and exact CReM SMILES/atom mappings. Scientific selection stays

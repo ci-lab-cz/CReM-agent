@@ -44,6 +44,13 @@ required and optional fields plus operational notes. Unknown fields are rejected
   a context or request threshold was reached. The retiring session keeps its authority
   until the checkpoint is stored. `get_current_handoff` returns the newest continuation
   of either kind and reports its `kind`.
+  `list_ready_candidates(iteration, limit=10, cursor=null)` retrieves existing READY
+  candidate proof tokens from authoritative SQLite for that open iteration. It returns
+  `candidate_token`, `candidate_smiles`, `primary_parent_mol_id`, `status`, and
+  `created_at`, with `has_more`/`next_cursor` pagination. Limits are 1–20 rows and
+  16 KiB canonical JSON per response; order is token order, not scientific ranking.
+  It does not generate, submit, consume tokens, or expose session credentials. Use it
+  after recovery instead of searching transcripts for redacted candidate identifiers.
 - **environment audit**: `record_service_environment_snapshot` records the pinned
   deterministic service; the compatibility alias `record_environment_snapshot` has the
   same service-only meaning. `record_analysis_environment` records agent-submitted

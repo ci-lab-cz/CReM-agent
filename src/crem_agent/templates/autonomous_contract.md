@@ -66,6 +66,8 @@ docking candidate must use a server candidate token that the service replays and
 Token creation assigns one reproducible stereoisomer when the endpoint has unassigned
 stereochemistry; treat the returned `candidate_smiles` as the concrete molecule and submit
 it, extend it, or reject it. Do not enumerate or override stereochemistry.
+After recovery, use `list_ready_candidates` for the open iteration to retrieve existing
+READY tokens; do not regenerate them or search transcripts for token identifiers.
 
 ## Boundaries
 

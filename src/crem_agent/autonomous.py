@@ -196,6 +196,13 @@ _TOOL_NOTES = {
     "get_current_handoff": (
         "returns the latest authoritative bounded session handoff and SHA-256, or null before the first rollover"
     ),
+    "list_ready_candidates": (
+        "read-only authoritative lookup for an open iteration's existing READY candidate proofs; "
+        "returns candidate_token, candidate_smiles, primary_parent_mol_id, status, created_at; "
+        "limit defaults to 10 (maximum 20), canonical JSON response is capped at 16 KiB; "
+        "follow next_cursor if has_more, ordered by token, not scientific rank; "
+        "lookup never generates, submits, or consumes tokens; use this instead of transcript search"
+    ),
     "list_provider_sessions": (
         "lists bounded authoritative provider-session history metadata without loading transcripts"
     ),

@@ -522,6 +522,7 @@ def migrate(path: Path | str, now: str) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mols_iteration ON mols(iteration)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mols_status ON mols(docking_status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mols_parent ON mols(parent_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_candidate_ready ON agent_candidate_tokens(iteration_id,status,token)")
         # ALTER TABLE backfills a newly added NOT NULL column with PENDING, so
         # NULL-only repair is insufficient for pre-agent CReM-opt/EasyDock DBs.
         if docking_status_added:

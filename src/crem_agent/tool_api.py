@@ -23,7 +23,7 @@ ALLOWED_TOOLS = frozenset({
     "inspect_molecule", "inspect_pose", "get_pose_atoms", "inspect_target", "analyze_interactions",
     "get_interaction_details",
     "get_budget_status", "get_top100_status", "finish_iteration", "record_agent_state",
-    "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff",
+    "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff", "list_ready_candidates",
     "record_open_iteration_checkpoint", "retire_provider_session",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
     "stop_run", "summary",
@@ -39,6 +39,7 @@ def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], fro
 
 
 TOOL_PARAM_SCHEMAS = {
+    "list_ready_candidates": _schema("iteration", "limit cursor"),
     **{name: _schema() for name in (
         "inspect_run_state", "resume_run", "inspect_crem_db", "get_budget_status",
         "get_top100_status", "get_current_handoff", "get_provider_usage", "summary",
@@ -116,6 +117,7 @@ TOOL_PARAM_SCHEMAS = {
 # This boundary schema rejects wrong JSON shapes before Python, SQLite, or CReM
 # implementation details can turn a recoverable bad agent action into an internal error.
 TOOL_PARAM_TYPES = {
+    "list_ready_candidates": {"iteration": "integer", "limit": "integer", "cursor": "string_or_null"},
     "query_seed_fragments": {"limit": "integer", "offset": "integer", "min_frequency": "integer"},
     "select_crem_seeds": {"selections": "array"},
     "inspect_fragment": {"fragment_id": "integer", "radius": "integer"},
@@ -401,6 +403,8 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.inspect_run_state()
     if tool == "get_current_handoff":
         return service.get_current_handoff()
+    if tool == "list_ready_candidates":
+        return service.list_ready_candidates(**p)
     if tool == "record_open_iteration_checkpoint":
         return service.record_open_iteration_checkpoint(**p)
     if tool == "retire_provider_session":

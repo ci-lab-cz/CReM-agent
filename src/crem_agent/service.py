@@ -2393,6 +2393,50 @@ class AgentService:
             "generation_event": self._generation_metadata(identity, iteration, scope, inserted),
         }
 
+    def list_ready_candidates(self, *, iteration: int, limit: int = 10,
+                              cursor: str | None = None) -> dict:
+        """Recover existing candidate proofs, without replaying chemistry or history."""
+        if isinstance(iteration, bool) or not isinstance(iteration, int) or iteration < 1:
+            raise ConfigurationError("iteration must be a positive integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
+            raise ConfigurationError("ready-candidate limit must be an integer from 1 to 20")
+        position = _decode_history_cursor(cursor, "ready-candidates", {"iteration": iteration, "after": ""})
+        if (not isinstance(position, dict) or isinstance(position.get("iteration"), bool)
+                or not isinstance(position.get("iteration"), int)
+                or position.get("iteration") != iteration
+                or not isinstance(position.get("after"), str)
+                or (cursor is not None and re.fullmatch(r"[0-9a-f]{64}", position["after"]) is None)):
+            raise ConfigurationError("ready-candidate cursor does not match this iteration")
+        with connect(self.db_path, readonly=True) as conn:
+            conn.execute("BEGIN")
+            self.repo._require_active_run(conn)
+            self.repo._require_open_iteration(conn, iteration)
+            rows = conn.execute(
+                """SELECT token AS candidate_token,candidate_smiles,primary_parent_mol_id,
+                          status,created_at FROM agent_candidate_tokens
+                   WHERE iteration_id=? AND status='READY' AND token>?
+                   ORDER BY token LIMIT ?""", (iteration, position["after"], limit + 1),
+            ).fetchall()
+        candidates = []
+        for row in rows[:limit]:
+            item = dict(row)
+            next_cursor = _history_cursor("ready-candidates", {
+                "iteration": iteration, "after": item["candidate_token"],
+            })
+            projected = {"iteration": iteration, "candidates": [*candidates, item],
+                         "has_more": True, "next_cursor": next_cursor}
+            if len(canonical_json(projected).encode()) > 16 * 1024:
+                if not candidates:
+                    raise ConfigurationError("a READY candidate exceeds the 16 KiB response ceiling")
+                break
+            candidates.append(item)
+        has_more = len(rows) > len(candidates)
+        return {
+            "iteration": iteration, "candidates": candidates, "has_more": has_more,
+            "next_cursor": _history_cursor("ready-candidates", {
+                "iteration": iteration, "after": candidates[-1]["candidate_token"],
+            }) if has_more else None,
+        }
 
     def submit_for_docking(self, *, iteration: int, hypothesis_id: int | None, candidate_token: str,
                            rationale: str, expected_effect: str,
