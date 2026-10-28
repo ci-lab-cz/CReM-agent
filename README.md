@@ -13,6 +13,8 @@ resources. Provider credentials are never stored in run databases.
 
 ## Documentation
 
+See [CHANGELOG.md](CHANGELOG.md) for important changes and compatibility notes.
+
 | Document | Contents |
 | --- | --- |
 | [Autonomous runner](docs/autonomous-runner.md) | Bubblewrap mode, mount policy, lifecycle, session rollover and handoff, provider history, progress logs, restart and failure |
@@ -187,6 +189,99 @@ replacement, permission changes, protocol changes, and deterministic-code modifi
 > Same-user direct-library/`--local-dev` mode does not enforce the experimental trust
 > boundary and must not be used for production autonomous-agent runs.
 
+## YAML run settings
+
+`isolated-run` and `initialize_run` accept `--config FILE.yml`. Start from
+[example/run_settings.yml](example/run_settings.yml), adjust paths, and run:
+
+```bash
+crem-agent isolated-run --config /path/to/test/run_settings.yml
+# Override one setting for this invocation:
+crem-agent isolated-run --config /path/to/test/run_settings.yml --ncpu 20
+```
+
+The example includes commented CReM parameters for `grow`, `mutate`, `link`, and
+`make_cycle`. Remove entries you want the agent to choose freely.
+
+YAML keys follow CLI option names with underscores, such as `workspace_root`,
+`crem_radius`, and `max_successful_dockings`. `crem_parameters` is a nested mapping;
+repeatable `input` entries are a list of `LOGICAL_NAME=PATH` strings. Boolean flags
+use `true` or `false` (`true` supplies the flag; `false` leaves the normal default).
+Relative file/directory paths, including input and SIF paths, resolve against the
+YAML file's directory; paths supplied explicitly on the CLI retain normal CLI
+semantics. Environment-variable interpolation is not performed.
+
+Explicit CLI options override YAML, which overrides normal defaults. Lists and
+parameter maps are replaced as a whole rather than merged. Run constraints remain
+immutable: an override changing persisted constraints is rejected on resume.
+Unknown/duplicate keys, invalid types, and unsupported values fail before
+initialization. Loading YAML requires the existing PyYAML dependency from the
+docking extra. For `initialize_run`, use its own CLI settings such as `output`
+and `agent_model`; `run`, `workspace_root`, and `model` belong to `isolated-run`.
+
+## Fixed CReM constraints
+
+`initialize_run` and `isolated-run` accept these optional run constraints alongside
+the existing `--crem-db` and `--crem-set`:
+
+```bash
+--crem-db /path/to/v2.db \
+--crem-set chembl33_sa25_noalerts \
+--crem-radius 4 \
+--crem-parameters '{"grow":{"min_atoms":2,"max_atoms":4,"min_freq":5},"mutate":{"min_size":1,"max_size":5}}'
+```
+
+The database/set, fixed radius, and supplied parameter rules cannot be changed
+on resume. The service enforces them for every compatibility query, generation
+operation, and multistep path. `inspect_run_state.crem_constraints.fixed_parameters`
+exposes these rules to the agent. Unspecified parameters remain agent-selectable.
+
+Scalar values and single-element lists fix a parameter. Longer lists let the
+agent explicitly choose one allowed value per request, for example:
+
+```yaml
+crem_parameters:
+  grow:
+    min_atoms: [1, 2, 3]  # Agent must choose one; values outside this list fail.
+    max_atoms: [5]        # Fixed at 5; inherited if omitted from a request.
+    min_freq: 10          # Also fixed.
+```
+
+The service never chooses from a multi-value list on the agent's behalf. Empty
+lists and invalid choices fail validation. Chosen minimum/maximum values must
+remain compatible, and product/path provenance records concrete selected values.
+For native range parameters `link.dist` and `make_cycle.ring_size`, a bare array
+such as `[5, 8]` retains its range meaning. Use `ring_size: {choices: [5, 6]}` to
+offer discrete alternatives; this explicit form also works for scalar parameters.
+
+For a single fixed value, for example:
+
+```bash
+--crem-radius 3 --crem-parameters '{"grow":{"min_atoms":3}}'
+```
+
+The agent must use radius 3 and `grow.min_atoms=3`, but may choose a compatible
+`max_atoms` (for example, 5), `min_freq`, and other unspecified scientific
+parameters. Parameters for other operations remain agent-selectable too.
+
+Without `--crem-radius`, the agent still chooses radii 3–5. Seeds come from the
+lowest allowed radius (3 by default, 4 in this example). `min_atoms`/`max_atoms`
+bound added/linker atoms for grow/link/make_cycle; mutate's `min_size`/`max_size`
+bound the replaced fragment. These settings do not filter seed size. Specify
+compatible minimum/maximum values in requests. If only a minimum is fixed, the
+agent may choose a compatible maximum; omitting it uses the upstream default,
+and an incompatible default is rejected clearly. Other scientific CReM keyword
+arguments, including fragment-property filters such as `mw` and `logp`, may be
+supplied per operation. CReM validates those names against its database; ordinary
+parameter errors are returned as structured feedback. For a property interval use
+`mw: {range: [100, 200]}`; `mw: [100, 200]` instead offers two discrete choices.
+Callbacks, database overrides, and deterministic controls remain reserved.
+Administrator manifests can use `radius_min`, `radius_max`, and `crem_parameters`.
+
+Mutate defaults to `replace_cycles: partial_exo`. The agent may select another
+supported mode unless a run constraint fixes or limits it. The effective mode is
+recorded in generated-product/path provenance. Other operations keep their defaults.
+
 ## Context cost
 
 Provider cost is dominated by context re-read per turn, not by output. Two launcher
@@ -209,11 +304,10 @@ trimming reduced the fixed per-request floor from ~27,200 to ~10,500 tokens. See
 
 ## Budget and stopping
 
-`--max-successful-dockings` is a completion target as well as a hard upper bound. By
-default the service rejects `AGENT_STOP` while successful dockings remain; pass
-`--allow-agent-early-stop` at initialization only when early scientific stopping is an
-intentional part of the experiment. `NO_VALID_ACTIONS` and `ERROR` remain available for
-their respective terminal conditions. See [semantics](docs/semantics.md#termination).
+`--max-successful-dockings` is a completion target as well as a hard upper bound.
+Runs terminate with `BUDGET_EXHAUSTED`, `NO_VALID_ACTIONS` when no valid chemistry
+remains, or `ERROR` for an unrecoverable failure. A satisfactory score or diminishing
+returns does not justify stopping early. See [semantics](docs/semantics.md#termination).
 
 ## Analysis environments
 

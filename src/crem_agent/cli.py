@@ -13,6 +13,7 @@ from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
                           parse_json_object, translate_database_error,
                           translate_filesystem_error)
 from .config import RunConfig
+from .cli_config import parse_run_args
 from .errors import AgentToolError
 from .isolated import IsolatedRunConfig, run_isolated
 from .local_provider import DEFAULT_PREFLIGHT_SAMPLES, LocalProviderConfig
@@ -179,13 +180,22 @@ def _print(value) -> None:
     print(json.dumps(value, indent=2, sort_keys=True, default=str))
 
 
+def _add_crem_constraints(parser) -> None:
+    parser.add_argument("--crem-radius", type=int, choices=range(1, 6),
+                        help="fix the CReM radius for this run (default: agent chooses 3..5)")
+    parser.add_argument("--crem-parameters", type=parse_json_object, default={}, metavar="JSON",
+                        help='run constraints per operation; scalars fix values, lists allow choices, e.g. {"grow":{"min_atoms":[1,2]}}')
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = StructuredArgumentParser(description="Deterministic CReM agent tool layer")
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("initialize_run")
+    init.add_argument("--config", type=Path, help="YAML run settings; explicit CLI options take precedence")
     init.add_argument("--output", type=Path, required=True)
     init.add_argument("--crem-db", type=Path, required=True)
     init.add_argument("--crem-set", default="chembl33_sa25_noalerts")
+    _add_crem_constraints(init)
     init.add_argument("--backend", default="qvina")
     init.add_argument("--docking-score-direction", choices=("minimize", "maximize"))
     init.add_argument("--docking-config", type=Path)
@@ -197,10 +207,6 @@ def build_parser() -> argparse.ArgumentParser:
                       help="local vLLM reasoning effort recorded in immutable provenance")
     init.add_argument("--seed", type=int)
     init.add_argument("--max-successful-dockings", type=int, default=1000)
-    init.add_argument(
-        "--allow-agent-early-stop", action="store_true",
-        help="allow AGENT_STOP before the successful-docking target is reached",
-    )
     init.add_argument("--max-dock-batch", type=int, default=20)
     init.add_argument("--store-shortlist", type=int, default=50)
     init.add_argument("--top-n", type=int, default=100)
@@ -261,6 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="initialize/resume and run an autonomous agent in an automatic Bubblewrap sandbox",
     )
     isolated.add_argument("--run", dest="run_id", required=True)
+    isolated.add_argument("--config", type=Path, help="YAML run settings; explicit CLI options take precedence")
     isolated.add_argument(
         "--workspace-root", "--workspace", dest="workspace_root", type=Path, required=True,
         help="user-provided directory under which crem-agent creates disposable isolated state",
@@ -271,6 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     isolated.add_argument("--crem-db", type=Path, required=True)
     isolated.add_argument("--crem-set", default="chembl33_sa25_noalerts")
+    _add_crem_constraints(isolated)
     isolated.add_argument("--backend", default="qvina")
     isolated.add_argument("--docking-score-direction", choices=("minimize", "maximize"))
     isolated.add_argument("--docking-config", type=Path)
@@ -282,10 +290,6 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--seed", type=int)
     isolated.add_argument("--n-seeds", type=int, default=10)
     isolated.add_argument("--max-successful-dockings", type=int, default=1000)
-    isolated.add_argument(
-        "--allow-agent-early-stop", action="store_true",
-        help="allow AGENT_STOP before the successful-docking target is reached",
-    )
     isolated.add_argument("--max-dock-batch", type=int, default=20)
     isolated.add_argument("--store-shortlist", type=int, default=50)
     isolated.add_argument("--top-n", type=int, default=100)
@@ -409,10 +413,11 @@ def _run_isolated(config: IsolatedRunConfig):
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        args = build_parser().parse_args(argv)
+        args = parse_run_args(build_parser(), argv)
         if args.command == "initialize_run":
             kwargs = vars(args).copy()
             kwargs.pop("command")
+            kwargs.pop("config")
             input_seeds = kwargs.pop("input_seeds")
             output = kwargs.pop("output")
             backend = kwargs.pop("backend")
@@ -458,6 +463,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             if kwargs["rollover_context_tokens"] is None:
                 kwargs["rollover_context_tokens"] = 0
+            radius = kwargs.pop("crem_radius")
+            if radius is not None:
+                kwargs.update(radius_min=radius, radius_max=radius)
             if kwargs.get("ncpu") is None:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
@@ -495,9 +503,9 @@ def main(argv: list[str] | None = None) -> int:
             run_kwargs = {
                 name: getattr(args, name)
                 for name in (
-                    "crem_db", "crem_set", "docking_score_direction", "docking_config",
+                    "crem_db", "crem_set", "crem_parameters", "docking_score_direction", "docking_config",
                     "receptor", "protonation", "seed", "n_seeds", "max_successful_dockings",
-                    "allow_agent_early_stop", "max_dock_batch", "store_shortlist", "top_n",
+                    "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",
                     "max_ringless_fraction", "compatible_query_timeout_seconds",
                     "compatible_query_memory_mb", "session_rollover_every",
@@ -508,6 +516,8 @@ def main(argv: list[str] | None = None) -> int:
             run_kwargs["rollover_context_tokens"] = _rollover_context_tokens(args)
             if args.ncpu is not None:
                 run_kwargs["ncpu"] = args.ncpu
+            if args.crem_radius is not None:
+                run_kwargs.update(radius_min=args.crem_radius, radius_max=args.crem_radius)
             run_config = RunConfig(
                 output_db=state_root / args.run_id / "run.sqlite",
                 docking_backend=args.backend,

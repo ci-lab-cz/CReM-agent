@@ -13,7 +13,7 @@ from crem_agent.util import canonical_json, file_identity, utcnow
 def run_db(tmp_path):
     path = tmp_path / "run.db"
     migrate(path, utcnow())
-    crem_db = Path(__file__).parents[1] / "v2.db"
+    crem_db = (Path(__file__).parents[1] / "v2.db").resolve()
     with connect(path) as conn:
         conn.execute(
             """INSERT INTO run_metadata(id,run_start,tool_git_commit,crem_git_commit,crem_version,crem_db_path,

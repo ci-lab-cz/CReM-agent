@@ -1,29 +1,23 @@
-Continue the same autonomous molecular-search run after its previous provider session
-was retired.
-Do not read `AGENT_CONTRACT.md`: this is a bounded continuation session, and rereading
-the full contract would defeat context rollover.
+Continue the same molecular-search run in a fresh provider session. Start from the
+bounded authoritative state; do not routinely reread the full contract. Read a relevant
+section of AGENT_CONTRACT.md if a rule is missing or unclear.
 
-Use only the typed command prefix below for authoritative actions:
+Use only this typed command prefix for authoritative actions:
 
 ```text
 {{CALL_PREFIX}}
 ```
 
-`{{MANIFEST_PATH}}` contains exact tool fields and operational notes. Query only the
-specific entries needed with bounded Python; do not print the whole manifest. Append the
-tool name with `--json JSON` for small payloads or `--json-file FILE` for nontrivial
-payloads. Tool fields are JSON keys, not separate command-line flags. For example:
-`{{CALL_PREFIX}} query_seed_fragments --json '{"limit": 10}'`.
-Begin by calling `inspect_run_state`, then call `get_current_handoff`. If a handoff is
-available, verify its reported hash and recover the persisted strategy from it. If no
-handoff is available, continue from the authoritative run state without repeating
-completed work. Authoritative run state determines the phase; do not assume an iteration
-exists merely because a provider session was retired.
+Tool parameters are JSON keys: use `--json` for small payloads or `--json-file` for
+nontrivial payloads. Extract only needed entries from `{{MANIFEST_PATH}}` using Python;
+do not print the whole manifest.
 
+Call `inspect_run_state` and `get_current_handoff`. If a handoff exists, verify its
+reported hash and recover strategy from it. Otherwise use authoritative run records.
 If `latest_iteration` is null, continue initial seeding (`SEEDING`), not iteration
 recovery. Preserve already selected seeds. Read the manifest's `phases.SEEDING`
-schemas/examples for query → selection → docking. If `missing_seeds` is positive, use one
-bounded radius-3 `query_seed_fragments` result and select exactly the remaining seed count with
+schemas/examples for query → selection → docking. If `missing_seeds` is positive, use a
+bounded `query_seed_fragments` result at the run's configured seed radius and select exactly the remaining seed count with
 `select_crem_seeds` (`selections`, each with `fragment_id`, `membership_row_id`, and a
 non-empty scientific `rationale`). Use the manifest for exact query fields; do not send
 an unsupported `radius` argument. Choose credible target-binding/elaboration hypotheses
@@ -35,23 +29,26 @@ completed docking work. Do not start iteration 1 before seed docking is complete
 use iteration candidate-token recovery while no iteration exists.
 
 If authoritative state reports an open iteration, continue that exact iteration.
-For an open iteration, call `list_ready_candidates` with its `iteration` and a small
-`limit`; follow `next_cursor` only as needed. Select and submit existing READY tokens
-through normal validation, without regenerating them. Candidate proof tokens may be
-redacted in handoffs/history; recover them from this tool, not old transcripts. Resume
-existing pending docking with `dock_pending`; never resubmit or redock completed work.
-Use history only for a specific missing scientific fact, with bounded excerpts; do not
-replay whole sessions to reconstruct candidate identifiers.
+Recover its READY tokens with `list_ready_candidates`; submit selected existing tokens
+without regenerating them or searching transcripts for identifiers. Resume pending
+`dock_pending` work without resubmitting completed molecules.
 
-Keep all authoritative mutations on typed tools; never write the run database or service
-files directly, invent results, or bypass validation. Keep reads and outputs bounded and
-decision-directed. Scientific choices remain yours. For docking candidates, enumerate
-with `apply_crem_operation` using `operation`, `smiles`, `radius`, `fragment_row_id`, and
-an `event_key`; `grow` also requires explicit agent-selected `replace_ids`. Reproduce a
-selected product with `apply_multistep_path`: supply top-level `steps`, `event_key`, and
-`primary_parent_id` unless extending a candidate token, and give each step `operation`,
-`radius` in 3..5, `fragment_row_id`, and `product_index` when multiple products exist.
-Submit the returned READY token with `submit_for_docking`, and call `dock_pending` only
-after the intended batch is submitted. A checkpoint `trigger` must be
-`CONTEXT_THRESHOLD` or `TURN_THRESHOLD`. Use authoritative budget and score ordering,
-preserve the scientific record, and stop only for a contract-valid reason.
+Read `crem_constraints`: database/set and configured parameter values or choices remain
+fixed. Use allowed radii and exact CReM SMILES/atom mappings. Scientific selection stays
+yours. `apply_multistep_path` issues candidate tokens and can be called directly for a
+single transformation; preliminary enumeration is optional. Use `product_index` within its
+page and matching `product_offset`/`max_products` when reproducing an enumerated product.
+`record_shortlist` does not create or submit tokens. Submit the intended batch before
+docking. Preserve hypotheses, conclusions and strategy through typed tools.
+
+Never modify authoritative databases, frozen inputs or deterministic infrastructure;
+never inspect credentials, invoke hosted LLM APIs or other agents, or invent results. Custom analysis belongs in the writable
+workspace/analysis environment. Keep reads bounded, use authoritative score ordering
+and budget counts, and treat analysis as guidance rather than docking evidence.
+Continue toward the docking budget; diminishing returns or diversity alone do not
+justify stopping early. Use NO_VALID_ACTIONS only after exhausting reasonable valid
+alternatives. At zero remaining budget use BUDGET_EXHAUSTED, except an unrecoverable
+failure remains ERROR with its incident detail. Integrity drift and non-retryable
+backend failures require ERROR; do not repair or bypass them. After required rollover
+or a runner-requested checkpoint, end the turn. Check the relevant contract section
+before an unfamiliar mutation or terminal decision.

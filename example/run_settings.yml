@@ -1,0 +1,64 @@
+# Copy this file into a fresh test directory and adjust the input paths.
+# All relative paths are resolved from this file's directory.
+run: lta4h-sonnet-70-r0
+workspace_root: ./workspace
+state_root: ./service-runs
+
+crem_db: /data/crem/v2.db
+crem_set: chembl33_sa25_noalerts
+crem_radius: 3
+# Scalars and singleton lists fix a value; longer lists allow the agent to choose.
+# Omit an operation's entry to leave its supported parameters agent-selectable.
+crem_parameters:
+  grow:
+    # Number of atoms added to the parent.
+    min_atoms: [1, 2, 3]
+    min_freq: [5, 10]
+    # max_atoms remains agent-selectable and must match the chosen minimum.
+  mutate:
+    # Default is partial_exo. Uncomment to fix it rather than allow agent overrides.
+    # replace_cycles: partial_exo
+    # Size of the parent fragment to replace, not size of the replacement.
+    min_size: 1
+    max_size: 5
+    # Change in atom count between the replacement and the removed fragment.
+    min_inc: -2
+    max_inc: 2
+    min_freq: 5
+  link:
+    # Number of linker atoms connecting the two selected molecular parts.
+    min_atoms: [1]
+    max_atoms: [2, 4]
+    min_freq: 5
+  make_cycle:
+    # Number of linker atoms introduced during ring closure.
+    # Zero permits a direct closure without added linker atoms.
+    min_atoms: 0
+    max_atoms: 3
+    min_freq: 5
+    # Explicit choice syntax avoids ambiguity with a native [min, max] range.
+    ring_size:
+      choices: [5, 6]
+
+backend: qvina
+docking_config: ./inputs/config_qvina.yml
+receptor: ./inputs/receptor.pdbqt
+protein_h: ./inputs/protein_h.pdb
+# Optional: an existing protonation SIF path or a supported built-in name.
+# protonation: /data/tools/molgpka.sif
+input:
+  - grid.txt=./inputs/grid.txt
+  # Optional verified target facts; see example/target_info.txt for a template.
+  # - target_info.txt=./inputs/target_info.txt
+
+agent: claude
+model: sonnet
+effort: low
+seed: 9
+n_seeds: 10
+max_successful_dockings: 70
+max_dock_batch: 10
+ncpu: 10
+no_session_rollover: true
+rollover_context_size: 0
+rollover_provider_requests: 0

@@ -19,6 +19,7 @@ from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError, LocalProviderError, StateError
 from crem_agent.isolated import (
     IsolatedRunConfig,
+    _remove_private_directory,
     ProviderRuntime,
     _claim_sandbox,
     _preflight_resumed_provider,
@@ -33,6 +34,7 @@ from crem_agent.isolated import (
     _record_provider_home,
     _run_child,
     _terminate_process_group,
+    _wait_for_service,
     _validate_claude_cli_capabilities,
     discover_provider_runtime,
     preflight_isolated_provider,
@@ -806,6 +808,20 @@ def test_provider_preflight_uses_production_mount_builder(tmp_path, monkeypatch)
         "/workspace/tool/provider/codex", "native-executable",
     )
     calls = []
+    connections = []
+    real_connect = sqlite3.connect
+
+    class TrackingConnection(sqlite3.Connection):
+        was_closed = False
+
+        def close(self):
+            self.was_closed = True
+            super().close()
+
+    def tracking_connect(*args, **kwargs):
+        connection = real_connect(*args, factory=TrackingConnection, **kwargs)
+        connections.append(connection)
+        return connection
 
     def fake_builder(*args, child=None, **kwargs):
         calls.append((args, child, kwargs))
@@ -815,12 +831,14 @@ def test_provider_preflight_uses_production_mount_builder(tmp_path, monkeypatch)
         output = "Logged in using ChatGPT" if "status" in command else ""
         return SimpleNamespace(returncode=0, stdout=output)
 
+    monkeypatch.setattr("crem_agent.isolated.sqlite3.connect", tracking_connect)
     monkeypatch.setattr("crem_agent.isolated.build_bwrap_command", fake_builder)
     monkeypatch.setattr("crem_agent.isolated.subprocess.run", fake_run)
     preflight_isolated_provider(
         config, sandbox, provider_home, runtime, Path("/usr/bin/bwrap")
     )
 
+    assert connections[0].was_closed
     assert len(calls) == 3
     assert all(call[0][0] is config for call in calls)
     assert all(call[0][6] is runtime for call in calls)
@@ -1039,6 +1057,141 @@ def test_service_cleanup_kills_process_group_after_deadline(monkeypatch):
     ]
 
 
+def test_service_startup_timeout_reports_redacted_last_readiness_error(monkeypatch, tmp_path):
+    class Process:
+        exitcode = None
+
+        def is_alive(self):
+            return True
+
+    monotonic = iter((0.0, 0.0, 21.0))
+    monkeypatch.setattr("crem_agent.isolated.time.monotonic", lambda: next(monotonic))
+    monkeypatch.setattr(
+        "crem_agent.isolated.rpc_call",
+        lambda *_args: (_ for _ in ()).throw(
+            StateError("installed source differs; Authorization: Bearer test-secret")
+        ),
+    )
+
+    with pytest.raises(StateError, match="installed source differs") as error:
+        _wait_for_service(tmp_path / "agent.sock", "test-run", Process())
+    assert "test-secret" not in str(error.value)
+    assert "REDACTED" in str(error.value)
+
+
+def test_service_startup_exit_reports_child_exit_status(tmp_path):
+    class Process:
+        exitcode = 1
+
+        def is_alive(self):
+            return False
+
+    with pytest.raises(StateError, match=r"exit status 1"):
+        _wait_for_service(tmp_path / "agent.sock", "test-run", Process())
+
+
+def test_new_run_rejects_stale_scratch_without_touching_it(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="codex")
+    stale = config.workspace_root / f"crem-agent-{config.run_id}" / "work" / "analysis.txt"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("OLD_RUN")
+    executable = tmp_path / "bwrap"
+    executable.write_text("test")
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: executable)
+    monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda _path: {})
+    monkeypatch.setattr("crem_agent.isolated.discover_provider_runtime", lambda *_: None)
+    monkeypatch.setattr("crem_agent.isolated.prepare_provider_home", lambda _, home, **kwargs: home.mkdir(mode=0o700, parents=True, exist_ok=True))
+
+    with pytest.raises(ConfigurationError, match="stale scratch exists for a new run"):
+        run_isolated(config)
+
+    assert stale.read_text() == "OLD_RUN"
+    assert not config.state_root.exists()
+
+
+def test_unpublished_scratch_retries_then_publishes_and_resumes(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path, agent="codex")
+    executable = tmp_path / "bwrap"
+    executable.write_text("test")
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: executable)
+    monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda _path: {})
+    monkeypatch.setattr("crem_agent.isolated.discover_provider_runtime", lambda *_: None)
+    monkeypatch.setattr("crem_agent.isolated.prepare_provider_home", lambda _, home, **kwargs: home.mkdir(mode=0o700, parents=True, exist_ok=True))
+    monkeypatch.setattr("crem_agent.isolated._prepare_analysis_environment", lambda _path: None)
+    monkeypatch.setattr("crem_agent.isolated._verify_active_site_policy", lambda *_args: {})
+    monkeypatch.setattr("crem_agent.isolated._verify_requested_protein_h", lambda *_args: None)
+
+    class Published(Exception):
+        pass
+
+    monkeypatch.setattr(
+        "crem_agent.isolated._verify_isolation_manifest",
+        lambda *_args: (_ for _ in ()).throw(Published()),
+    )
+
+    attempts = []
+
+    def fake_preflight(_config, sandbox, *_args, **_kwargs):
+        attempts.append(sandbox)
+        if len(attempts) == 1:
+            raise ConfigurationError("temporary preflight failure")
+        return {"structured_output_preflight": {}}
+
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider", fake_preflight)
+    published = config.workspace_root / f"crem-agent-{config.run_id}"
+
+    def private_home(_agent, home, **_kwargs):
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (home / ".codex").mkdir(mode=0o700)
+        (home / ".codex" / "auth.json").write_text("{}")
+
+    monkeypatch.setattr("crem_agent.isolated.prepare_provider_home", private_home)
+
+    with pytest.raises(ConfigurationError, match="temporary preflight failure"):
+        run_isolated(config)
+    assert not published.exists()
+    assert not attempts[0].exists()
+    assert not config.state_root.exists()
+
+    def fake_initialize(store, run_id, _config, _seeds, **kwargs):
+        staging = store.root / ".test-initialization"
+        staging.mkdir(mode=0o700)
+        (staging / "metadata").mkdir(mode=0o700)
+        kwargs["prepare_private_run"](staging)
+        (staging / "run.sqlite").touch()
+        (staging / "run.sqlite").chmod(0o600)
+        os.replace(staging, store.run_dir(run_id, require_exists=False))
+
+    class FakeService:
+        metadata = {"agent_provider": "codex", "agent_model": config.model}
+
+        def __init__(self, *_args):
+            pass
+
+        @classmethod
+        def resume(cls, *_args, **_kwargs):
+            return cls()
+
+    monkeypatch.setattr("crem_agent.isolated.RunStore.initialize", fake_initialize)
+    monkeypatch.setattr("crem_agent.isolated.AgentService", FakeService)
+
+    with pytest.raises(Published):
+        run_isolated(config)
+    assert published.is_dir()
+    assert not attempts[1].exists()
+    assert (config.state_root / config.run_id / "provider-home").is_dir()
+    assert not (published / "provider-home" / "codex").exists()
+    analysis = published / "work" / "analysis.txt"
+    analysis.write_text("SAME_RUN")
+
+    with pytest.raises(Published):
+        run_isolated(config)
+    assert attempts[2] == published
+    assert analysis.read_text() == "SAME_RUN"
+
+
 def test_isolated_run_preflights_before_creating_state(tmp_path, monkeypatch):
     config = _isolated_config(tmp_path)
     executable = tmp_path / "executable"
@@ -1218,7 +1371,6 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
         "isolated-run", "--run", "r0", "--workspace", str(tmp_path / "local-scratch"),
         "--crem-db", str(crem), "--docking-config", str(docking),
         "--agent", "claude", "--model", "sonnet", "--effort", "low",
-        "--allow-agent-early-stop",
         "--protein-h", str(protein_h),
         "--active-site-margin", "3.5",
         "--input", f"reference/ligand.sdf={crem}",
@@ -1233,7 +1385,6 @@ def test_cli_builds_scheduler_neutral_isolated_configuration(tmp_path, monkeypat
     }
     assert config.agent == "claude" and config.effort == "low"
     assert config.active_site_margin_angstrom == 3.5
-    assert config.run_config.allow_agent_early_stop is True
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
@@ -1936,3 +2087,36 @@ def test_sandbox_child_receives_the_trimmed_claude_tool_surface(tmp_path):
 def test_sandbox_child_defaults_to_the_trimmed_tool_surface(tmp_path):
     config = _isolated_config(tmp_path, agent="claude")
     assert config.claude_tools == "Bash,Read,Write"
+
+
+def test_private_directory_cleanup_exhaustion_is_bounded(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    attempts = []
+    monkeypatch.setattr("crem_agent.isolated.time.sleep", lambda _: None)
+
+    def busy(path):
+        attempts.append(path)
+        raise OSError(errno.EBUSY, "busy", path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", busy)
+    with pytest.raises(OSError):
+        _remove_private_directory(directory)
+    assert len(attempts) == 10
+    assert directory.is_dir()
+
+
+def test_preflight_failure_diagnostic_redacts_provider_secrets(monkeypatch):
+    from crem_agent.isolated import _run_sandbox_preflight_command
+
+    monkeypatch.setattr(
+        'crem_agent.isolated.subprocess.run',
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=1, stdout='provider rejected api_key=synthetic-secret-123456',
+        ),
+    )
+    with pytest.raises(ConfigurationError) as error:
+        _run_sandbox_preflight_command(['/usr/bin/true'], 'local-model')
+    assert 'synthetic-secret-123456' not in str(error.value)
+    assert 'provider rejected' in str(error.value)
+    assert 'REDACTED' in str(error.value)

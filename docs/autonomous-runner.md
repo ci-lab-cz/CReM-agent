@@ -7,10 +7,9 @@ ordinary user-supplied `--workspace-root`; there is no PBS dependency or schedul
 detection. The tool creates `crem-agent-<run-id>/` below that directory and manages its
 `work`, private home, temporary area, analysis environment, run snapshot, and socket.
 Persistent authoritative state is kept separately under `--state-root/<run-id>/`.
-The configured successful-docking count is the default completion target. The service
-rejects an agent's early `AGENT_STOP` unless the run was initialized with the explicit
-`--allow-agent-early-stop` policy; inability to generate any valid action and genuine
-errors retain their separate terminal reasons.
+The configured successful-docking count is the completion target. The only terminal
+reasons are `BUDGET_EXHAUSTED`, `NO_VALID_ACTIONS` when no valid actions remain, and
+`ERROR` for an unrecoverable failure. There is no discretionary early-stop policy.
 
 The order is deliberate: validate arguments, run a Bubblewrap/user-namespace preflight,
 discover the selected provider interface, and exercise its runtime/authentication or
@@ -120,7 +119,11 @@ redacted; the agent-facing RPC response remains sanitized and non-retryable.
 For authentication, the launcher copies only the selected provider's required
 subscription file(s) into the selected provider's private sandbox home. It never mounts
 both provider directories or the full host home. Provider session/cache state persists
-there so Codex or Claude can resume its local conversation. Credential replacement uses
+in one persistent provider home owned by that run, including across scratch loss and
+rollovers. Ownership metadata is checked before reuse; homes from another run are
+rejected. New runs reject non-empty published scratch and use temporary initialization
+scratch until successful publication. Failed preflight scratch does not block a retry.
+Credential replacement uses
 verified directory descriptors and never follows agent-created destination symlinks.
 On resume, authentication is tested using a disposable copy of the run-private credential.
 For Claude this includes one minimal tool-free generation, because `auth status` alone
@@ -131,6 +134,12 @@ it replaces the run-private credential only after that copy authenticates. A fai
 fallback leaves the persistent run-private credential untouched.
 The model process can necessarily read credentials required by its own client. No API
 credential is persisted in authoritative metadata, generated contracts, or event logs.
+
+Successful new-run preflight contributes only its validated credential file to the
+persistent home. On resume, preflight first validates a disposable copy of the run's
+credential. Only an authentication failure permits retry with the host credential;
+runtime/isolation failures remain fatal. The validated credential is then atomically
+copied back. Host history, settings, memory, and caches are never copied.
 
 Native provider executables are mounted as one read-only file. A recognized official
 Node package wrapper is mounted at its package root, preserving its relative layout.
@@ -173,6 +182,10 @@ command-result-follow-up sequence. Other backends retain their existing payload 
 For remote providers, `--local-reasoning-api openai` enables standard reasoning
 settings without declaring a vLLM backend. Preflight output allowance and an extra
 command/result exchange are also explicit options; see [MetaCentrum models](metacentrum.md).
+Initialization logs distinguish SQLite failures using the database paths, SQLite error
+code/name, and a credential-redacted traceback. Service readiness failures report an
+early child exit status or the last bounded, redacted RPC error instead of only a
+generic startup timeout.
 
 The authoritative boundary manifest distinguishes this mode as
 `same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported
@@ -271,8 +284,11 @@ fresh provider session is registered. Read-only inspection remains available, an
 most recently retired session may still terminate the run before its replacement is
 registered. The runner consults SQLite before every resume, so a crash after retirement
 but before updating disposable `orchestrator.json` cannot accidentally resume the old
-session. The new session receives a short instruction to read the contract, inspect the
-run, retrieve the current handoff, and verify its hash. Use
+session. The new session receives a bounded continuation prompt with its typed command
+prefix: inspect the run, retrieve the current handoff, and verify its hash. It reads
+relevant contract sections only when a rule is missing or unclear, rather than routinely
+loading the full contract. Both handoff retrieval and the compact state summary select
+the same eligible continuation. Use
 `--session-rollover-every N` for a wider boundary or `--no-session-rollover` to disable
 completed-iteration rollover. To disable the separate mid-iteration triggers too, set
 `--rollover-context-size 0 --rollover-provider-requests 0`. No rollover is created once

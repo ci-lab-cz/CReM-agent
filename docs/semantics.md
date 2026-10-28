@@ -97,11 +97,11 @@ the agent cannot relax them, and they hold identically in isolated and same-user
 - At `remaining == 0` the reason must be `BUDGET_EXHAUSTED`, unless an unrecoverable
   failure is why the run is terminating, in which case `ERROR` is kept with its incident
   detail. Budget exhaustion is recorded separately as run state, so `ERROR` never hides
-  it and `BUDGET_EXHAUSTED` never hides a failure. `AGENT_STOP` and `NO_VALID_ACTIONS`
-  are rejected at `remaining == 0`.
-- By default the service also rejects `AGENT_STOP` while successful dockings remain;
-  initialize with `--allow-agent-early-stop` when early scientific stopping is an
-  intended part of the experiment.
+  it and `BUDGET_EXHAUSTED` never hides a failure. `NO_VALID_ACTIONS` is rejected at
+  `remaining == 0`.
+- The only accepted reasons are `BUDGET_EXHAUSTED`, `NO_VALID_ACTIONS`, and `ERROR`.
+  A satisfactory score or diminishing returns does not justify stopping before the
+  successful-docking target.
 - Read-only inspection remains available after stopping. Custom analysis is stored with
   `analysis_scope='POSTHOC'` and cannot change the final run record.
 

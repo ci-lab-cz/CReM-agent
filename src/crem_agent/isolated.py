@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import hashlib
 import logging
 import math
 import multiprocessing
@@ -1388,14 +1389,22 @@ def _wait_for_service(socket_path: Path, run_id: str, process: multiprocessing.P
     last_error = None
     while time.monotonic() < deadline:
         if not process.is_alive():
-            raise StateError("job-local deterministic service exited during startup")
+            raise StateError(
+                "job-local deterministic service exited during startup "
+                f"(exit status {process.exitcode})"
+            )
         try:
             rpc_call(socket_path, run_id, "inspect_run_state", {})
             return
         except Exception as exc:
             last_error = exc
             time.sleep(0.05)
-    raise StateError("job-local deterministic service did not become ready") from last_error
+    detail = ""
+    if last_error is not None:
+        message = redact_secret_text(str(last_error)).replace("\n", " ").strip()
+        if message:
+            detail = f"; last readiness error: {message[:512]}"
+    raise StateError(f"job-local deterministic service did not become ready{detail}") from last_error
 
 
 def _private_bwrap_command(command: list[str], arguments: list[str]) -> tuple[list[str], int]:
@@ -1508,7 +1517,7 @@ def _run_sandbox_preflight_command(command: list[str], purpose: str, *,
         if arguments_fd is not None:
             os.close(arguments_fd)
     if check and completed.returncode != 0:
-        detail = " ".join((completed.stdout or "").split())[:500]
+        detail = " ".join(redact_secret_text(completed.stdout or "").split())[:500]
         raise ConfigurationError(
             f"isolated {purpose} preflight failed" + (f": {detail}" if detail else "")
         )

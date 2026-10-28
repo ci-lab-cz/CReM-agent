@@ -12,6 +12,7 @@ from rdkit import Chem
 
 from .chemistry import canonical_smiles, mol_from_smiles, properties
 from .errors import AgentToolError, ChemistryError, ConfigurationError, QueryTooBroadError
+from .crem_parameters import parameter_choices, validate_parameters, validate_radii
 from .crem_sqlite import crem, connect_immutable, get_db_info, validate_sealed_database
 
 OPERATIONS = ("mutate", "grow", "link", "make_cycle")
@@ -56,6 +57,7 @@ def _compatible_query_worker(connection, request: dict) -> None:
             request["path"], request["fragment_set"], request["radius_min"], request["radius_max"],
             compatible_query_timeout_seconds=request["timeout_seconds"],
             compatible_query_memory_mb=request["memory_mb"],
+            fixed_parameters=request.get("fixed_parameters", {}),
         )
         last_reported = -1
         last_report_time = 0.0
@@ -111,14 +113,38 @@ def _quote_identifier(value: str) -> str:
     return '"' + value + '"'
 
 
+def _crem_products(function, *args, **kwargs):
+    """Expose upstream argument errors without hiding unexpected defects."""
+    try:
+        yield from function(*args, **kwargs)
+    except (ValueError, TypeError) as exc:
+        message = str(exc)
+        parameter_error = (
+            isinstance(exc, ValueError) and message.startswith((
+                "Column ", "Column(s) ", "Value for ", "dist must ",
+                "ring_size must ", "replace_cycles must ",
+            ))
+        ) or (isinstance(exc, TypeError) and any(marker in message for marker in (
+            "got an unexpected keyword argument", "got multiple values for keyword argument",
+            "got multiple values for argument",
+        )))
+        if parameter_error:
+            raise ConfigurationError(f"invalid CReM parameters: {message}") from exc
+        raise
+
+
 class CReMDatabase:
     def __init__(self, path: Path | str, fragment_set: str, radius_min: int = 3, radius_max: int = 5,
                  compatible_query_timeout_seconds: float = 360.0,
-                 compatible_query_memory_mb: int = 8192):
+                 compatible_query_memory_mb: int = 8192, fixed_parameters: dict | None = None):
         self.path = Path(path).resolve()
         self.fragment_set = fragment_set
         self.radius_min = radius_min
         self.radius_max = radius_max
+        validate_radii(radius_min, radius_max)
+        self.seed_radius = radius_min
+        validate_parameters(fixed_parameters if fixed_parameters is not None else {})
+        self.fixed_parameters = json.loads(json.dumps(fixed_parameters if fixed_parameters is not None else {}))
         self.compatible_query_timeout_seconds = float(compatible_query_timeout_seconds)
         self.compatible_query_memory_mb = int(compatible_query_memory_mb)
         if self.compatible_query_timeout_seconds <= 0:
@@ -154,6 +180,8 @@ class CReMDatabase:
         return {**self.info, "selected_set": self.fragment_set,
                 "database_path": str(self.path), "database_access": "READ_ONLY_EXTERNAL_PINNED",
                 "allowed_radii": list(range(self.radius_min, self.radius_max + 1)),
+                "seed_radius": self.seed_radius,
+                "fixed_parameters": self.fixed_parameters,
                 "operations": list(OPERATIONS),
                 "compatible_query_limits": {
                     "timeout_seconds": self.compatible_query_timeout_seconds,
@@ -172,14 +200,14 @@ class CReMDatabase:
             raise ConfigurationError("offset must be non-negative")
         set_col = _quote_identifier(self.fragment_set)
         with self._connect() as conn:
-            # Initial seeds are deliberately drawn only from radius3. A global
+            # Seeds use the lowest allowed radius (3 by default). A global
             # GROUP BY across this multi-billion-row table takes minutes, so page
             # eligible rowids deterministically and deduplicate capped molecules
             # in memory.
             scan = max((offset + limit) * 2, 100)
             while True:
                 by_radius = []
-                for radius in (3,):
+                for radius in (self.seed_radius,):
                     by_radius.append([dict(row) for row in conn.execute(
                         f"""SELECT r.rowid AS membership_row_id,{radius} AS membership_radius,
                                    f.core_smi_id AS fragment_id,f.core_smi,h.smi AS capped_smiles,
@@ -214,21 +242,21 @@ class CReMDatabase:
                 scan *= 2
 
     def seed_fragment(self, fragment_id: int, membership_row_id: int) -> dict:
-        """Validate and return one exact radius-3 seed membership by rowid."""
+        """Validate one exact membership in the run's seed-radius table by rowid."""
         set_col = _quote_identifier(self.fragment_set)
         with self._connect() as conn:
             row = conn.execute(
                 f"""SELECT f.*,f.core_smi_id AS fragment_id,h.smi AS capped_smiles,
                            r.rowid AS membership_row_id,
-                           3 AS membership_radius,r.{set_col} AS frequency
-                    FROM radius3 r JOIN frags f ON f.core_smi_id=r.core_smi_id
+                           {self.seed_radius} AS membership_radius,r.{set_col} AS frequency
+                    FROM radius{self.seed_radius} r JOIN frags f ON f.core_smi_id=r.core_smi_id
                     JOIN frags_h h ON h.core_smi_h_id=f.core_smi_h_id
                     WHERE r.rowid=? AND r.core_smi_id=? AND r.{set_col}>0""",
                 (membership_row_id, fragment_id),
             ).fetchone()
         if row is None:
             raise ConfigurationError(
-                f"fragment {fragment_id} is not the supplied radius-3 membership in the selected set"
+                f"fragment {fragment_id} is not the supplied radius-{self.seed_radius} membership in the selected set"
             )
         return dict(row)
 
@@ -295,6 +323,7 @@ class CReMDatabase:
         request = {
             "path": str(self.path), "fragment_set": self.fragment_set,
             "radius_min": self.radius_min, "radius_max": self.radius_max,
+            "fixed_parameters": self.fixed_parameters,
             "timeout_seconds": self.compatible_query_timeout_seconds,
             "memory_mb": self.compatible_query_memory_mb, "query": query,
         }
@@ -434,8 +463,8 @@ class CReMDatabase:
         limit: int = 50, offset: int = 0,
     ) -> None:
         self._validate_operation(operation, radius, second_smiles)
+        self._effective_parameters(operation, parameters)
         self._require_agent_site(operation, replace_ids, replace_ids_2)
-        self._validate_parameters(operation, parameters)
         if not 1 <= limit <= 500 or offset < 0:
             raise ConfigurationError("limit must be 1..500 and offset must be non-negative")
 
@@ -484,8 +513,8 @@ class CReMDatabase:
         offset: int = 0,
     ) -> dict:
         self._validate_operation(operation, radius, second_smiles)
+        parameters = self._effective_parameters(operation, parameters)
         self._require_agent_site(operation, replace_ids, replace_ids_2)
-        self._validate_parameters(operation, parameters)
         if not 1 <= max_products <= 1000 or offset < 0:
             raise ConfigurationError("max_products must be 1..1000 and offset must be non-negative")
         record = self._radius_records(radius, [fragment_row_id])
@@ -516,6 +545,7 @@ class CReMDatabase:
                 "product_smiles": canonical_smiles(product), "reaction": reaction, "frequency": frequency,
                 "fragment_row_id": fragment_row_id, "fragment_id": record[0]["fragment_id"],
                 "fragment_smiles": record[0]["fragment_smiles"], "radius": radius, "operation": operation,
+                "parameters": parameters,
             })
         if not output and examined == 0:
             raise ChemistryError("selected fragment is not compatible with the requested CReM operation/site")
@@ -603,24 +633,55 @@ class CReMDatabase:
 
     def _generate(self, *, operation: str, smiles: str, radius: int, second_smiles: str | None,
                   replace_ids, replace_ids_2, protected_ids=None, protected_ids_2=None, parameters: dict, filter_func):
-        self._validate_parameters(operation, parameters)
+        parameters = self._effective_parameters(operation, parameters)
         mol = mol_from_smiles(smiles)
-        parameters = dict(parameters)
+        # JSON represents upstream's native range tuples as arrays.
+        for name in ("dist", "ring_size"):
+            if isinstance(parameters.get(name), list):
+                parameters[name] = tuple(parameters[name])
+        for name, value in parameters.items():
+            if isinstance(value, dict) and set(value) == {"range"}:
+                parameters[name] = tuple(value["range"])
         min_freq = parameters.pop("min_freq", 0)
         common = dict(db_name=str(self.path), radius=radius, min_freq=min_freq, set_names=self.fragment_set,
                       return_rxn=True, return_rxn_freq=True, ncores=1, seed=0xF00D,
                       filter_func=filter_func, **parameters)
         if operation == "mutate":
-            return crem.mutate_mol(mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
+            return _crem_products(crem.mutate_mol, mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
         if operation == "grow":
-            return crem.grow_mol(mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
+            return _crem_products(crem.grow_mol, mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
         if operation == "link":
-            return crem.link_mols(mol, mol_from_smiles(second_smiles), replace_ids_1=replace_ids,
+            return _crem_products(crem.link_mols, mol, mol_from_smiles(second_smiles), replace_ids_1=replace_ids,
                                   replace_ids_2=replace_ids_2, protected_ids_1=protected_ids,
                                   protected_ids_2=protected_ids_2, **common)
-        return crem.make_cycle(mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
+        return _crem_products(crem.make_cycle, mol, replace_ids=replace_ids, protected_ids=protected_ids, **common)
+
+    def _effective_parameters(self, operation: str, parameters: dict | None) -> dict:
+        if parameters is None:
+            parameters = {}
+        if not isinstance(parameters, dict):
+            raise ConfigurationError("CReM parameters must be an object")
+        effective = dict(parameters)
+        for name, rule in self.fixed_parameters.get(operation, {}).items():
+            choices = parameter_choices(name, rule)
+            if choices is not None and len(choices) > 1:
+                if name not in effective:
+                    raise ConfigurationError(f"CReM {operation}.{name}: choose one configured allowed value explicitly")
+                if effective[name] not in choices:
+                    raise ConfigurationError(f"CReM {operation}.{name} is outside the allowed values for this run")
+            else:
+                fixed = choices[0] if choices is not None else rule
+                if name in effective and effective[name] != fixed:
+                    raise ConfigurationError(f"CReM {operation} parameters are fixed for this run: {name}")
+                effective[name] = fixed
+        if operation == "mutate":
+            effective.setdefault("replace_cycles", "partial_exo")
+        self._validate_parameters(operation, effective)
+        validate_parameters({operation: effective}, check_defaults=True, allow_choices=False)
+        return effective
 
     def _validate_radius(self, radius: int) -> None:
+        validate_radii(radius, radius)
         if not self.radius_min <= radius <= self.radius_max:
             raise ConfigurationError(f"radius must be in {self.radius_min}..{self.radius_max}; no fallback is performed")
 

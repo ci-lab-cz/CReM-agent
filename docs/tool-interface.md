@@ -82,13 +82,84 @@ queries and fragments, credential fields, and identifying local paths are remove
 package versions, remote repository paths, requested revisions, and commit IDs are
 retained.
 
+## Run-owned CReM constraints
+
+Run settings can be supplied as `crem-agent isolated-run --config run.yml` or
+`crem-agent initialize_run --config init.yml`. The YAML mapping uses each command's
+CLI option names with underscores. `crem_parameters` is a mapping keyed by operation,
+not an embedded JSON string. Explicit CLI values replace the corresponding YAML
+value, including entire parameter mappings or input lists. Relative paths in YAML
+resolve against that file's directory. Unknown keys, duplicate aliases, malformed
+YAML, and invalid value types are rejected before initialization. See
+[the example settings](../example/run_settings.yml) and
+[README configuration rules](../README.md#yaml-run-settings).
+
+At initialization, `--crem-db` and `--crem-set` select the database and set for
+the whole run. `--crem-radius N` optionally fixes one radius (1–5); without it,
+the agent chooses within the default range 3–5. `--crem-parameters` accepts a JSON
+object keyed by operation, for example:
+
+```json
+{"grow":{"min_atoms":3},"mutate":{"min_size":1,"max_size":5}}
+```
+
+Scalar rules fix supplied parameters. In this example the agent may choose
+`grow.max_atoms=5` and any other unspecified supported scientific parameters.
+`grow.min_atoms` must remain 3. With `--crem-radius 3`, every query and path step
+must also use radius 3. Existing reserved deterministic controls remain unavailable.
+
+`inspect_run_state.crem_constraints` reports `selected_set`, `allowed_radii`,
+`seed_radius`, and `fixed_parameters`. The agent must inspect these constraints
+before proposing chemistry. The service injects omitted fixed values and rejects
+conflicting values before compatibility queries or generation; the same policy
+applies in query workers and every multistep transformation. Effective parameters
+are retained in generated-product/path provenance. Resume restores the saved
+constraints and rejects requests to change them.
+
+Parameter rules can also be lists. A singleton such as `min_atoms: [2]` behaves
+like the fixed scalar `2`. Multiple values such as `min_atoms: [1, 2, 3]` require
+the agent to supply one concrete member in each request; omission or a value
+outside the list is rejected. The service never selects an alternative itself.
+The same rules propagate to query workers, multistep paths, and resumed runs.
+Concrete selected parameters are recorded in product/path provenance. Both
+chosen and fixed values are checked against the operation's accepted types and
+minimum/maximum bounds.
+
+For `link.dist` and `make_cycle.ring_size`, bare arrays retain their upstream
+range meaning and are converted to native tuples when calling CReM. Use the
+unambiguous rule `{"choices": [5, 6]}` to offer individual sizes instead, or
+`{"choices": [[5, 8], [9, 12]]}` to offer whole ranges. Empty choice lists,
+malformed rules, and invalid members are rejected at configuration time.
+
+Grow, link, and make_cycle use `min_atoms`/`max_atoms` for added/linker atoms;
+mutate uses `min_size`/`max_size` for the replaced fragment. These parameters do
+not constrain seed size. If only one bound is fixed, the agent must choose a
+compatible other bound or accept the upstream default; incompatible bounds fail
+validation. Known argument types, nonfinite values, and every `replace_cycles`
+choice are validated before initialization. Other scientific keywords are passed
+to CReM, including database-defined fragment-property filters; there is no
+signature-only name allowlist. Expected upstream argument/property errors become
+structured `ConfigurationError` feedback, while unexpected defects still raise.
+Reserved deterministic controls cannot be overridden.
+
+When omitted, `mutate.replace_cycles` defaults to `partial_exo`. An explicit
+request or run constraint takes precedence. Multi-value run constraints still
+require an explicit agent choice, even if the default is an allowed member.
+The effective mode is recorded alongside the other transformation parameters.
+
+Use `{"range": [100, 200]}` as a property-filter value to pass a native CReM
+interval, or a scalar for equality. Bare scalar-property lists in configuration
+remain discrete choices. A choice list may also contain explicit range objects.
+Selected values and intervals are retained in JSON provenance; interval objects
+are converted to tuples only when invoking CReM.
+
 ## Seed selection
 
 `select_crem_seeds` inserts the complete requested seed batch atomically. A selection must
-include integer `fragment_id` and `membership_row_id` values from a radius-3
-`query_seed_fragments` result, plus a non-empty string `rationale`. The service assigns
-exactly one reproducible random stereoisomer when a selected or user-supplied seed has
-unassigned stereochemistry.
+include the `fragment_id` and `membership_row_id` from the run's seed-radius `query_seed_fragments`
+result. The seed table uses the lowest allowed radius: 3 by default, or the fixed
+radius when supplied. The service assigns exactly one reproducible random stereoisomer when a selected
+or user-supplied seed has unassigned stereochemistry.
 
 `inspect_run_state` reports `seeds`, `required_seeds`, and `missing_seeds`, so autonomous
 clients can size the required batch without a probing mutation.

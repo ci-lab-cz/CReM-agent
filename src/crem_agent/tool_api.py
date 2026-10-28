@@ -44,6 +44,7 @@ def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], fro
 
 
 TOOL_PARAM_SCHEMAS = {
+    "list_ready_candidates": _schema("iteration", "limit cursor"),
     **{name: _schema() for name in (
         "inspect_run_state", "resume_run", "inspect_crem_db", "get_budget_status",
         "get_top100_status", "get_current_handoff", "get_provider_usage", "summary",

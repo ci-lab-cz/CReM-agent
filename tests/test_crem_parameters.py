@@ -19,6 +19,7 @@ def database():
     database.radius_max = 5
     database.path = Path("unused-no-database-access")
     database.fragment_set = "test_set"
+    database.fixed_parameters = {}
     return database
 
 
@@ -61,7 +62,7 @@ def test_size_defaults_and_property_filters_are_not_rewritten(database, monkeypa
         return iter(())
 
     monkeypatch.setattr(crem, function, generate)
-    filters = {"mw": [0, 200], "logp": [-1, 3], "min_freq": 4}
+    filters = {"mw": {"range": [0, 200]}, "logp": {"range": [-1, 3]}, "min_freq": 4}
     parameters = {**filters, **(size if explicit else {})}
     assert list(database._generate(
         operation=operation, smiles="CCO", radius=3,
@@ -69,7 +70,8 @@ def test_size_defaults_and_property_filters_are_not_rewritten(database, monkeypa
         replace_ids=[0], replace_ids_2=[0] if operation == "link" else None,
         parameters=parameters, filter_func=None,
     )) == []
-    assert all(captured[key] == value for key, value in parameters.items())
+    assert all(captured[key] == (tuple(value["range"]) if isinstance(value, dict) else value)
+               for key, value in parameters.items())
     for key in {"min_atoms", "max_atoms", "min_size", "max_size", "min_inc", "max_inc"}:
         if key not in parameters:
             assert key not in captured  # Keep CReM's defaults rather than inserting new bounds.

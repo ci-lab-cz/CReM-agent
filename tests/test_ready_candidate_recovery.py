@@ -3,7 +3,7 @@ import pytest
 from crem_agent.autonomous import _tool_manifest
 from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.schema import connect
-from crem_agent.service import _history_cursor
+from crem_agent.service import AgentService, _history_cursor
 from crem_agent.tool_api import MUTATING_TOOLS, dispatch_tool
 from crem_agent.util import canonical_json
 from conftest import issue_candidate_token
@@ -172,3 +172,42 @@ def test_successor_retrieves_and_submits_original_token_without_history(
         assert conn.execute("SELECT COUNT(*) FROM agent_generation_events").fetchone()[0] == len(before["agent_generation_events"])
         assert conn.execute("SELECT COUNT(*) FROM agent_provider_sessions WHERE retirement_reason='HARD_CONTEXT_REFUSAL'").fetchone()[0] == 1
     assert "list_ready_candidates" in calls and "submit_for_docking" in calls
+
+
+def test_restarted_service_recovers_original_token_without_regeneration(run_db, repo, monkeypatch):
+    service, iteration = _setup(run_db, repo)
+    monkeypatch.setattr(service.crem, "apply_path", _fake_path)
+    applied = service.apply_path(primary_parent_id="seed-01", steps=[{
+        "operation": "grow", "radius": 3, "fragment_row_id": 1,
+    }])
+    before = _scientific_rows(run_db)
+    successor = AgentService(run_db)
+    monkeypatch.setattr(successor.crem, "apply_path", lambda *_a, **_k: pytest.fail("lookup replayed chemistry"))
+    page = dispatch_tool(successor, "list_ready_candidates", {"iteration": iteration})
+    assert page["candidates"][0]["candidate_token"] == applied["candidate_token"]
+    assert _scientific_rows(run_db) == before
+    # Submission still performs the existing authoritative validation replay.
+    monkeypatch.setattr(successor.crem, "apply_path", _fake_path)
+    mol_id = successor.submit_for_docking(
+        iteration=iteration, hypothesis_id=None, candidate_token=applied["candidate_token"],
+        rationale="recover existing candidate", expected_effect="test",
+    )
+    assert repo.molecule(mol_id)["molecule"]["smi"] == applied["candidate_smiles"]
+    assert successor.list_ready_candidates(iteration=iteration)["candidates"] == []
+    with pytest.raises(StateError, match="non-ready"):
+        successor.submit_for_docking(iteration=iteration, hypothesis_id=None,
+                                     candidate_token=applied["candidate_token"],
+                                     rationale="duplicate", expected_effect="test")
+
+
+
+def test_lookup_rejects_closed_iteration_and_stopped_run(run_db, repo):
+    service, iteration = _setup(run_db, repo)
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_iterations SET status='COMPLETE'")
+    with pytest.raises(StateError):
+        service.list_ready_candidates(iteration=iteration)
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET final_stop_reason='ERROR'")
+    with pytest.raises(StateError):
+        service.list_ready_candidates(iteration=iteration)

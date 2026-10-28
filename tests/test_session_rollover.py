@@ -17,6 +17,13 @@ SESSION_1 = "session-00000001"
 SESSION_2 = "session-00000002"
 
 
+@pytest.fixture(autouse=True)
+def _enable_rollover_for_rollover_tests(run_db):
+    """These lifecycle cases exercise an explicitly enabled rollover policy."""
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=1")
+
+
 def _state(**extra):
     return {
         "current_strategy": {"approach": "test focused growth"},
@@ -140,6 +147,23 @@ def test_finish_iteration_atomically_retires_session_and_builds_handoff(run_db, 
         ).fetchone()[0]
     assert tuple(session) == ("RETIRED", iteration)
     assert snapshot == 1
+
+
+def test_default_policy_keeps_the_provider_session_active(run_db, repo):
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=0")
+    iteration = repo.start_iteration()["iteration_id"]
+    service = AgentService(run_db)
+    _register(service)
+
+    result = service.finish_iteration(
+        iteration, observation="observed", conclusion="complete",
+        ranking_method={}, state=_state(),
+    )
+
+    assert result["session_rollover_required"] is False
+    assert service.get_current_handoff() is None
+    assert service.list_provider_sessions()["sessions"][0]["status"] == "ACTIVE"
 
 
 def test_rollover_failure_rolls_back_iteration_snapshot_and_session(run_db, repo, monkeypatch):

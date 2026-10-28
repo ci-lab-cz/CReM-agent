@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,9 @@ from .tool_api import (ALLOWED_TOOLS, ALIAS_TOOLS as _ALIAS_TOOLS, RUNNER_MANAGE
                        PATH_STEP_REQUIRED_TYPES, PATH_STEP_OPTIONAL_TYPES,
                        dispatch_tool, validate_tool_params)
 from .util import canonical_json, sanitize_provider_event, utcnow
+
+
+_MAX_PROVIDER_EVENT_CHARS = 24 * 1024 * 1024
 
 
 _SAFE_ENV_NAMES = frozenset({
@@ -246,13 +250,13 @@ _TOOL_NOTES = {
     ),
     "select_crem_seeds": (
         "selections must contain exactly the missing seed count; each item has fragment_id, "
-        "membership_row_id from its radius-3 query_seed_fragments result, rationale, "
+        "membership_row_id from its run-configured seed-radius query_seed_fragments result, rationale, "
         "and optional metrics; unassigned stereochemistry is sampled automatically"
     ),
     "inspect_fragment": (
         "detailed fragment/environment record at one required explicit radius; seeding does not need it, so do not "
         "use it to rank or revalidate seeds, because query_seed_fragments already returns the authoritative "
-        "radius-3 membership and select_crem_seeds revalidates that exact row"
+        "seed-radius membership and select_crem_seeds revalidates that exact row"
     ),
     "query_compatible_fragments": (
         "requires an agent-selected replace_ids atom set (and replace_ids_2 plus second_smiles for link); "
@@ -264,17 +268,21 @@ _TOOL_NOTES = {
         + CREM_SIZE_GUIDANCE
     ),
     "apply_crem_operation": (
+        "optional preliminary enumeration when inspecting alternative products helps selection; "
         "enumerates products for one fragment_row_id and agent-selected site; fragment_id, membership_row_id and "
         "fragment_row_id are different identifiers, and application requires the exact fragment_row_id returned or "
         "inspected for this operation; production requires event_key, reused only for an idempotent retry of the "
-        "identical request; it does not create a candidate token: pass the same operation/site/fragment fields to "
-        "apply_multistep_path and select the enumerated product with its zero-based product_index (and matching "
-        "product_offset when paging); apply_multistep_path is the token issuer; scope is IN_RUN or POSTHOC, while "
-        "CReM constraints belong in parameters; see query_compatible_fragments notes for operation-specific size fields"
+        "identical request; it does not create or submit a candidate token; to reproduce an enumerated product, "
+        "use apply_multistep_path with the same operation/site/fragment/parameter fields; "
+        "scope is IN_RUN or POSTHOC, while CReM constraints "
+        "belong in parameters"
     ),
     "apply_multistep_path": (
+        "may be called directly without preliminary enumeration, including for a single transformation; "
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
-        "zero-based product_index choices (with product_offset when continuing a product page); requires event_key "
+        "zero-based product_index choices within a page; when reproducing enumeration, match product_offset to "
+        "apply_crem_operation.offset and preserve max_products; explicit product_index is required for multiple "
+        "products, truncated pages or a nonzero offset; requires event_key "
         "(reused only for an idempotent retry of the identical request) "
         "and primary_parent_id unless extending candidate_token; each step operates on the exact selected product "
         "of its preceding step, so choose atom IDs and compatible rows for that intermediate rather than for the "
@@ -298,8 +306,7 @@ _TOOL_NOTES = {
     ),
     "record_shortlist": (
         "candidates are incremental unique rows with candidate_smiles, reason and optional source_mol_ids, path, "
-        "metrics, rank, selected; this records an advisory note only and neither creates a candidate token nor "
-        "submits anything for docking"
+        "metrics, rank, selected; advisory only: neither creates a candidate token nor submits for docking"
     ),
     "filter_candidates": (
         "smiles is a list; optional rejection_contexts is an aligned list carrying event_key/token/hypothesis/path"
@@ -312,8 +319,7 @@ _TOOL_NOTES = {
     ),
     "submit_for_docking": (
         "submits the concrete automatically stereo-assigned molecule bound to one READY server candidate_token "
-        "after deterministic replay; use the exact candidate_token returned by apply_multistep_path, the only "
-        "tool that issues READY candidate tokens"
+        "after deterministic replay; use the exact candidate_token issued by apply_multistep_path"
     ),
     "dock_seeds": "terminally docks only iteration-0 seed rows with the frozen protocol",
     "dock_pending": (
@@ -364,8 +370,7 @@ _TOOL_NOTES = {
         "mapping data, receptor contents, interaction selection, and analysis runtime match; returns compact exact "
         "interaction-type and residue counts rather than raw occurrences; in isolated mode the service automatically "
         "uses the immutable archived protein_h.pdb when supplied, so do not pass receptor; "
-        "iteration optionally links an existing optimization iteration: before iteration 1, "
-        "omit iteration or use null for seed analysis; do not invent an iteration ID"
+        "for seed analysis before iteration 1, omit iteration or use null; never invent an iteration ID"
     ),
     "get_interaction_details": (
         "retrieves stable bounded pages from a stored ProLIF analysis without recalculation; residues view groups "
@@ -391,11 +396,10 @@ _TOOL_NOTES = {
         "succeeds"
     ),
     "stop_run": (
-        "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
+        "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, or ERROR; detail is optional; "
         "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED unless an "
         "unrecoverable failure is why the run is terminating, in which case use ERROR and keep its "
-        "incident detail; AGENT_STOP and NO_VALID_ACTIONS are rejected at remaining=0, and AGENT_STOP "
-        "before then is rejected unless the run was explicitly initialized with allow_agent_early_stop; "
+        "incident detail; NO_VALID_ACTIONS is rejected at remaining=0; "
         "budget exhaustion is recorded separately as run state, so neither reason hides the other"
     ),
 }
@@ -573,6 +577,30 @@ def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False
             "Persisted link steps require second_source_id in root source_mol_ids, not second_smiles."
         ),
     }
+    tools["apply_multistep_path"]["example"] = {
+        "iteration": 1,
+        "event_key": "example-path-0001",
+        "primary_parent_id": "<parent_mol_id>",
+        "source_mol_ids": ["<parent_mol_id>", "<second_source_mol_id>"],
+        "steps": [
+            {"operation": "grow", "radius": 3, "fragment_row_id": 101,
+             "replace_ids": [0], "parameters": {},
+             "product_index": 1, "product_offset": 5, "max_products": 5},
+            {"operation": "link", "radius": 3, "fragment_row_id": 202,
+             "replace_ids": [2], "replace_ids_2": [0],
+             "second_source_id": "<second_source_mol_id>", "parameters": {},
+             "product_index": 0, "product_offset": 0, "max_products": 5},
+        ],
+    }
+    tools["apply_multistep_path"]["example_notes"] = (
+        "Syntax only, not a chemistry recommendation: replace all example IDs, sites, radii and parameters "
+        "with valid choices under the run constraints, and use the current iteration and a fresh event_key. "
+        "Each step uses the exact preceding product; choose its sites/compatible row for that intermediate. "
+        "If reproducing enumeration, retain its max_products and map offset to product_offset; product_index "
+        "is zero-based within that page (1 selects its second product), not a global index. "
+        "For link, second_source_id names a persisted molecule in source_mol_ids; replace_ids_2 uses that "
+        "molecule's atom IDs. Do not put smiles/second_smiles inside persisted steps."
+    )
     # import_artifact and export_readonly_snapshot are RPC-boundary operations owned by
     # the service process. Same-user --local-dev calls dispatch straight into the library
     # and cannot reach them, so advertising them there would offer unusable tools.
@@ -608,7 +636,7 @@ def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False
         }),
         ("submit_for_docking", {
             "iteration": 1, "hypothesis_id": 1, "candidate_token": "<returned_READY_candidate_token>",
-            "rationale": "<distinct experimental role>", "expected_effect": "<hypothesis prediction>",
+            "rationale": "<expected docking benefit>", "expected_effect": "<hypothesis prediction>",
             "event_key": "example-submit",
         }),
         ("dock_pending", {"iteration": 1}),
@@ -1300,7 +1328,8 @@ class AutonomousRunner:
             self._register_provider_session(session_id, model, token)
         try:
             exit_code, _discovered, telemetry = self._run_turn(
-                state, checkpoint_prompt, session_token=token,
+                state, f'Set `trigger` to "{reason}" for this checkpoint.\n\n{checkpoint_prompt}',
+                session_token=token,
             )
         except HardContextRefusalError:
             if self.config.agent != "local":
@@ -1312,9 +1341,8 @@ class AutonomousRunner:
             int(state.get("provider_requests_since_rollover", 0))
             + telemetry["provider_requests"]
         )
-        # Preserve the largest observed per-request context size so the retirement
-        # record reflects why this checkpoint was requested, including usage emitted
-        # by the checkpoint turn itself.
+        # Retain checkpoint-turn usage for diagnostics without changing the trigger
+        # that originally caused this checkpoint request.
         state["observed_context_tokens"] = max(
             int(state.get("observed_context_tokens", 0)),
             int(telemetry["observed_context_tokens"]),
@@ -1653,6 +1681,11 @@ class AutonomousRunner:
                 except ProcessLookupError:
                     pass
                 process.wait(timeout=10)
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             raise
         finally:
             selector.close()

@@ -462,6 +462,7 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
     crem_database = CReMDatabase(
         config.crem_db, config.crem_set, config.radius_min, config.radius_max,
         config.compatible_query_timeout_seconds, config.compatible_query_memory_mb,
+        fixed_parameters=config.crem_parameters,
     )
     migrate(config.output_db, utcnow())
     _initialization_stage("after_migration")
@@ -679,6 +680,7 @@ class AgentService:
             self.metadata["radius_min"], self.metadata["radius_max"],
             stored_config.get("compatible_query_timeout_seconds", 360.0),
             stored_config.get("compatible_query_memory_mb", 8192),
+            fixed_parameters=stored_config.get("crem_parameters", {}),
         )
 
     @property
@@ -707,16 +709,16 @@ class AgentService:
                 "max_dock_batch": expected.max_dock_batch, "radius_min": expected.radius_min, "radius_max": expected.radius_max,
                 "compatible_query_timeout_seconds": expected.compatible_query_timeout_seconds,
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
-                "allow_agent_early_stop": expected.allow_agent_early_stop,
                 "session_rollover_every": expected.session_rollover_every,
                 "rollover_context_tokens": expected.rollover_context_tokens,
                 "agent_provider_config": expected.agent_provider_config,
+                "crem_parameters": expected.crem_parameters,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
             for key, expected_value in comparisons.items():
-                if key == "allow_agent_early_stop":
-                    actual = bool(stored_config.get(key, False))
+                if key == "crem_parameters":
+                    actual = stored_config.get(key, {})
                 elif key.startswith("compatible_query_"):
                     actual = stored_config.get(key)
                 elif key == "session_rollover_every":
@@ -1561,14 +1563,16 @@ class AgentService:
     @staticmethod
     def _current_handoff_record(conn):
         """Select one current handoff while retaining the latest rollover record."""
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
         rollover = conn.execute(
             "SELECT * FROM agent_session_rollovers ORDER BY completed_iteration DESC LIMIT 1"
         ).fetchone()
         checkpoint = conn.execute(
-                """SELECT c.* FROM agent_session_checkpoints c
-                   JOIN agent_iterations i ON i.iteration_id=c.iteration_id
-                   WHERE i.status NOT IN ('COMPLETE','FAILED','ABORTED')
-                   ORDER BY c.checkpoint_id DESC LIMIT 1"""
+            """SELECT c.* FROM agent_session_checkpoints c
+               JOIN agent_iterations i ON i.iteration_id=c.iteration_id
+               WHERE i.status NOT IN ('COMPLETE','FAILED','ABORTED')
+               ORDER BY c.checkpoint_id DESC LIMIT 1"""
         ).fetchone()
         if checkpoint is not None and (
             rollover is None or checkpoint["created_at"] >= rollover["created_at"]
@@ -2105,6 +2109,7 @@ class AgentService:
 
     def inspect_run_state(self) -> dict:
         with connect(self.db_path, readonly=True) as conn:
+            conn.execute("BEGIN")
             seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
             docked_seeds = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
             iteration = conn.execute(
@@ -2205,6 +2210,12 @@ class AgentService:
             )
         return {
             "seeds": seeds,
+            "crem_constraints": {
+                "selected_set": self.metadata["crem_set"],
+                "allowed_radii": list(range(self.metadata["radius_min"], self.metadata["radius_max"] + 1)),
+                "seed_radius": self.metadata["radius_min"],
+                "fixed_parameters": json.loads(self.metadata["config_json"]).get("crem_parameters", {}),
+            },
             "required_seeds": int(run_state["n_seeds"]),
             "missing_seeds": max(int(run_state["n_seeds"]) - int(seeds), 0),
             "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),
@@ -3577,12 +3588,12 @@ class AgentService:
             return self._top_status(conn)
 
     def stop_run(self, reason: str, detail: str | None = None) -> dict:
-        if reason not in {"BUDGET_EXHAUSTED", "NO_VALID_ACTIONS", "AGENT_STOP", "ERROR"}:
-            raise ConfigurationError("invalid stop reason")
+        if reason not in {"BUDGET_EXHAUSTED", "NO_VALID_ACTIONS", "ERROR"}:
+            raise ConfigurationError("reason must be BUDGET_EXHAUSTED, NO_VALID_ACTIONS, or ERROR")
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT final_stop_reason,final_diversity_json,max_successful_dockings,config_json "
+                "SELECT final_stop_reason,final_diversity_json,max_successful_dockings "
                 "FROM run_metadata WHERE id=1"
             ).fetchone()
             successful = self.repo.generated_success_count(conn)
@@ -3607,14 +3618,6 @@ class AgentService:
                 raise StateError(
                     "the successful-docking budget is exhausted; stop with BUDGET_EXHAUSTED, "
                     f"or ERROR for an unrecoverable failure, not {reason}"
-                )
-            allow_early_stop = bool(
-                json.loads(existing["config_json"]).get("allow_agent_early_stop", False)
-            )
-            if reason == "AGENT_STOP" and remaining != 0 and not allow_early_stop:
-                raise StateError(
-                    "AGENT_STOP is disabled while the successful-docking target remains; "
-                    "continue the run or use NO_VALID_ACTIONS/ERROR when applicable"
                 )
             summary = self.summary()
             now = utcnow()

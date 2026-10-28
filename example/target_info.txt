@@ -1,0 +1,28 @@
+Optional target-specific context
+
+Replace the placeholders with verified information before supplying this file.
+Omit sections with no relevant information; do not present guesses as facts.
+Residue numbers and chain IDs must correspond to the supplied protein structure.
+
+Target identity
+- Protein name and accession: <name; accession>
+- Structure and chain: <structure ID; chain; construct or mutations if relevant>
+
+Binding-site facts
+- Experimentally supported catalytic/binding residues: <residues; evidence source>
+- Relevant cofactors, metals, or conserved waters: <identifiers; evidence source>
+- Relevant structural state: <apo/holo; missing residues; known preparation caveats>
+
+Experimental context
+- Assay pH and conditions, if known: <conditions; evidence source>
+- Additional campaign objective, if any: <objective beyond improving docking>
+
+Uncertainty
+- Unverified binding hypotheses: <hypothesis, explicitly labelled as uncertain>
+- Limitations of the supplied structure: <known limitations>
+
+Sources
+- <publication DOI or URL supporting the statements above>
+
+These notes provide context, not measured interactions for newly generated molecules.
+Evaluate proposed interactions against the supplied structures and docking results.

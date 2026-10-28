@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .errors import ConfigurationError
+from .crem_parameters import validate_parameters, validate_radii
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,6 @@ class RunConfig:
     agent_model: str | None = None
     seed: int | None = None
     max_successful_dockings: int = 1000
-    allow_agent_early_stop: bool = False
     max_dock_batch: int = 20
     store_shortlist: int = 50
     top_n: int = 100
@@ -36,6 +36,7 @@ class RunConfig:
     max_ringless_fraction: float = 0.10
     radius_min: int = 3
     radius_max: int = 5
+    crem_parameters: dict = field(default_factory=dict)
     n_seeds: int = 10
     ncpu: int = field(default_factory=lambda: len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
     max_path_steps: int | None = None
@@ -71,8 +72,8 @@ class RunConfig:
             raise ConfigurationError("store_shortlist must be non-negative")
         if self.min_top_scaffolds > self.top_n:
             raise ConfigurationError("min_top_scaffolds cannot exceed top_n")
-        if (self.radius_min, self.radius_max) != (3, 5):
-            raise ConfigurationError("this specification requires the fixed radius range 3..5")
+        validate_radii(self.radius_min, self.radius_max)
+        validate_parameters(self.crem_parameters)
         if self.max_path_steps is not None and self.max_path_steps <= 0:
             raise ConfigurationError("max_path_steps must be positive or omitted")
         if self.compatible_query_timeout_seconds <= 0:
