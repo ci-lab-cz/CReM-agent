@@ -20,6 +20,37 @@ def test_gpu_uses_backend_specific_concurrency():
     assert allocate_docking_cpus(20, 5, "vina-gpu").dock_in_parallel == 2
 
 
+def test_selected_docking_allocation_is_reported_and_persisted(repo, tmp_path):
+    add_seed(repo)
+    repo.start_iteration()
+    add_candidate(repo, 1, "CCCO")
+    add_candidate(repo, 1, "CCCCO")
+    config = tmp_path / "dock.yml"
+    config.write_text("script_file: /bin/true\n")
+
+    class SelectedAdapter(EasyDockAdapter):
+        def dock(self, db_path, mol_ids, allocation):
+            selected = allocate_docking_cpus(allocation.ncpu_total, 1, self.backend)
+            self.selected_allocation = type(allocation)(
+                allocation.n_molecules_to_dock, allocation.ncpu_total,
+                selected.ncpu_per_complex, selected.dock_in_parallel,
+            )
+            for mol_id in mol_ids:
+                yield mol_id, None, "not docked in allocation test", False
+
+    result = dock_pending(repo, 1, 8, "qvina", SelectedAdapter("qvina", config))
+    assert result["allocation"] == {
+        "n_molecules_to_dock": 2, "ncpu_total": 8,
+        "ncpu_per_complex": 5, "dock_in_parallel": 1,
+    }
+    with connect(repo.path, readonly=True) as conn:
+        row = conn.execute(
+            "SELECT n_molecules_to_dock,ncpu_per_complex,dock_in_parallel "
+            "FROM agent_iterations WHERE iteration_id=1"
+        ).fetchone()
+    assert tuple(row) == (2, 5, 1)
+
+
 def test_fake_docking_updates_same_rows(repo):
     add_seed(repo); repo.start_iteration(); mid = add_candidate(repo, 1, "CCCO")
     result = dock_pending(repo, 1, 8, "qvina", FakeDockingAdapter())
@@ -231,6 +262,8 @@ def test_sif_protonation_uses_easydock_12_file_protocol(repo, tmp_path, monkeypa
         @staticmethod
         def docking(mols, dock_func, dock_config, ncpu):
             assert len(list(mols)) == 1
+            assert ncpu == 1
+            assert yaml.safe_load(Path(dock_config).read_text())["ncpu"] == 9
             return iter(())
 
     monkeypatch.setattr(
@@ -245,7 +278,7 @@ def test_sif_protonation_uses_easydock_12_file_protocol(repo, tmp_path, monkeypa
         lambda backend: (easydock_database, Runner, SimpleNamespace(mol_dock=None)),
     )
 
-    results = list(adapter.dock(repo.path, [first, second], allocate_docking_cpus(2, 2, "qvina")))
+    results = list(adapter.dock(repo.path, [first, second], allocate_docking_cpus(8, 2, "qvina")))
 
     command, kwargs = commands[0]
     assert command[:2] == ["/usr/bin/apptainer", "run"]
