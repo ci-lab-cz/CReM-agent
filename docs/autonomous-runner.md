@@ -128,6 +128,11 @@ Unknown script/wrapper layouts are rejected rather than exposing a broad package
 environment, project, or home directory. The in-namespace runtime and authentication
 checks are decisive and fail closed without a local-development fallback.
 
+Initialization logs distinguish SQLite failures using the database paths, SQLite error
+code/name, and a credential-redacted traceback. Service readiness failures report an
+early child exit status or the last bounded, redacted RPC error instead of only a
+generic startup timeout.
+
 The authoritative boundary manifest distinguishes this mode as
 `same-user-bubblewrap`; it records the resolved Bubblewrap executable, digest, reported
 version, and mount-policy version. A resumed run refuses a different executable or

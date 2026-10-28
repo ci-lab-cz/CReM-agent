@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import venv
 from dataclasses import dataclass
 from pathlib import Path
@@ -1156,14 +1157,22 @@ def _wait_for_service(socket_path: Path, run_id: str, process: multiprocessing.P
     last_error = None
     while time.monotonic() < deadline:
         if not process.is_alive():
-            raise StateError("job-local deterministic service exited during startup")
+            raise StateError(
+                "job-local deterministic service exited during startup "
+                f"(exit status {process.exitcode})"
+            )
         try:
             rpc_call(socket_path, run_id, "inspect_run_state", {})
             return
         except Exception as exc:
             last_error = exc
             time.sleep(0.05)
-    raise StateError("job-local deterministic service did not become ready") from last_error
+    detail = ""
+    if last_error is not None:
+        message = redact_secret_text(str(last_error)).replace("\n", " ").strip()
+        if message:
+            detail = f"; last readiness error: {message[:512]}"
+    raise StateError(f"job-local deterministic service did not become ready{detail}") from last_error
 
 
 def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = None
@@ -1510,14 +1519,24 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
                 _record_provider_home(staging, config, final_home,
                                       provider_preflight_metadata)
 
-            store.initialize(
-                config.run_id, config.run_config, config.input_seeds,
-                additional_inputs=config.scientific_inputs or {},
-                isolation_mode="same-user-bubblewrap",
-                isolation_metadata=bwrap_provenance,
-                active_site_margin_angstrom=config.active_site_margin_angstrom,
-                prepare_private_run=prepare_private_run,
-            )
+            try:
+                store.initialize(
+                    config.run_id, config.run_config, config.input_seeds,
+                    additional_inputs=config.scientific_inputs or {},
+                    isolation_mode="same-user-bubblewrap",
+                    isolation_metadata=bwrap_provenance,
+                    active_site_margin_angstrom=config.active_site_margin_angstrom,
+                    prepare_private_run=prepare_private_run,
+                )
+            except sqlite3.Error as exc:
+                LOGGER.error(
+                    "SQLite failure during initialize-run run_id=%s run_db=%s crem_db=%s "
+                    "sqlite_errorcode=%s sqlite_errorname=%s\n%s",
+                    config.run_id, run_dir / "run.sqlite", config.run_config.crem_db,
+                    getattr(exc, "sqlite_errorcode", None), getattr(exc, "sqlite_errorname", None),
+                    redact_secret_text(traceback.format_exc()),
+                )
+                raise
             # The published run already owns its provider home. Do not publish
             # the disposable home used for subscription preflight.
             _remove_private_directory(provider_home)
