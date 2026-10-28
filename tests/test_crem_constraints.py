@@ -83,7 +83,7 @@ def test_effective_parameters_inherit_fixed_and_allow_unspecified(database):
     assert database._effective_parameters("grow", {"min_freq": 7, "symmetry_fixes": True}) == {
         **POLICY["grow"], "symmetry_fixes": True}
     assert database._effective_parameters("mutate", {"min_size": 2, "max_rel_size": 0.5}) == {
-        "min_size": 2, "max_rel_size": 0.5}
+        "min_size": 2, "max_rel_size": 0.5, "replace_cycles": "partial_exo"}
 
 
 def test_fixed_minimum_does_not_fix_unspecified_maximum():
@@ -336,7 +336,37 @@ def test_unknown_property_gets_upstream_structured_feedback():
 def test_non_signature_keywords_are_left_to_upstream_validation():
     database = CReMDatabase(DB, SET)
     assert database._effective_parameters("mutate", {"min_atoms": "not-a-column"}) == {
-        "min_atoms": "not-a-column"}
+        "min_atoms": "not-a-column", "replace_cycles": "partial_exo"}
+
+
+def test_mutate_cycle_default_is_passed_to_crem_and_recorded(monkeypatch):
+    database = CReMDatabase(DB, SET)
+    captured = {}
+
+    def mutate(mol, **kwargs):
+        captured.update(kwargs)
+        return iter([("CCN", "reaction", 10)])
+
+    monkeypatch.setattr("crem_agent.crem_adapter.crem.mutate_mol", mutate)
+    monkeypatch.setattr(database, "_radius_records", lambda *_: [{
+        "fragment_id": 1, "fragment_smiles": "N[*:1]"}])
+    result = database.apply(operation="mutate", smiles="CCO", radius=3,
+                            fragment_row_id=1, replace_ids=[2])
+    assert captured["replace_cycles"] == "partial_exo"
+    assert result["products"][0]["parameters"]["replace_cycles"] == "partial_exo"
+    assert "replace_cycles" not in database._effective_parameters("grow", {})
+
+
+def test_mutate_cycle_default_can_be_overridden_but_cannot_bypass_policy():
+    database = CReMDatabase(DB, SET)
+    assert database._effective_parameters("mutate", {"replace_cycles": "no"}) == {"replace_cycles": "no"}
+    fixed = CReMDatabase(DB, SET, fixed_parameters={"mutate": {"replace_cycles": ["forced"]}})
+    assert fixed._effective_parameters("mutate", {}) == {"replace_cycles": "forced"}
+    choices = CReMDatabase(DB, SET, fixed_parameters={"mutate": {"replace_cycles": ["no", "forced"]}})
+    with pytest.raises(ConfigurationError, match="choose one.*explicitly"):
+        choices._effective_parameters("mutate", {})
+    with pytest.raises(ConfigurationError, match="outside the allowed"):
+        choices._effective_parameters("mutate", {"replace_cycles": "partial_exo"})
 
 
 @pytest.mark.parametrize("error", [

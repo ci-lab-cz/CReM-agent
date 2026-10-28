@@ -637,6 +637,8 @@ class CReMDatabase:
                 if name in effective and effective[name] != fixed:
                     raise ConfigurationError(f"CReM {operation} parameters are fixed for this run: {name}")
                 effective[name] = fixed
+        if operation == "mutate":
+            effective.setdefault("replace_cycles", "partial_exo")
         validate_parameters({operation: effective}, check_defaults=True, allow_choices=False)
         return effective
 
