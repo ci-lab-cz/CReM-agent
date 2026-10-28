@@ -125,7 +125,7 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     for choice in ("parents", "atom sites", "CReM operations", "compatible fragments",
                    "exploration/exploitation", "ProLIF", "hypotheses"):
         assert choice in contract
-    assert "The infrastructure must not make those choices." in contract
+    assert "The infrastructure must not make your scientific choices." in contract
     assert "propose fragment row IDs directly" in contract
     assert "or methods you invent" in contract
     assert f"{tmp_path}/bin/python" in contract
@@ -1428,9 +1428,97 @@ def test_authoritative_claude_tool_surface_is_checked_before_session_recovery(
     assert state["claude_tools"] == "Bash,Read,Write"
 
 
-def test_contract_tells_the_agent_how_to_recover_backgrounded_output(tmp_path):
-    """The trimmed tool surface has no Monitor/TaskOutput, so redirection is required."""
+def test_contract_does_not_promise_automatic_background_reinvocation(tmp_path):
+    """Waiting must use supported provider mechanisms, not an assumed runner trigger."""
     contract = _flat(_contract("run-1", "crem-agent call --run run-1", tmp_path))
-    assert "Redirect any command that may outlast one tool call to a workspace file" in contract
-    assert "re-invoked automatically when it exits" in contract
-    assert "instead of polling" in contract
+    assert "supported wait/continuation mechanism" in contract
+    assert "save large outputs to workspace files" in contract
+    assert "avoid busy polling" in contract
+    assert "re-invoked automatically when it exits" not in contract
+
+
+def test_contract_guides_informative_experiments_without_forcing_batch_or_operation(tmp_path):
+    contract = _flat(_contract("run-1", "crem-agent call --run run-1", tmp_path))
+    for guidance in (
+        "Radius controls chemical-environment matching, not fragment size or spatial reach",
+        "`min_inc`/`max_inc` for net atom-count change",
+        "`apply_multistep_path` issues READY candidate tokens",
+        "Preliminary enumeration is optional",
+        "can be called directly for a single transformation",
+        "preserve its transformation and page settings",
+        "Prioritize candidates plausibly expected to improve authoritative docking performance",
+        "Briefly explain the expected benefit in the existing rationale",
+        "The per-iteration allowance is a maximum",
+        "record that scientific reason",
+        "Do not add weak candidates merely to fill it",
+        "Generation failures alone do not justify a short batch",
+        "Reuse existing analyses",
+        "unresolved question that could change candidate selection",
+        "otherwise proceed to the justified docking experiment",
+    ):
+        assert guidance in contract
+    assert "normally fill it" not in contract
+    assert "experimental purpose" not in contract
+    assert "consider a matched counterexample" not in contract
+    assert "Do not impose an operation quota" in contract
+    assert "remaining" in contract and "BUDGET_EXHAUSTED" in contract
+    assert "never override them" in contract
+
+
+def test_manifest_explains_product_paging_and_seed_analysis():
+    from crem_agent.autonomous import _tool_manifest
+
+    tools = _tool_manifest()["tools"]
+    path = tools["apply_multistep_path"]["notes"]
+    assert "zero-based product_index choices within a page" in path
+    assert "match product_offset" in path and "preserve max_products" in path
+    assert "nonzero offset" in path
+    assert "directly without preliminary enumeration, including for a single transformation" in path
+    assert "optional preliminary enumeration" in tools["apply_crem_operation"]["notes"]
+    assert "does not create or submit a candidate token" in tools["apply_crem_operation"]["notes"]
+    assert "advisory only" in tools["record_shortlist"]["notes"]
+    assert "exact candidate_token" in tools["submit_for_docking"]["notes"]
+    assert "omit iteration or use null" in tools["analyze_interactions"]["notes"]
+    rollover = _flat(_load_template("rollover_prompt"))
+    assert "single transformation; preliminary enumeration is optional" in rollover
+
+
+def test_checkpoint_prompt_explains_json_field_shapes():
+    prompt = _flat(_load_template("checkpoint_prompt"))
+    assert "`current_strategy` object" in prompt
+    assert "`next_step_priorities` list" in prompt
+    assert "optional `important_evidence` list" in prompt
+    assert "optional `in_flight` object" in prompt
+
+
+def test_compact_contract_preserves_policy_without_learning_or_reporting_quotas(tmp_path):
+    contract = _flat(_contract("run-1", "crem-agent call --run run-1", tmp_path))
+    for obsolete in (
+        "Prefer candidates that distinguish hypotheses",
+        "useful matched-parent comparisons",
+        "two promising parent-derived moieties",
+        "retrievals are recorded as provenance",
+        "Use `AGENT_STOP` only for your own scientific decision",
+    ):
+        assert obsolete not in contract
+    assert "hypotheses for expected improvements" in contract
+    assert "recorded control" in contract  # Scientific discretion is retained.
+    assert "allow_agent_early_stop" not in contract
+    assert "AGENT_STOP" not in contract
+    assert "otherwise" in contract.lower()
+    assert "Do not link molecules merely because both score well" in contract
+    assert "CReM-compatible sites" in contract
+    assert "record inputs, methods/parameters, package provenance, deterministic seeds" in contract
+    assert "scaffold-aware splits where applicable" in contract
+    assert "limitations and the decision informed" in contract
+    assert contract.count("Preliminary enumeration is optional") == 1
+
+
+def test_contract_allows_bounded_seed_refinement_and_limits_stopping_autonomy(tmp_path):
+    contract = _flat(_contract("run-1", "crem-agent call --run run-1", tmp_path))
+    assert "whether valid actions remain" in contract
+    assert "Termination must follow the three permitted stop reasons" in contract
+    assert "when evidence warrants stopping" not in contract
+    assert "retrieve another page or refine only when needed to select credible seeds" in contract
+    assert "Select directly from returned membership rows" in contract
+    assert "from one bounded `query_seed_fragments` result" not in contract

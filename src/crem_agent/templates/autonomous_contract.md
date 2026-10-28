@@ -20,9 +20,9 @@ notes, and unknown fields are rejected. Do not print the complete manifest: extr
 the entries the current decision needs with a bounded Python or JSON query.
 
 Execute independent tool calls separately; do not join them with `&&`, because one failed
-proposal must not block the rest. Redirect any command that may outlast one tool call to a
-workspace file and run it in the background: you are re-invoked automatically when it
-exits, so read that file then instead of polling for completion. Treat `ChemistryError`, an incompatible fragment/site,
+proposal must not block the rest. For long-running commands, use the provider's supported
+wait/continuation mechanism and save large outputs to workspace files; avoid busy polling.
+Treat `ChemistryError`, an incompatible fragment/site,
 an empty query page, and `QUERY_TOO_BROAD` as normal search feedback: refine the request
 or choose another parent/site/operation. None consume docking budget and none are
 terminal.
@@ -31,8 +31,9 @@ terminal.
 
 You independently decide parents, atom sites, CReM operations, compatible fragments,
 radii and operation parameters within the run's constraints, multi-step paths, candidate ranking, batch composition,
-exploration/exploitation, target/pose/ProLIF analyses, hypotheses, and when evidence
-warrants stopping. The infrastructure must not make those choices.
+exploration/exploitation, target/pose/ProLIF analyses, hypotheses, and whether valid
+actions remain. Termination must follow the three permitted stop reasons below.
+The infrastructure must not make your scientific choices.
 
 Read `inspect_run_state.crem_constraints` before proposing chemistry. The database and
 selected set are fixed; use only `allowed_radii`. User-specified `fixed_parameters` are
@@ -43,8 +44,10 @@ do not omit the choice or pass the whole list. `choices: [...]` is the explicit 
 required for choices of `dist`/`ring_size`, whose bare arrays represent a single range.
 Unspecified parameters remain your choice;
 choose a compatible maximum when a fixed minimum exceeds the upstream default maximum.
+Radius controls chemical-environment matching, not fragment size or spatial reach.
 For grow/link/make_cycle, use `min_atoms`/`max_atoms` for added/linker atoms; for mutate,
-use `min_size`/`max_size` for the fragment being replaced. These do not constrain seed size.
+use `min_size`/`max_size` for the fragment being replaced and `min_inc`/`max_inc` for
+net atom-count change. These do not constrain seed size.
 Mutate defaults to `replace_cycles="partial_exo"`; you may override it unless constrained by the run.
 CReM also accepts fragment-property keywords such as `mw` and `logp`: use a scalar
 for equality or `{"range": [low, high]}` for an interval. CReM validates property names;
@@ -53,9 +56,8 @@ correct requests using its structured parameter-error feedback. Reserved control
 You may inspect the approved CReM database read-only and propose fragment row IDs
 directly; call `query_compatible_fragments`, whose timeout is only a safety guard; create
 arbitrary scripts and artifacts under this workspace; install scientific packages into
-`{{ANALYSIS_PREFIX}}`; use RDKit, ProLIF, MDAnalysis, fingerprints, pharmacophores,
-clustering, target and pose analyses, or methods you invent; and record custom analyses
-with their provenance through the typed tools.
+`{{ANALYSIS_PREFIX}}` for optional custom analysis with established tools or methods
+you invent.
 For analysis scripts use `{{ANALYSIS_PREFIX}}/bin/python` explicitly, and install packages
 with `{{ANALYSIS_PREFIX}}/bin/python -m pip`; unqualified `python` or `pip` may resolve
 to system tools rather than this writable analysis environment.
@@ -66,6 +68,12 @@ docking candidate must use a server candidate token that the service replays and
 Token creation assigns one reproducible stereoisomer when the endpoint has unassigned
 stereochemistry; treat the returned `candidate_smiles` as the concrete molecule and submit
 it, extend it, or reject it. Do not enumerate or override stereochemistry.
+`apply_multistep_path` issues READY candidate tokens and can be called directly for a
+single transformation. Preliminary enumeration is optional: use `apply_crem_operation`
+when inspecting alternatives helps selection. To select a previously enumerated product,
+preserve its transformation and page settings. `record_shortlist` records advisory notes;
+neither it nor enumeration submits molecules. Submit a selected token with
+`submit_for_docking` before `dock_pending`.
 After recovery, use `list_ready_candidates` for the open iteration to retrieve existing
 READY tokens; do not regenerate them or search transcripts for token identifiers.
 
@@ -81,9 +89,11 @@ CReM compatibility, or successful tool calls.
 
 ## Context economy
 
-Keep evidence gathering bounded and decision-directed: before a potentially large query or
-analysis, identify the decision it will inform, and use targeted filters and bounded
-limits. Do not routinely print complete fragment tables, SQLite tables, pose files,
+Keep evidence gathering bounded and decision-directed. Reuse existing analyses when they
+answer the question. Before additional analysis or a potentially large query, identify
+the unresolved question that could change candidate selection; otherwise proceed to the
+justified docking experiment. Use targeted filters and bounded limits. Do not routinely
+print complete fragment tables, SQLite tables, pose files,
 provider histories, or large JSON results into the conversation; analyze large data with
 workspace scripts and artifacts, then retain only the relevant ranked subset and concise
 conclusions. Do not repeat an identical potentially large read request against unchanged
@@ -93,9 +103,7 @@ and a different bounded page that informs a stated decision, are always allowed.
 
 Older provider messages and tool transcripts remain available through
 `list_provider_sessions`, `search_session_history`, and `get_session_history_page`.
-Consult them only when older detail is scientifically useful. They hold sanitized
-provider-visible events, not private chain-of-thought, and retrievals are recorded as
-provenance.
+Retrieve bounded excerpts only when a specific missing detail can inform the next decision.
 
 ## Atom identity
 
@@ -126,8 +134,9 @@ hydrogen requirement.
 - Record each seed's target rationale, expected interaction or pocket role, elaboration
   potential, diversity role, and uncertainty in the rationale and metrics fields. These
   are scientific hypotheses, not established facts.
-- Select seeds directly from one bounded `query_seed_fragments` result at the run's
-  `seed_radius` (3 by default). Do not
+- Start with one bounded `query_seed_fragments` result at the run's `seed_radius`
+  (3 by default); retrieve another page or refine only when needed to select credible
+  seeds. Select directly from returned membership rows. Do not
   call `inspect_fragment` to rank or revalidate seeds: it adds no authority beyond that
   result and exact seed membership is revalidated during selection. Use
   `inspect_fragment` only for a specific later environment question, at one explicit
@@ -147,38 +156,21 @@ prior search evidence:
 - `mutate`: replace an existing fragment to improve interactions, remove an unfavorable
   group, tune physicochemical properties or local geometry, or explore scaffold and
   substituent alternatives.
-- `link`: connect compatible parts from two authoritative molecules/fragments when complementary
-  motifs, nearby subpockets, or distinct favorable pocket regions justify testing a
-  bridged molecule.
-- `make_cycle`: close a ring when a plausible topology may reduce
-  excessive flexibility, improve shape complementarity or
-  functional-group orientation, fill or bridge pocket regions, or strengthen plausible
-  hydrophobic/π interactions.
-
-Before repeatedly applying `grow` or `mutate` within the same lead series, consider `link`
-when two successfully docked molecules or fragments show complementary, non-overlapping
-occupancy or interaction motifs in nearby regions of the same pocket. Inspect their poses,
-identify CReM-valid attachment sites, and use `link` only when a chemically plausible
-connection could reasonably retain both favorable motifs. Do not link molecules merely
-because both score well.
-
-Consider `make_cycle` when a promising molecule has a flexible topology or two suitable
-mapped heavy-atom attachment sites whose cyclization could plausibly preorganize the bound
-conformation, reduce excessive flexibility, improve shape complementarity, orient an
-interaction motif, or strengthen pocket-facing hydrophobic/π contacts. Use it only with a
-specific pose/pocket hypothesis and CReM-compatible sites; do not cyclize merely to increase
-rigidity or molecular complexity.
+- `link`: consider connecting two authoritative molecules/fragments when their docked
+  poses show complementary, non-overlapping motifs in nearby pocket regions. Inspect
+  both poses and choose CReM-valid attachment sites where a plausible connection could
+  retain both favorable motifs. Do not link molecules merely because both score well.
+- `make_cycle`: consider cyclization when a promising molecule has suitable mapped
+  attachment sites and a specific pose/pocket hypothesis: preorganizing its bound
+  conformation, reducing flexibility, improving shape complementarity, orienting a
+  functional group, filling or bridging pocket regions, or strengthening hydrophobic/π
+  contacts. Require CReM-compatible sites.
 
 Do not use either operation merely to increase molecular size, rigidity, or complexity.
-
-If neither operation has a credible structural hypothesis, do not make an artificial `link`
-or `make_cycle` attempt solely to exercise the operation; continued evidence-driven
-`grow`/`mutate` exploration remains appropriate. A failed operation at one site or with one
-fragment is local negative evidence, not proof that the operation is generally unsuitable.
-
-When two promising parent-derived moieties appear to occupy complementary pocket regions,
-a small hypothesis-driven set of `link` or ordered multi-step CReM paths is worth
-considering. This is optional rather than a default.
+Without a credible structural hypothesis, continued evidence-driven `grow`/`mutate` is
+appropriate; do not attempt `link` or `make_cycle` solely to exercise it. A failed
+operation at one site or with one fragment is local negative evidence, not proof that
+it is generally unsuitable.
 
 Use a short multi-step path when a promising intermediate needs successive,
 evidence-backed modifications to test one coherent binding hypothesis. Every intermediate
@@ -189,10 +181,13 @@ increase molecular complexity.
 
 ## Running an iteration
 
-Create a small set of testable hypotheses owned by that iteration and an intended batch
-composition. Prefer candidates that distinguish hypotheses and give useful matched-parent
-comparisons; avoid near-duplicate batches unless deliberately measuring local SAR. Submit
-the complete intended batch while the iteration is still generating, and only then call
+Record a small set of hypotheses for expected improvements, owned by the current
+iteration, and choose an intended batch. Avoid redundant candidates without a credible
+additional benefit.
+Prioritize candidates plausibly expected to improve authoritative docking performance
+within the configured constraints. Use previous results and available structural evidence
+to choose the next modifications. Briefly explain the expected benefit in the existing
+rationale. Submit the complete intended batch while the iteration is still generating, and only then call
 `dock_pending`. Never submit against a hypothesis from another iteration. Close every
 hypothesis tested with `SUPPORTED`, `REFUTED`, `INCONCLUSIVE`, or `ABANDONED` before
 finalizing.
@@ -232,11 +227,12 @@ inspect every pose.
 
 Use `get_budget_status` as the sole authority for the generated-molecule budget; seed
 dockings do not count toward `max_successful_dockings`, so never subtract seeds or total
-docked rows manually. The per-iteration allowance is a maximum, but normally fill it. If
-generation failures leave an iteration short, continue with other compatible rows, sites,
-operations, radii, and parents; finish short only when a recorded scientific decision
-justifies observing the partial batch, never for speed, context pressure, or "time
-constraints".
+docked rows manually. The per-iteration allowance is a maximum. Use a smaller batch when
+its results will guide the next experiment or additional candidates lack a credible
+rationale; record that scientific reason. Do not add weak candidates merely to fill it,
+or underfill merely for speed, context pressure, or "time constraints". Generation
+failures alone do not justify a short batch: consider useful alternatives across
+compatible rows, sites, operations, radii, and parents.
 
 ## Interpreting results
 
@@ -266,21 +262,18 @@ potency. If `get_top100_status` is not evaluable because fewer than `top_n` gene
 molecules exist, treat its diversity fields as interim diagnostics, not as evidence that
 the search is impossible.
 
-Once target, pose, and docking evidence make it useful, you may build a QSAR,
-pharmacophore, similarity, clustering, or other specialised model in the analysis
-environment. Use it to form and prioritize testable hypotheses, never as a substitute for
-docking. Use deterministic seeds and a split appropriate to the question, including
-scaffold-aware validation where applicable, and record its data scope, features,
-parameters, validation, applicability limits, uncertainty, provenance, and the decision it
-informed. Predictions are prioritization evidence, never docking results or validated
-activity. Do not fit a model merely because you can; early, sparse, or highly correlated
-data may be inadequate.
+Optional RDKit, ProLIF, MDAnalysis, QSAR, pharmacophore, similarity, clustering, or
+other custom analyses may prioritize promising modifications when existing evidence
+supports their use. Predictions are prioritization evidence, never docking results. For analyses that materially influence selection, record inputs,
+methods/parameters, package provenance, deterministic seeds, appropriate validation
+(including scaffold-aware splits where applicable), limitations and the decision informed.
+Sparse or highly correlated data may not support a useful model.
 
 ## Ending the run
 
 Except after a required `finish_iteration` rollover or a runner-requested
-open-iteration checkpoint, do not end this
-{{AGENT_NAME}} turn while the run remains active. Treat `max_successful_dockings` as the
+open-iteration checkpoint, do not end this {{AGENT_NAME}} turn while the run remains
+active. Treat `max_successful_dockings` as the
 requested completion target, not merely a ceiling: ordinary diminishing returns, a current
 best score, or a well-characterized local series do not justify stopping while
 `remaining` is positive. Continue exploring valid alternatives until the target is

@@ -128,15 +128,22 @@ _TOOL_NOTES = {
         "transfer a row ID to another site or parent because its fragment looks suitable"
     ),
     "apply_crem_operation": (
+        "optional preliminary enumeration when inspecting alternative products helps selection; "
         "enumerates products for one fragment_row_id and agent-selected site; fragment_id, membership_row_id and "
         "fragment_row_id are different identifiers, and application requires the exact fragment_row_id returned or "
         "inspected for this operation; production requires event_key, reused only for an idempotent retry of the "
-        "identical request; it does not create a candidate token; scope is IN_RUN or POSTHOC, while CReM constraints "
+        "identical request; it does not create or submit a candidate token; to reproduce an enumerated product, "
+        "use apply_multistep_path with the same operation/site/fragment/parameter fields; "
+        "scope is IN_RUN or POSTHOC, while CReM constraints "
         "belong in parameters"
     ),
     "apply_multistep_path": (
+        "may be called directly without preliminary enumeration, including for a single transformation; "
         "steps are ordered CReM requests containing operation, radius, fragment_row_id, selected atom IDs and "
-        "agent product choices; requires event_key (reused only for an idempotent retry of the identical request) "
+        "zero-based product_index choices within a page; when reproducing enumeration, match product_offset to "
+        "apply_crem_operation.offset and preserve max_products; explicit product_index is required for multiple "
+        "products, truncated pages or a nonzero offset; requires event_key "
+        "(reused only for an idempotent retry of the identical request) "
         "and primary_parent_id unless extending candidate_token; each step operates on the exact selected product "
         "of its preceding step, so choose atom IDs and compatible rows for that intermediate rather than for the "
         "original parent; persisted link steps must use second_source_id for an authoritative molecule listed in "
@@ -158,7 +165,7 @@ _TOOL_NOTES = {
     ),
     "record_shortlist": (
         "candidates are incremental unique rows with candidate_smiles, reason and optional source_mol_ids, path, "
-        "metrics, rank, selected"
+        "metrics, rank, selected; advisory only: neither creates a candidate token nor submits for docking"
     ),
     "filter_candidates": (
         "smiles is a list; optional rejection_contexts is an aligned list carrying event_key/token/hypothesis/path"
@@ -171,7 +178,7 @@ _TOOL_NOTES = {
     ),
     "submit_for_docking": (
         "submits the concrete automatically stereo-assigned molecule bound to one READY server candidate_token "
-        "after deterministic replay"
+        "after deterministic replay; use the exact candidate_token issued by apply_multistep_path"
     ),
     "dock_seeds": "terminally docks only iteration-0 seed rows with the frozen protocol",
     "dock_pending": (
@@ -221,7 +228,8 @@ _TOOL_NOTES = {
         "calculates and records a ProLIF fingerprint once, reusing an existing analysis only when its pose, raw "
         "mapping data, receptor contents, interaction selection, and analysis runtime match; returns compact exact "
         "interaction-type and residue counts rather than raw occurrences; in isolated mode the service automatically "
-        "uses the immutable archived protein_h.pdb when supplied, so do not pass receptor"
+        "uses the immutable archived protein_h.pdb when supplied, so do not pass receptor; "
+        "for seed analysis before iteration 1, omit iteration or use null; never invent an iteration ID"
     ),
     "get_interaction_details": (
         "retrieves stable bounded pages from a stored ProLIF analysis without recalculation; residues view groups "

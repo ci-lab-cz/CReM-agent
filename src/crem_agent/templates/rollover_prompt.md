@@ -22,7 +22,8 @@ without regenerating them or searching transcripts for identifiers. Resume pendi
 
 Read `crem_constraints`: database/set and configured parameter values or choices remain
 fixed. Use allowed radii and exact CReM SMILES/atom mappings. Scientific selection stays
-yours. `apply_multistep_path` issues candidate tokens; use `product_index` within its
+yours. `apply_multistep_path` issues candidate tokens and can be called directly for a
+single transformation; preliminary enumeration is optional. Use `product_index` within its
 page and matching `product_offset`/`max_products` when reproducing an enumerated product.
 `record_shortlist` does not create or submit tokens. Submit the intended batch before
 docking. Preserve hypotheses, conclusions and strategy through typed tools.
