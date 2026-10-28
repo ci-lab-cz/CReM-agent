@@ -685,7 +685,6 @@ class AgentService:
                 "max_dock_batch": expected.max_dock_batch, "radius_min": expected.radius_min, "radius_max": expected.radius_max,
                 "compatible_query_timeout_seconds": expected.compatible_query_timeout_seconds,
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
-                "allow_agent_early_stop": expected.allow_agent_early_stop,
                 "session_rollover_every": expected.session_rollover_every,
                 "crem_parameters": expected.crem_parameters,
             }
@@ -694,8 +693,6 @@ class AgentService:
             for key, expected_value in comparisons.items():
                 if key == "crem_parameters":
                     actual = stored_config.get(key, {})
-                elif key == "allow_agent_early_stop":
-                    actual = bool(stored_config.get(key, False))
                 elif key.startswith("compatible_query_"):
                     actual = stored_config.get(key)
                 elif key == "session_rollover_every":
@@ -3257,12 +3254,12 @@ class AgentService:
             return self._top_status(conn)
 
     def stop_run(self, reason: str, detail: str | None = None) -> dict:
-        if reason not in {"BUDGET_EXHAUSTED", "NO_VALID_ACTIONS", "AGENT_STOP", "ERROR"}:
-            raise ConfigurationError("invalid stop reason")
+        if reason not in {"BUDGET_EXHAUSTED", "NO_VALID_ACTIONS", "ERROR"}:
+            raise ConfigurationError("reason must be BUDGET_EXHAUSTED, NO_VALID_ACTIONS, or ERROR")
         with connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT final_stop_reason,final_diversity_json,max_successful_dockings,config_json "
+                "SELECT final_stop_reason,final_diversity_json,max_successful_dockings "
                 "FROM run_metadata WHERE id=1"
             ).fetchone()
             successful = self.repo.generated_success_count(conn)
@@ -3287,14 +3284,6 @@ class AgentService:
                 raise StateError(
                     "the successful-docking budget is exhausted; stop with BUDGET_EXHAUSTED, "
                     f"or ERROR for an unrecoverable failure, not {reason}"
-                )
-            allow_early_stop = bool(
-                json.loads(existing["config_json"]).get("allow_agent_early_stop", False)
-            )
-            if reason == "AGENT_STOP" and remaining != 0 and not allow_early_stop:
-                raise StateError(
-                    "AGENT_STOP is disabled while the successful-docking target remains; "
-                    "continue the run or use NO_VALID_ACTIONS/ERROR when applicable"
                 )
             summary = self.summary()
             now = utcnow()

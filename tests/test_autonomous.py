@@ -868,7 +868,7 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
         if tool == "register_provider_session":
             return {"status": "ACTIVE"}
         assert tool == "summary"
-        return {"stop_reason": "AGENT_STOP"}
+        return {"stop_reason": "ERROR"}
 
     monkeypatch.setattr("crem_agent.autonomous.rpc_call", fake_call)
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
@@ -1226,7 +1226,7 @@ def test_manifest_stop_run_note_agrees_with_the_contract_and_service(tmp_path, m
     # The ERROR exception the contract and stop_run() both implement.
     assert "unless an unrecoverable failure" in note
     assert "use ERROR and keep its" in note
-    assert "AGENT_STOP and NO_VALID_ACTIONS are rejected at remaining=0" in note
+    assert "NO_VALID_ACTIONS is rejected at remaining=0" in note
     assert "budget exhaustion is recorded separately as run state" in note
     # The note must not restate the superseded absolute rule.
     assert "reason must be BUDGET_EXHAUSTED;" not in note

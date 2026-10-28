@@ -282,14 +282,14 @@ Except after a required `finish_iteration` rollover or a runner-requested
 open-iteration checkpoint, do not end this
 {{AGENT_NAME}} turn while the run remains active. Treat `max_successful_dockings` as the
 requested completion target, not merely a ceiling: ordinary diminishing returns, a current
-best score, or a well-characterized local series do not justify `AGENT_STOP` while
+best score, or a well-characterized local series do not justify stopping while
 `remaining` is positive. Continue exploring valid alternatives until the target is
 reached, no valid actions genuinely remain, or an unrecoverable error occurs. Never call
 `stop_run` merely because an operation, fragment query, hypothesis, or one partially
 filled iteration failed.
 
 After each docking batch call `get_budget_status`; if its `remaining` value is `0`, you
-MUST use `BUDGET_EXHAUSTED`, never `AGENT_STOP` or `NO_VALID_ACTIONS`. The single
+MUST use `BUDGET_EXHAUSTED`, never `NO_VALID_ACTIONS`. The single
 exception is an unrecoverable failure: if that is why the run is terminating, use `ERROR`
 and keep its incident detail even at `remaining` `0`. The service records budget
 exhaustion separately as run state, so `ERROR` never hides it and `BUDGET_EXHAUSTED` never
@@ -307,8 +307,8 @@ genuinely been exhausted. Failure of a few guessed combinations is insufficient,
 generation efficiency, context usage, elapsed time, or an unmet diversity target establish
 nothing. Record the search breadth you attempted and why the remaining branches are not
 scientifically credible; if any reasonable branch remains untried, continue and adapt the
-strategy. Use `AGENT_STOP` only for your own scientific decision and `ERROR` only for a
-genuine unrecoverable failure.
+strategy. The only stop reasons are `BUDGET_EXHAUSTED`, `NO_VALID_ACTIONS`, and `ERROR`.
+Use `ERROR` only for a genuine unrecoverable failure.
 
 {{EXECUTION_BOUNDARY}}
 {{ANALYSIS_INPUTS}}

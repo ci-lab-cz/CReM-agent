@@ -268,11 +268,7 @@ def test_checkpoint_tools_are_exposed_with_the_right_authority():
 
 def test_checkpoint_is_rejected_after_the_run_stops(run_db, repo):
     service, iteration = _open_run(run_db, repo)
-    with connect(run_db) as conn:
-        value = json.loads(conn.execute("SELECT config_json FROM run_metadata").fetchone()[0])
-        value["allow_agent_early_stop"] = True
-        conn.execute("UPDATE run_metadata SET config_json=?", (json.dumps(value),))
-    AgentService(run_db).stop_run("AGENT_STOP", "done")
+    AgentService(run_db).stop_run("ERROR", "test backend failure")
     with pytest.raises(StateError, match="run is stopped"):
         service.record_open_iteration_checkpoint(
             iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())

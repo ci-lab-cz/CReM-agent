@@ -3,7 +3,7 @@ import json
 import pytest
 
 from crem_agent.chemistry import properties
-from crem_agent.errors import StateError
+from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.schema import connect
 from crem_agent.service import AgentService
 from crem_agent.tool_api import dispatch_tool
@@ -15,24 +15,22 @@ def _open_iteration(repo):
     return repo.start_iteration()["iteration_id"]
 
 
-def _allow_agent_early_stop(run_db):
-    with connect(run_db) as conn:
-        value = json.loads(conn.execute(
-            "SELECT config_json FROM run_metadata WHERE id=1"
-        ).fetchone()[0])
-        value["allow_agent_early_stop"] = True
-        conn.execute(
-            "UPDATE run_metadata SET config_json=? WHERE id=1",
-            (json.dumps(value, sort_keys=True),),
-        )
-
-
-def test_agent_stop_is_rejected_while_target_remains_by_default(run_db, repo):
+@pytest.mark.parametrize("exhausted", [False, True])
+@pytest.mark.parametrize("via_dispatch", [False, True])
+def test_removed_agent_stop_is_rejected_without_changing_state(run_db, repo, exhausted, via_dispatch):
     iteration = _open_iteration(repo)
+    # Even legacy metadata cannot re-enable the removed terminal reason.
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET config_json=?", ('{"allow_agent_early_stop":true}',))
+        if exhausted:
+            conn.execute("UPDATE run_metadata SET max_successful_dockings=0")
     service = AgentService(run_db)
 
-    with pytest.raises(StateError, match="AGENT_STOP is disabled"):
-        service.stop_run("AGENT_STOP", "diminishing returns")
+    with pytest.raises(ConfigurationError, match="reason must be"):
+        if via_dispatch:
+            dispatch_tool(service, "stop_run", {"reason": "AGENT_STOP", "detail": "diminishing returns"})
+        else:
+            service.stop_run("AGENT_STOP", "diminishing returns")
 
     with connect(run_db, readonly=True) as conn:
         assert conn.execute(
@@ -43,11 +41,9 @@ def test_agent_stop_is_rejected_while_target_remains_by_default(run_db, repo):
         ).fetchone()[0] == "STARTED"
 
 
-@pytest.mark.parametrize("reason", ["NO_VALID_ACTIONS", "AGENT_STOP", "ERROR", "BUDGET_EXHAUSTED"])
+@pytest.mark.parametrize("reason", ["NO_VALID_ACTIONS", "ERROR", "BUDGET_EXHAUSTED"])
 def test_every_stop_reason_makes_repository_mutation_terminal(run_db, repo, reason):
     iteration = _open_iteration(repo)
-    if reason == "AGENT_STOP":
-        _allow_agent_early_stop(run_db)
     if reason == "BUDGET_EXHAUSTED":
         with connect(run_db) as conn:
             conn.execute("UPDATE run_metadata SET max_successful_dockings=0 WHERE id=1")
@@ -59,25 +55,24 @@ def test_every_stop_reason_makes_repository_mutation_terminal(run_db, repo, reas
 
 def test_stop_aborts_open_iteration_and_is_idempotent_only_for_same_record(run_db, repo):
     iteration = _open_iteration(repo)
-    _allow_agent_early_stop(run_db)
     service = AgentService(run_db)
-    first = service.stop_run("AGENT_STOP", "operator requested stop")
+    first = service.stop_run("ERROR", "backend incident 9f3c1a")
     with connect(run_db, readonly=True) as conn:
         row = conn.execute("SELECT status,end_time,iteration_conclusion FROM agent_iterations").fetchone()
         run_end = conn.execute("SELECT run_end FROM run_metadata WHERE id=1").fetchone()[0]
     assert row["status"] == "ABORTED"
     assert row["end_time"] == run_end
-    assert row["iteration_conclusion"] == "Run stopped: AGENT_STOP — operator requested stop"
+    assert row["iteration_conclusion"] == "Run stopped: ERROR — backend incident 9f3c1a"
     assert first["aborted_iterations"] == 1
 
-    repeated = service.stop_run("AGENT_STOP", "operator requested stop")
+    repeated = service.stop_run("ERROR", "backend incident 9f3c1a")
     assert repeated["already_stopped"] is True
     with connect(run_db, readonly=True) as conn:
         assert conn.execute("SELECT run_end FROM run_metadata WHERE id=1").fetchone()[0] == run_end
     with pytest.raises(StateError, match="terminal history cannot be rewritten"):
-        service.stop_run("ERROR", "different terminal record")
+        service.stop_run("NO_VALID_ACTIONS", "different terminal record")
     with pytest.raises(StateError, match="terminal history cannot be rewritten"):
-        service.stop_run("AGENT_STOP", "different detail")
+        service.stop_run("ERROR", "different detail")
     assert iteration == 1
 
 
@@ -107,7 +102,7 @@ def test_exhausted_budget_preserves_explicit_stop_reason(run_db, repo, requested
     assert repeated["budget_exhausted"] is True
 
 
-@pytest.mark.parametrize("requested_reason", ["AGENT_STOP", "NO_VALID_ACTIONS"])
+@pytest.mark.parametrize("requested_reason", ["NO_VALID_ACTIONS"])
 def test_exhausted_budget_rejects_non_terminal_stop_reasons(run_db, repo, requested_reason):
     """An exhausted budget is BUDGET_EXHAUSTED unless an unrecoverable failure ended it."""
     with connect(run_db) as conn:
@@ -124,10 +119,9 @@ def test_exhausted_budget_rejects_non_terminal_stop_reasons(run_db, repo, reques
 
 def test_all_search_mutation_boundaries_reject_after_stop(run_db, repo, tmp_path):
     iteration = _open_iteration(repo)
-    _allow_agent_early_stop(run_db)
     hypothesis_id = repo.record_hypothesis(iteration, "h", "e", {})
     service = AgentService(run_db)
-    service.stop_run("AGENT_STOP", "freeze")
+    service.stop_run("ERROR", "freeze")
     seed_file = tmp_path / "seed.smi"
     seed_file.write_text("CCO\n")
 
@@ -161,10 +155,9 @@ def test_all_search_mutation_boundaries_reject_after_stop(run_db, repo, tmp_path
 
 def test_posthoc_analysis_is_allowed_and_cannot_change_final_summary(run_db, repo):
     _open_iteration(repo)
-    _allow_agent_early_stop(run_db)
     stale_service_instance = AgentService(run_db)
     service = AgentService(run_db)
-    service.stop_run("AGENT_STOP", "analysis follows")
+    service.stop_run("ERROR", "analysis follows")
     with connect(run_db, readonly=True) as conn:
         before = dict(conn.execute(
             "SELECT run_end,final_stop_reason,final_success_count,final_best_score,final_diversity_json "
@@ -194,7 +187,7 @@ def test_posthoc_analysis_is_allowed_and_cannot_change_final_summary(run_db, rep
     }, isolated=True)
     assert dispatched["analysis_scope"] == "POSTHOC"
     repeated_stop = dispatch_tool(
-        service, "stop_run", {"reason": "AGENT_STOP", "detail": "analysis follows"},
+        service, "stop_run", {"reason": "ERROR", "detail": "analysis follows"},
         isolated=True,
     )
     assert repeated_stop["already_stopped"] is True
@@ -202,10 +195,9 @@ def test_posthoc_analysis_is_allowed_and_cannot_change_final_summary(run_db, rep
 
 def test_mutating_cli_tools_fail_at_dispatch_boundary_after_stop(run_db, repo):
     iteration = _open_iteration(repo)
-    _allow_agent_early_stop(run_db)
     hypothesis_id = repo.record_hypothesis(iteration, "h", "e", {})
     service = AgentService(run_db)
-    service.stop_run("AGENT_STOP", "CLI freeze")
+    service.stop_run("ERROR", "CLI freeze")
     calls = {
         "select_crem_seeds": {"selections": []},
         "apply_crem_operation": {
@@ -256,10 +248,9 @@ def test_stop_records_undocked_molecules_as_not_docked_not_failed(run_db, repo):
     failed_id = add_candidate(repo, 1, "CCCO")
     undocked_id = add_candidate(repo, 1, "CCCCO")
     repo.set_docking_result(failed_id, None, "ligand preparation failed")
-    _allow_agent_early_stop(run_db)
     service = AgentService(run_db)
 
-    service.stop_run("AGENT_STOP", "operator ended the pilot")
+    service.stop_run("ERROR", "fixture backend failure")
 
     with connect(run_db, readonly=True) as conn:
         statuses = dict(conn.execute(
@@ -294,8 +285,7 @@ def test_not_docked_molecules_are_terminal_and_never_regenerated(run_db, repo):
     add_seed(repo, "seed-01", "CCO", -5.0)
     repo.start_iteration("observation")
     undocked_id = add_candidate(repo, 1, "CCCO")
-    _allow_agent_early_stop(run_db)
-    AgentService(run_db).stop_run("AGENT_STOP", "operator ended the pilot")
+    AgentService(run_db).stop_run("ERROR", "fixture backend failure")
 
     # Terminal: the stopped run rejects any further docking result for the row, and
     # it never returns to the docking queue.

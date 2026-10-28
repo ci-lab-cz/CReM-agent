@@ -6,6 +6,12 @@ Changes present only on other branches are excluded.
 
 ## Unreleased — 2026-10-28
 
+### Fixed-budget termination
+
+- Removed `allow_agent_early_stop`, `--allow-agent-early-stop`, and the `AGENT_STOP`
+  reason. Remove that setting from YAML/launch scripts; it is no longer accepted.
+  Runs terminate only with `BUDGET_EXHAUSTED`, `NO_VALID_ACTIONS`, or `ERROR`.
+
 ### Run configuration
 
 - Added `--config FILE.yml` to `isolated-run` and `initialize_run`.

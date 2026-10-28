@@ -246,11 +246,10 @@ _TOOL_NOTES = {
         "automatically, and the retiring session keeps authority until this succeeds"
     ),
     "stop_run": (
-        "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, AGENT_STOP, or ERROR; detail is optional; "
+        "reason is BUDGET_EXHAUSTED, NO_VALID_ACTIONS, or ERROR; detail is optional; "
         "when get_budget_status reports remaining=0, reason must be BUDGET_EXHAUSTED unless an "
         "unrecoverable failure is why the run is terminating, in which case use ERROR and keep its "
-        "incident detail; AGENT_STOP and NO_VALID_ACTIONS are rejected at remaining=0, and AGENT_STOP "
-        "before then is rejected unless the run was explicitly initialized with allow_agent_early_stop; "
+        "incident detail; NO_VALID_ACTIONS is rejected at remaining=0; "
         "budget exhaustion is recorded separately as run state, so neither reason hides the other"
     ),
 }

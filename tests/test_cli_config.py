@@ -32,7 +32,6 @@ protonation: tools/molgpka.sif
 no_session_rollover: true
 rollover_context_size: 0
 rollover_provider_requests: 0
-allow_agent_early_stop: false
 max_successful_dockings: 70
 """)
     return path
@@ -48,7 +47,6 @@ def test_yaml_paths_parameters_and_boolean_settings(settings, tmp_path):
     assert args.input == [f"grid.txt={tmp_path}/inputs/grid.txt"]
     assert args.crem_parameters == {"grow": {"min_atoms": 3}}
     assert args.session_rollover_every == 0 and args.rollover_context_tokens == 0
-    assert args.allow_agent_early_stop is False
 
 
 def test_cli_overrides_yaml_without_rebasing_cli_paths(settings):
@@ -56,13 +54,11 @@ def test_cli_overrides_yaml_without_rebasing_cli_paths(settings):
         "isolated-run", "--config", str(settings), "--model", "haiku",
         "--crem-db", "cli.db", "--crem-parameters", '{"mutate":{"min_size":2}}',
         "--session-rollover-every", "5", "--input", "extra.txt=cli.txt",
-        "--allow-agent-early-stop",
     ])
     assert args.crem_db == Path("cli.db")
     assert args.model == "haiku"
     assert args.session_rollover_every == 5
     assert args.input == ["extra.txt=cli.txt"]
-    assert args.allow_agent_early_stop
     assert args.crem_parameters == {"mutate": {"min_size": 2}}
 
 
@@ -104,7 +100,7 @@ def test_checked_in_example_is_valid():
 
 @pytest.mark.parametrize("content", [
     "[]", "", "unknown_setting: 1", "crem_radius: true", "ncpu: 'ten'",
-    "crem_radius: 6", "model: 7", "allow_agent_early_stop: 'yes'",
+    "crem_radius: 6", "model: 7", "allow_agent_early_stop: true", "allow_agent_early_stop: false",
     "crem_parameters: []", "input: grid.txt=grid.txt", "input: [broken]",
     "model: sonnet\nmodel: haiku", "run: a\nrun_id: b", "config: nested.yml",
     "!!python/object/apply:os.system ['echo unsafe']", "max_ringless_fraction: .nan",
@@ -164,3 +160,12 @@ def test_fifo_config_fails_without_blocking(tmp_path):
 def test_directory_config_is_rejected(tmp_path):
     with pytest.raises(CLIError, match="regular file"):
         parse_run_args(build_parser(), ["isolated-run", "--config", str(tmp_path)])
+
+
+@pytest.mark.parametrize("command, options", [
+    ("initialize_run", ["--output", "test.db", "--crem-db", "v2.db"]),
+    ("isolated-run", ["--run", "test", "--workspace-root", "/tmp/work", "--crem-db", "v2.db", "--model", "test-model"]),
+])
+def test_removed_early_stop_cli_flag_is_rejected(command, options):
+    with pytest.raises(CLIError, match="unrecognized arguments: --allow-agent-early-stop"):
+        build_parser().parse_args([command, *options, "--allow-agent-early-stop"])

@@ -248,11 +248,10 @@ trimming reduced the fixed per-request floor from ~27,200 to ~10,500 tokens. See
 
 ## Budget and stopping
 
-`--max-successful-dockings` is a completion target as well as a hard upper bound. By
-default the service rejects `AGENT_STOP` while successful dockings remain; pass
-`--allow-agent-early-stop` at initialization only when early scientific stopping is an
-intentional part of the experiment. `NO_VALID_ACTIONS` and `ERROR` remain available for
-their respective terminal conditions. See [semantics](docs/semantics.md#termination).
+`--max-successful-dockings` is a completion target as well as a hard upper bound.
+Runs terminate with `BUDGET_EXHAUSTED`, `NO_VALID_ACTIONS` when no valid chemistry
+remains, or `ERROR` for an unrecoverable failure. A satisfactory score or diminishing
+returns does not justify stopping early. See [semantics](docs/semantics.md#termination).
 
 ## Analysis environments
 

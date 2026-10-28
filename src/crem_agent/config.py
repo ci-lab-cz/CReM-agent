@@ -29,7 +29,6 @@ class RunConfig:
     agent_model: str | None = None
     seed: int | None = None
     max_successful_dockings: int = 1000
-    allow_agent_early_stop: bool = False
     max_dock_batch: int = 20
     store_shortlist: int = 50
     top_n: int = 100
