@@ -38,7 +38,9 @@ from .util import (acquire_initialization_lock, canonical_json,
                    environment_inventory, file_sha256, finalize_sqlite,
                    file_identity, fsync_directory, git_commit, relative_run_path,
                    release_initialization_lock, resolve_run_path,
-                   sanitize_provenance, sanitize_provider_event, source_tree_sha256,
+                   redact_secret_text, redact_secret_value, sanitize_provenance,
+                   sanitize_provider_event,
+                   source_tree_sha256,
                    stable_child_seed, utcnow)
 
 
@@ -67,12 +69,8 @@ _INTERACTION_DETAIL_MAX_LIMIT = 100
 _PROVIDER_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}\Z")
 _PROVIDER_EVENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,255}\Z")
 _HANDOFF_HOST_PATH = re.compile(r"(?<![A-Za-z0-9])/(?!workspace(?:/|\b))[^\s\"'<>]+")
-_HANDOFF_CREDENTIAL = re.compile(
-    r"(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|password|passwd|secret)"
-    r"(?:\s*[:=]\s*|\s+)([^\s,;'\"\)\]}]+)"
-)
 _HANDOFF_SENSITIVE_KEY = re.compile(
-    r"(?i)(?:^|[_-])(?:access|auth|authorization|credential|key|pass|password|private|"
+    r"(?i)(?:^|[_-])(?:access|auth|authorization|cookie|credential|key|pass|password|private|"
     r"secret|token|jwt)(?:$|[_-])"
 )
 
@@ -81,7 +79,7 @@ _MIN_SCAFFOLDS_BUDGET_WARNING = "MIN_TOP_SCAFFOLDS_EXCEEDS_DOCKING_BUDGET"
 
 
 def _handoff_text(value: str) -> str:
-    sanitized = _HANDOFF_CREDENTIAL.sub(r"\1=REDACTED", value)
+    sanitized = redact_secret_text(value)
     sanitized = _HANDOFF_HOST_PATH.sub("[REDACTED_PATH]", sanitized)
     return sanitized[:_HANDOFF_TEXT_LIMIT]
 
@@ -112,7 +110,9 @@ def _is_sensitive_handoff_key(key: str) -> bool:
     collapsed = re.sub(r"[^a-z0-9]", "", key.lower())
     return any(marker in collapsed for marker in (
         "accesstoken", "apikey", "authorization", "bearertoken", "clientsecret",
-        "credential", "jwt", "password", "passwd", "privatekey", "refreshtoken",
+        "credential", "cookie", "jwt", "managementtoken", "mutationcapability",
+        "password", "passwd", "privatekey", "provideraccesstoken",
+        "providerrefreshtoken", "refreshtoken", "runnermanagementcapability",
         "secret",
     ))
 
@@ -3039,6 +3039,10 @@ class AgentService:
             raise ConfigurationError("finish_iteration.state must be a JSON object")
         if ranking_method is not None and not isinstance(ranking_method, dict):
             raise ConfigurationError("finish_iteration.ranking_method must be a JSON object or null")
+        observation = redact_secret_text(observation)
+        conclusion = redact_secret_text(conclusion)
+        state = redact_secret_value(state)
+        ranking_method = redact_secret_value(ranking_method)
         state_json = canonical_json(state)
         ranking_json = canonical_json(ranking_method) if ranking_method is not None else None
         rollover = None

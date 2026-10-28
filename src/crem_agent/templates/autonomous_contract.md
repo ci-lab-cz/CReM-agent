@@ -55,6 +55,9 @@ arbitrary scripts and artifacts under this workspace; install scientific package
 `{{ANALYSIS_PREFIX}}`; use RDKit, ProLIF, MDAnalysis, fingerprints, pharmacophores,
 clustering, target and pose analyses, or methods you invent; and record custom analyses
 with their provenance through the typed tools.
+For analysis scripts use `{{ANALYSIS_PREFIX}}/bin/python` explicitly, and install packages
+with `{{ANALYSIS_PREFIX}}/bin/python -m pip`; unqualified `python` or `pip` may resolve
+to system tools rather than this writable analysis environment.
 
 The deterministic service owns validation, never selection. Pinned CReM finally validates
 every proposed fragment for the configured set and exact environment/site, and every

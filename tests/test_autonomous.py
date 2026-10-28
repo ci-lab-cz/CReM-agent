@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,6 +45,7 @@ def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, mon
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "must-not-be-inherited")
     monkeypatch.setenv("ARBITRARY_PARENT_VALUE", "must-not-be-inherited")
     monkeypatch.setenv("CREM_AGENT_MANAGEMENT_TOKEN", "must-not-be-inherited")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/workspace/home/.claude")
     environment = _child_environment(prefix)
     assert "OPENAI_API_KEY" not in environment
     assert "ANTHROPIC_API_KEY" not in environment
@@ -52,6 +54,15 @@ def test_child_environment_is_allowlisted_and_uses_analysis_python(tmp_path, mon
     assert "CREM_AGENT_MANAGEMENT_TOKEN" not in environment
     assert environment["PATH"].split(":", 1)[0] == str(prefix / "bin")
     assert environment["CONDA_PREFIX"] == str(prefix)
+    assert environment["CLAUDE_CONFIG_DIR"] == "/workspace/home/.claude"
+
+
+def test_isolated_child_environment_does_not_prepend_agent_writable_path(tmp_path, monkeypatch):
+    prefix, _codex, _client = _environment(tmp_path)
+    monkeypatch.setenv("CREM_AGENT_FILESYSTEM_ISOLATED", "1")
+    monkeypatch.setenv("PATH", "/workspace/tool/bin:/usr/bin:/workspace/analysis-env/bin")
+    environment = _child_environment(prefix)
+    assert environment["PATH"] == "/workspace/tool/bin:/usr/bin:/workspace/analysis-env/bin"
 
 
 def test_runner_capability_is_consumed_and_used_only_for_management_calls(
@@ -117,6 +128,9 @@ def test_contract_preserves_scientific_autonomy(tmp_path):
     assert "The infrastructure must not make those choices." in contract
     assert "propose fragment row IDs directly" in contract
     assert "or methods you invent" in contract
+    assert f"{tmp_path}/bin/python" in contract
+    assert f"{tmp_path}/bin/python -m pip" in contract
+    assert "unqualified `python` or `pip` may resolve to system tools" in contract
 
     # The deterministic layer owns validation, not selection.
     assert "The deterministic service owns validation, never selection." in contract
@@ -381,10 +395,16 @@ def test_codex_event_log_sanitizes_authentication_material():
     safe = _sanitize_event({
         "authorization": "Bearer abcdefghijklmnopqrstuvwxyz",
         "message": "accidentally printed sk-abcdefghijklmnopqrstuvwxyz",
+        "error_repr": repr(RuntimeError(
+            "failure\nmanagement_token=synthetic-management-123456"
+            "\nCookie: session=synthetic-cookie-123456"
+        )),
         "candidate_token": "scientific-token-is-not-an-auth-field",
     })
     assert safe["authorization"] == "REDACTED"
     assert "sk-" not in safe["message"]
+    assert "synthetic-management-123456" not in safe["error_repr"]
+    assert "synthetic-cookie-123456" not in safe["error_repr"]
     assert safe["candidate_token"] == "scientific-token-is-not-an-auth-field"
 
 
@@ -668,13 +688,13 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
     class Process:
         def __init__(self):
             self.stdin = Input()
-            self.stdout = iter([
+            self.stdout = io.StringIO("".join([
                 json.dumps({"type": "thread.started", "thread_id": session_id}) + "\n",
                 json.dumps({
                     "type": "item.completed",
                     "message": f"sk-abcdefghijklmnopqrstuvwxyz {session_token}",
                 }) + "\n",
-            ])
+            ]))
 
         def wait(self, timeout=None):
             return 0
@@ -716,6 +736,71 @@ def test_codex_json_events_stream_safely_and_report_session_immediately(tmp_path
     assert "sk-" not in archive_json and session_token not in archive_json
     assert len({item[3]["event_key"] for item in archived}) == 2
     assert len({item[3]["provider_invocation_id"] for item in archived}) == 1
+
+
+def test_provider_interruption_terminates_its_process_group(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    options = {}
+    signals = []
+
+    class Process:
+        pid = 123456
+        stdin = io.StringIO()
+        stdout = io.StringIO('{"type":"thread.started","thread_id":"session-12345678"}\n')
+
+        def wait(self, timeout=None):
+            return 0
+
+    def launch(*_args, **kwargs):
+        options.update(kwargs)
+        return Process()
+
+    monkeypatch.setattr("crem_agent.autonomous.subprocess.Popen", launch)
+    monkeypatch.setattr("crem_agent.autonomous.os.killpg",
+                        lambda pid, sig: signals.append((pid, sig)))
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        runner._run_turn(
+            {"session_id": None, "model": "gpt-test"}, "contract",
+            session_callback=lambda *_args: (_ for _ in ()).throw(RuntimeError("interrupted")),
+        )
+    assert options["start_new_session"] is True
+    assert signals == [(123456, signal.SIGTERM), (123456, signal.SIGKILL)]
+
+
+def test_oversized_provider_event_is_rejected_and_child_group_stopped(tmp_path, monkeypatch):
+    prefix, codex, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    monkeypatch.setattr("crem_agent.autonomous._MAX_PROVIDER_EVENT_CHARS", 32)
+    signals = []
+
+    class Process:
+        pid = 123456
+        stdin = io.StringIO()
+        stdout = io.StringIO("x" * 100 + "\n")
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr("crem_agent.autonomous.subprocess.Popen",
+                        lambda *_args, **_kwargs: Process())
+    monkeypatch.setattr("crem_agent.autonomous.os.killpg",
+                        lambda pid, sig: signals.append((pid, sig)))
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="gpt-test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, codex_executable=codex,
+    ))
+
+    with pytest.raises(StateError, match="oversized event"):
+        runner._run_turn({"session_id": None, "model": "gpt-test"}, "contract")
+    assert signals == [(123456, signal.SIGTERM), (123456, signal.SIGKILL)]
 
 
 def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, monkeypatch):

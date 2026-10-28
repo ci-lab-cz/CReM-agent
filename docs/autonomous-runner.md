@@ -107,10 +107,20 @@ redacted; the agent-facing RPC response remains sanitized and non-retryable.
 For authentication, the launcher copies only the selected provider's required
 subscription file(s) into the selected provider's private sandbox home. It never mounts
 both provider directories or the full host home. Provider session/cache state persists
-there so Codex or Claude can resume its local conversation. Credential replacement uses
+in one persistent provider home owned by that run, including across scratch loss and
+rollovers. Ownership metadata is checked before reuse; homes from another run are
+rejected. New runs reject non-empty published scratch and use temporary initialization
+scratch until successful publication. Failed preflight scratch does not block a retry.
+Credential replacement uses
 verified directory descriptors and never follows agent-created destination symlinks.
 The model process can necessarily read credentials required by its own client. No API
 credential is persisted in authoritative metadata, generated contracts, or event logs.
+
+Successful new-run preflight contributes only its validated credential file to the
+persistent home. On resume, preflight first validates a disposable copy of the run's
+credential. Only an authentication failure permits retry with the host credential;
+runtime/isolation failures remain fatal. The validated credential is then atomically
+copied back. Host history, settings, memory, and caches are never copied.
 
 Native provider executables are mounted as one read-only file. A recognized official
 Node package wrapper is mounted at its package root, preserving its relative layout.

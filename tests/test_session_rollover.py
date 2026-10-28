@@ -397,14 +397,22 @@ def test_handoff_redacts_credentials_and_host_paths(run_db, repo):
             "refreshToken": "refresh-secret",
             "note": "password=visible /tmp/private.txt",
             "authorization_note": "Bearer provider-secret-value",
+            "cookie_note": "Cookie: session=synthetic-cookie-123456",
+            "management_note": "management_token=synthetic-management-123456",
             "logical": "/workspace/inputs/protein.pdb",
         }),
     )
 
     serialized = json.dumps(service.get_current_handoff()["handoff"])
+    with connect(run_db, readonly=True) as conn:
+        snapshot = conn.execute(
+            "SELECT state_json FROM agent_state_snapshots WHERE iteration_id=?", (iteration,)
+        ).fetchone()[0]
     assert "/home/user" not in serialized and "/tmp/private.txt" not in serialized
-    assert "secret-value" not in serialized and "password=visible" not in serialized
-    assert "refresh-secret" not in serialized and "provider-secret-value" not in serialized
+    for value in ("secret-value", "password=visible", "refresh-secret",
+                  "provider-secret-value", "synthetic-cookie-123456",
+                  "synthetic-management-123456"):
+        assert value not in serialized and value not in snapshot
     assert "/workspace/inputs/protein.pdb" in serialized
 
 

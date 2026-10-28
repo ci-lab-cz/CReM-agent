@@ -45,6 +45,9 @@ def test_provider_events_are_sanitized_and_stored_as_gzip_members(run_db):
             "file:///home/user/other-run/pose.sdf"
         ),
         "authorization": "Bearer provider-secret-value",
+        "message_detail": "refresh_token=synthetic-refresh-123456",
+        "cookie": "session=synthetic-cookie-123456",
+        "management_token": "synthetic-management-123456",
         "candidate_token": "scientific-candidate-token",
     }, "2026-09-04T10:00:00+00:00")
     second = _archive(service, SESSION_1, {
@@ -58,6 +61,9 @@ def test_provider_events_are_sanitized_and_stored_as_gzip_members(run_db):
         archived = stream.read()
     assert "zinc hypothesis" in archived and "second event" in archived
     assert "provider-secret-value" not in archived and "/home/user" not in archived
+    assert "synthetic-refresh-123456" not in archived
+    assert "synthetic-cookie-123456" not in archived
+    assert "synthetic-management-123456" not in archived
     assert "file://" not in archived
     assert "scientific-candidate-token" in archived
 
