@@ -220,6 +220,10 @@ parameter errors are returned as structured feedback. For a property interval us
 Callbacks, database overrides, and deterministic controls remain reserved.
 Administrator manifests can use `radius_min`, `radius_max`, and `crem_parameters`.
 
+Mutate defaults to `replace_cycles: partial_exo`. The agent may select another
+supported mode unless a run constraint fixes or limits it. The effective mode is
+recorded in generated-product/path provenance. Other operations keep their defaults.
+
 ## Context cost
 
 Provider cost is dominated by context re-read per turn, not by output. Two launcher

@@ -44,6 +44,7 @@ Unspecified parameters remain your choice;
 choose a compatible maximum when a fixed minimum exceeds the upstream default maximum.
 For grow/link/make_cycle, use `min_atoms`/`max_atoms` for added/linker atoms; for mutate,
 use `min_size`/`max_size` for the fragment being replaced. These do not constrain seed size.
+Mutate defaults to `replace_cycles="partial_exo"`; you may override it unless constrained by the run.
 CReM also accepts fragment-property keywords such as `mw` and `logp`: use a scalar
 for equality or `{"range": [low, high]}` for an interval. CReM validates property names;
 correct requests using its structured parameter-error feedback. Reserved controls remain fixed.

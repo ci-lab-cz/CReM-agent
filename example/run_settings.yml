@@ -16,6 +16,8 @@ crem_parameters:
     min_freq: [5, 10]
     # max_atoms remains agent-selectable and must match the chosen minimum.
   mutate:
+    # Default is partial_exo. Uncomment to fix it rather than allow agent overrides.
+    # replace_cycles: partial_exo
     # Size of the parent fragment to replace, not size of the replacement.
     min_size: 1
     max_size: 5

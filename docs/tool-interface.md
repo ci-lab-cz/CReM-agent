@@ -127,6 +127,11 @@ signature-only name allowlist. Expected upstream argument/property errors become
 structured `ConfigurationError` feedback, while unexpected defects still raise.
 Reserved deterministic controls cannot be overridden.
 
+When omitted, `mutate.replace_cycles` defaults to `partial_exo`. An explicit
+request or run constraint takes precedence. Multi-value run constraints still
+require an explicit agent choice, even if the default is an allowed member.
+The effective mode is recorded alongside the other transformation parameters.
+
 Use `{"range": [100, 200]}` as a property-filter value to pass a native CReM
 interval, or a scalar for equality. Bare scalar-property lists in configuration
 remain discrete choices. A choice list may also contain explicit range objects.
