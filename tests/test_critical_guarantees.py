@@ -7,10 +7,12 @@ import pytest
 from crem_agent.config import RunConfig
 from crem_agent.crem_adapter import CReMDatabase
 from crem_agent.docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
-from crem_agent.errors import ChemistryError, ConfigurationError, StateError
+from crem_agent.errors import (ChemistryError, ConfigurationError,
+                               ImmutableProtocolDriftError, StateError)
+from crem_agent.repository import RunRepository
 from crem_agent.schema import connect, migrate
 from crem_agent.service import AgentService
-from crem_agent.util import utcnow
+from crem_agent.util import canonical_json, utcnow
 from conftest import add_candidate, add_seed
 
 
@@ -605,6 +607,53 @@ def test_config_rejects_impossible_scaffold_requirement(tmp_path):
 def test_resume_always_verifies_current_crem_identity(run_db, monkeypatch):
     monkeypatch.setattr("crem_agent.service.file_identity", lambda path: {"st_size": -1})
     with pytest.raises(ConfigurationError, match="CReM DB filesystem identity"):
+        AgentService.resume(run_db)
+
+
+@pytest.mark.parametrize("with_expected", (False, True))
+def test_resume_accepts_only_crem_db_device_number_change(run_db, monkeypatch, with_expected):
+    with connect(run_db, readonly=True) as conn:
+        stored_json = conn.execute(
+            "SELECT crem_db_identity_json FROM run_metadata WHERE id=1"
+        ).fetchone()[0]
+    expected = None
+    if with_expected:
+        metadata = RunRepository(run_db).metadata()
+        expected = RunConfig(
+            output_db=run_db, crem_db=Path(metadata["crem_db_path"]),
+            max_successful_dockings=metadata["max_successful_dockings"],
+            max_dock_batch=metadata["max_dock_batch"],
+        )
+        with connect(run_db) as conn:
+            conn.execute(
+                "UPDATE run_metadata SET config_json=?, protonation_config=? WHERE id=1",
+                (canonical_json(expected.serializable()), canonical_json(
+                    {"program": None, "kind": "none", "sha256": None})),
+            )
+    recorded = json.loads(stored_json)
+    assert set(recorded) == {"st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"}
+    monkeypatch.setattr("crem_agent.service.file_identity",
+                        lambda _path: {**recorded, "st_dev": recorded["st_dev"] + 1})
+
+    AgentService.resume(run_db, expected=expected)
+
+    with connect(run_db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT crem_db_identity_json FROM run_metadata WHERE id=1"
+        ).fetchone()[0] == stored_json
+
+
+@pytest.mark.parametrize("field", ("st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"))
+def test_resume_rejects_other_crem_db_identity_changes(run_db, monkeypatch, field):
+    with connect(run_db, readonly=True) as conn:
+        recorded = json.loads(conn.execute(
+            "SELECT crem_db_identity_json FROM run_metadata WHERE id=1"
+        ).fetchone()[0])
+    monkeypatch.setattr("crem_agent.service.file_identity",
+                        lambda _path: {**recorded, "st_dev": recorded["st_dev"] + 1,
+                                       field: recorded[field] + 1})
+
+    with pytest.raises(ImmutableProtocolDriftError, match="CReM DB filesystem identity"):
         AgentService.resume(run_db)
 
 
