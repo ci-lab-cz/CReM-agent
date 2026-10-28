@@ -261,8 +261,8 @@ class AutonomousConfig:
     max_stalled_turns: int = 3
     # Context size is the real driver of provider cost, so it is the primary rollover
     # trigger; the request cap is a deterministic fallback if usage stops being reported.
-    rollover_context_tokens: int = 64_000
-    rollover_provider_requests: int = 20
+    rollover_context_tokens: int = 0
+    rollover_provider_requests: int = 0
     agent: str = "codex"
     claude_executable: Path | None = None
     db_path: Path | None = None

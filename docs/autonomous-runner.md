@@ -196,7 +196,9 @@ Provider transcripts grow with every tool result. Resuming one session for a who
 therefore makes later turns repeatedly reread an increasingly large context. A compact
 file alone cannot prevent that growth while the same provider session remains active.
 
-The default immutable run policy is `--session-rollover-every 1`. When
+Automatic rollover is disabled by default for both providers: completed-iteration,
+context-size, and provider-request thresholds are all `0`. To enable completed-iteration
+rollover, supply `--session-rollover-every N`. The policy is immutable on resume. When
 `finish_iteration` successfully completes an eligible iteration, one SQLite transaction
 reconciles its counters, stores its state snapshot, builds a canonical handoff, records
 the rollover, and marks the active provider session `RETIRED`. Eligibility requires no
@@ -240,8 +242,8 @@ iteration remains open.
 Two additional triggers therefore apply while an iteration is open:
 
 ```text
-observed_context_tokens   >= --rollover-context-size        (default 64000)
-provider_requests         >= --rollover-provider-requests   (default 20)
+observed_context_tokens   >= --rollover-context-size        (default 0: disabled)
+provider_requests         >= --rollover-provider-requests   (default 0: disabled)
 ```
 
 The context trigger is primary because it measures the actual cost; it reads the

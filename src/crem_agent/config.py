@@ -43,7 +43,7 @@ class RunConfig:
     max_path_steps: int | None = None
     compatible_query_timeout_seconds: float = 360.0
     compatible_query_memory_mb: int = 8192
-    session_rollover_every: int = 1
+    session_rollover_every: int = 0
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
 

@@ -140,13 +140,13 @@ def test_no_config_preserves_cli_defaults():
     args = parse_run_args(build_parser(), [
         "initialize_run", "--output", "run.db", "--crem-db", "v2.db"])
     assert args.crem_radius is None and args.crem_parameters == {}
-    assert args.session_rollover_every == 1
+    assert args.session_rollover_every == 0
 
 
 def test_false_flag_keeps_normal_default(settings):
     settings.write_text(settings.read_text().replace("no_session_rollover: true", "no_session_rollover: false"))
     args = parse_run_args(build_parser(), ["isolated-run", "--config", str(settings)])
-    assert args.session_rollover_every == 1
+    assert args.session_rollover_every == 0
 
 
 def test_fifo_config_fails_without_blocking(tmp_path):

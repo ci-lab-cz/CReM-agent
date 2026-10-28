@@ -85,8 +85,8 @@ class IsolatedRunConfig:
     bwrap_executable: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
-    rollover_context_tokens: int = 64_000
-    rollover_provider_requests: int = 20
+    rollover_context_tokens: int = 0
+    rollover_provider_requests: int = 0
     claude_tools: str = "Bash,Read,Write"
 
     def validate(self) -> None:

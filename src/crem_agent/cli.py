@@ -128,8 +128,8 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     init_rollover = init.add_mutually_exclusive_group()
     init_rollover.add_argument(
-        "--session-rollover-every", type=int, default=1, metavar="N",
-        help="start a fresh provider session every N completed iterations (default: 1)",
+        "--session-rollover-every", type=int, default=0, metavar="N",
+        help="start a fresh provider session every N completed iterations (default: disabled)",
     )
     init_rollover.add_argument(
         "--no-session-rollover", dest="session_rollover_every",
@@ -159,10 +159,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-stalled-turns", type=int, default=3,
                      help="fail resumably after this many no-progress Codex turns")
     run.add_argument("--rollover-context-size", dest="rollover_context_tokens",
-                     type=int, default=64_000,
+                     type=int, default=0,
                      help="checkpoint and roll over after a provider invocation reports a "
                           "request at this context size; 0 disables the context trigger")
-    run.add_argument("--rollover-provider-requests", type=int, default=20,
+    run.add_argument("--rollover-provider-requests", type=int, default=0,
                      help="deterministic fallback trigger when provider usage is "
                           "unreported; 0 disables the request cap")
     run.add_argument("--claude-tools", default="Bash,Read,Write",
@@ -210,8 +210,8 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--compatible-query-memory-mb", type=int, default=8192)
     isolated_rollover = isolated.add_mutually_exclusive_group()
     isolated_rollover.add_argument(
-        "--session-rollover-every", type=int, default=1, metavar="N",
-        help="start a fresh provider session every N completed iterations (default: 1)",
+        "--session-rollover-every", type=int, default=0, metavar="N",
+        help="start a fresh provider session every N completed iterations (default: disabled)",
     )
     isolated_rollover.add_argument(
         "--no-session-rollover", dest="session_rollover_every",
@@ -236,8 +236,8 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--max-agent-turns", type=int, default=0)
     isolated.add_argument("--max-stalled-turns", type=int, default=3)
     isolated.add_argument("--rollover-context-size", dest="rollover_context_tokens",
-                          type=int, default=64_000)
-    isolated.add_argument("--rollover-provider-requests", type=int, default=20)
+                          type=int, default=0)
+    isolated.add_argument("--rollover-provider-requests", type=int, default=0)
     isolated.add_argument("--claude-tools", default="Bash,Read,Write")
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
