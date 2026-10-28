@@ -1084,7 +1084,7 @@ def _validate_manifest_relative_input(value) -> Path:
 def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: str,
                snapshot: Path, aliases: dict[str, str], launcher_pid: int,
                progress_path: Path, provider: str, session_state: Path,
-               management_token: str) -> None:
+               management_token: str, runtime_ncpu: int) -> None:
     os.setsid()
     _set_parent_death_signal(signal.SIGTERM)
     if os.getppid() != launcher_pid:
@@ -1096,6 +1096,7 @@ def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: s
     )
     server = AgentRPCServer(
         socket_path, store, allowed_uids={os.getuid()}, socket_mode=0o600,
+        service_factory=lambda path: AgentService(path, runtime_ncpu=runtime_ncpu),
         after_dispatch=_SnapshotRefresh(store.db_path(run_id), snapshot),
         response_transform=_PathAliases(aliases),
         disabled_tools={"export_readonly_snapshot"},
@@ -1942,7 +1943,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             target=_serve_job,
             args=(socket_path, state_root, state_root / ".exports", config.run_id,
                   snapshot, aliases, os.getpid(), progress_path, config.agent,
-                  session_state, management_token),
+                  session_state, management_token, config.run_config.ncpu),
             daemon=False,
         )
         _print_lifecycle(config.run_id, "start-service", **progress_context)
