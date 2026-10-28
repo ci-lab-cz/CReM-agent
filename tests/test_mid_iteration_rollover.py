@@ -69,29 +69,38 @@ def test_thresholds_are_individually_disableable(tmp_path):
         {"observed_context_tokens": 10**9, "provider_requests_since_rollover": 10**6}) is False
 
 
-def test_checkpoint_retirement_preserves_context_trigger_after_small_checkpoint_turn(tmp_path, monkeypatch):
-    """A checkpoint turn must not relabel an already context-triggered rollover."""
+@pytest.mark.parametrize("context_limit, initial_context, requests, checkpoint_context, expected", [
+    (64_000, 64_000, 1, 100, "CONTEXT_THRESHOLD"),
+    (64_000, 1_000, 20, 70_000, "TURN_THRESHOLD"),
+    (64_000, 64_000, 20, 100, "CONTEXT_THRESHOLD"),
+    (0, 10**9, 20, 100, "TURN_THRESHOLD"),
+])
+def test_checkpoint_prompt_and_retirement_preserve_original_trigger(
+        tmp_path, monkeypatch, context_limit, initial_context, requests, checkpoint_context, expected):
+    """Provider telemetry during checkpointing cannot change the supplied trigger."""
     from crem_agent.autonomous import AutonomousRunner
 
     runner = AutonomousRunner.__new__(AutonomousRunner)
     runner.config = AutonomousConfig(
         run_id="r", analysis_prefix=_prefix(tmp_path),
-        rollover_context_tokens=64_000, rollover_provider_requests=20,
+        rollover_context_tokens=context_limit, rollover_provider_requests=20,
     )
     runner.management_token = None
     runner.state_path = tmp_path / "state.json"
     state = {
         "session_id": "session-checkpoint-0001",
-        "observed_context_tokens": 64_000,
-        "provider_requests_since_rollover": 1,
+        "observed_context_tokens": initial_context,
+        "provider_requests_since_rollover": requests,
     }
     run_state = {"latest_iteration": {"iteration_id": 1, "status": "STARTED"}}
     checkpoint_ids = iter((None, 42))
     monkeypatch.setattr(runner, "_checkpoint_id", lambda _iteration: next(checkpoint_ids))
-    monkeypatch.setattr(
-        runner, "_run_turn",
-        lambda *_args, **_kwargs: (0, None, {"observed_context_tokens": 100, "provider_requests": 1}),
-    )
+    def checkpoint_turn(_state, prompt, **_kwargs):
+        assert f'Set `trigger` to "{expected}" for this checkpoint.' in prompt
+        assert prompt.endswith("checkpoint")
+        return 0, None, {"observed_context_tokens": checkpoint_context, "provider_requests": 1}
+
+    monkeypatch.setattr(runner, "_run_turn", checkpoint_turn)
     retirement = {}
 
     def tool_call(tool, params):
@@ -104,7 +113,7 @@ def test_checkpoint_retirement_preserves_context_trigger_after_small_checkpoint_
     monkeypatch.setattr("crem_agent.autonomous._atomic_json", lambda *_args: None)
 
     assert runner._checkpoint_and_retire(state, run_state, "gpt-test", "checkpoint") is True
-    assert retirement["reason"] == "CONTEXT_THRESHOLD"
+    assert retirement["reason"] == expected
 
 
 def _prefix(tmp_path):

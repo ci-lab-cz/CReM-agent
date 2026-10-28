@@ -813,20 +813,26 @@ class AutonomousRunner:
         session_id = state.get("session_id")
         if session_id is None:
             return False
+        trigger = (
+            "CONTEXT_THRESHOLD"
+            if self.config.rollover_context_tokens
+            and int(state.get("observed_context_tokens", 0)) >= self.config.rollover_context_tokens
+            else "TURN_THRESHOLD"
+        )
         before = self._checkpoint_id(iteration_id)
         token = secrets.token_urlsafe(32) if self.management_token is not None else None
         if token is not None:
             self._register_provider_session(session_id, model, token)
         exit_code, _discovered, telemetry = self._run_turn(
-            state, checkpoint_prompt, session_token=token,
+            state, f'Set `trigger` to "{trigger}" for this checkpoint.\n\n{checkpoint_prompt}',
+            session_token=token,
         )
         state["provider_requests_since_rollover"] = (
             int(state.get("provider_requests_since_rollover", 0))
             + telemetry["provider_requests"]
         )
-        # Preserve the largest observed per-request context size so the retirement
-        # record reflects why this checkpoint was requested, including usage emitted
-        # by the checkpoint turn itself.
+        # Retain checkpoint-turn usage for diagnostics without changing the trigger
+        # that originally caused this checkpoint request.
         state["observed_context_tokens"] = max(
             int(state.get("observed_context_tokens", 0)),
             int(telemetry["observed_context_tokens"]),
@@ -841,10 +847,7 @@ class AutonomousRunner:
             return False
         self._tool_call("retire_provider_session", {
             "session_id": session_id,
-            "reason": ("CONTEXT_THRESHOLD"
-                       if int(state.get("observed_context_tokens", 0))
-                       >= (self.config.rollover_context_tokens or 1 << 62)
-                       else "TURN_THRESHOLD"),
+            "reason": trigger,
         })
         self._retire_local_event_log(state)
         state["session_id"] = None

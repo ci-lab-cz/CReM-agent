@@ -1522,3 +1522,5 @@ def test_contract_allows_bounded_seed_refinement_and_limits_stopping_autonomy(tm
     assert "retrieve another page or refine only when needed to select credible seeds" in contract
     assert "Select directly from returned membership rows" in contract
     assert "from one bounded `query_seed_fragments` result" not in contract
+    checkpoint = _flat(_load_template("checkpoint_prompt"))
+    assert "using the exact `trigger` supplied by the runner" in checkpoint
