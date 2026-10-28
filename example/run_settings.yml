@@ -48,6 +48,8 @@ protein_h: ./inputs/protein_h.pdb
 # protonation: /data/tools/molgpka.sif
 input:
   - grid.txt=./inputs/grid.txt
+  # Optional verified target facts; see example/target_info.txt for a template.
+  # - target_info.txt=./inputs/target_info.txt
 
 agent: claude
 model: sonnet
