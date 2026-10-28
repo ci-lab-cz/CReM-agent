@@ -113,6 +113,99 @@ TOOL_PARAM_SCHEMAS = {
     "stop_run": _schema("reason", "detail"),
 }
 
+# This boundary schema rejects wrong JSON shapes before Python, SQLite, or CReM
+# implementation details can turn a recoverable bad agent action into an internal error.
+TOOL_PARAM_TYPES = {
+    "query_seed_fragments": {"limit": "integer", "offset": "integer", "min_frequency": "integer"},
+    "select_crem_seeds": {"selections": "array"},
+    "inspect_fragment": {"fragment_id": "integer", "radius": "integer"},
+    "inspect_atoms": {"smiles": "string"},
+    "query_compatible_fragments": {"operation": "string", "smiles": "string", "radius": "integer", "second_smiles": "string_or_null", "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null", "parameters": "object_or_null", "limit": "integer", "offset": "integer"},
+    "apply_crem_operation": {"operation": "string", "smiles": "string", "radius": "integer", "fragment_row_id": "integer", "second_smiles": "string_or_null", "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null", "protected_ids": "integer_array_or_null", "protected_ids_2": "integer_array_or_null", "parameters": "object_or_null", "max_products": "integer", "offset": "integer", "iteration": "integer_or_null", "scope": "string_or_null", "event_key": "string_or_null"},
+    "apply_multistep_path": {"steps": "object_array", "primary_parent_id": "string_or_null", "source_mol_ids": "string_array_or_null", "candidate_token": "string_or_null", "iteration": "integer_or_null", "event_key": "string_or_null"},
+    "get_candidate_properties": {"smiles": "string"},
+    "filter_candidates": {"smiles": "string_array", "iteration": "integer_or_null", "rejection_contexts": "object_array"},
+    "deduplicate_candidates": {"smiles": "string_array", "iteration": "integer_or_null", "rejection_contexts": "object_array"},
+    "start_iteration": {"observation": "string_or_null"},
+    "record_hypothesis": {"iteration": "integer", "hypothesis": "string", "expected": "string", "references": "object_or_array"},
+    "conclude_hypothesis": {"hypothesis_id": "integer", "status": "string", "conclusion": "string"},
+    "record_rejection": {"iteration": "integer", "reason": "string", "details": "object", "smiles": "string_or_null", "hypothesis_id": "integer_or_null", "candidate_token": "string_or_null", "event_key": "string_or_null", "path": "object_array_or_null"},
+    "reject_candidate_token": {"candidate_token": "string", "reason": "string", "details": "object", "hypothesis_id": "integer_or_null", "event_key": "string_or_null"},
+    "record_shortlist": {"iteration": "integer", "candidates": "object_array"},
+    "record_environment_snapshot": {"rationale": "string", "iteration": "integer_or_null"},
+    "record_service_environment_snapshot": {"rationale": "string", "iteration": "integer_or_null"},
+    "record_analysis_environment": {"rationale": "string", "packages": "object_array", "provenance": "object", "iteration": "integer_or_null"},
+    "record_custom_analysis": {"analysis_type": "string", "parameters": "object", "result": "object_or_array", "provenance": "object", "mol_id": "string_or_null", "iteration": "integer_or_null", "artifact_ids": "string_array_or_null"},
+    "submit_for_docking": {"iteration": "integer", "hypothesis_id": "integer_or_null", "candidate_token": "string", "rationale": "string", "expected_effect": "string", "event_key": "string_or_null"},
+    "dock_pending": {"iteration": "integer", "fake": "boolean", "failures": "string_array_or_null"},
+    "dock_seeds": {"fake": "boolean", "failures": "string_array_or_null"},
+    "get_docking_results": {"limit": "integer", "generated_only": "boolean", "offset": "integer"},
+    "list_successful_molecules": {"limit": "integer", "generated_only": "boolean", "offset": "integer"},
+    "list_best_molecules": {"limit": "integer", "generated_only": "boolean", "offset": "integer"},
+    "inspect_molecule": {"mol_id": "string"}, "inspect_pose": {"mol_id": "string"},
+    "get_pose_atoms": {"mol_id": "string", "limit": "integer", "offset": "integer"},
+    "inspect_target": {"receptor": "string_or_null"},
+    "analyze_interactions": {"mol_id": "string", "interactions": "json", "iteration": "integer_or_null", "receptor": "string_or_null"},
+    "get_interaction_details": {"analysis_id": "integer", "view": "string", "protein_residue": "string_or_null", "interaction": "string_or_null", "cursor": "string_or_null", "limit": "integer"},
+    "finish_iteration": {"iteration": "integer", "observation": "string", "conclusion": "string", "ranking_method": "object_or_null", "state": "object"},
+    "record_agent_state": {"iteration": "integer", "observation": "string", "conclusion": "string", "ranking_method": "object_or_null", "state": "object"},
+    "register_provider_session": {"session_id": "string", "provider": "string", "model": "string", "session_token": "string_or_null", "tool_surface": "string_or_null"},
+    "archive_provider_event": {"session_id": "string", "event": "json", "recorded_at": "string", "event_key": "string", "provider_invocation_id": "string", "provider_turn_index": "integer_or_null"},
+    "list_provider_sessions": {"limit": "integer", "cursor": "string_or_null"},
+    "search_session_history": {"query": "string", "session_id": "string_or_null", "iteration": "integer_or_null", "tool": "string_or_null", "mol_id": "string_or_null", "hypothesis_id": "integer_or_null", "limit": "integer", "cursor": "string_or_null"},
+    "get_session_history_page": {"session_id": "string", "cursor": "string_or_null", "limit": "integer", "max_bytes": "integer"},
+    "record_open_iteration_checkpoint": {"iteration": "integer", "trigger": "string", "state": "object", "observed_context_tokens": "integer_or_null", "provider_requests": "integer_or_null"},
+    "retire_provider_session": {"session_id": "string", "reason": "string"},
+    "stop_run": {"reason": "string", "detail": "string_or_null"},
+}
+
+
+def _matches_param_type(value: object, expected: str) -> bool:
+    if expected == "json":
+        return True
+    if expected.endswith("_or_null"):
+        return value is None or _matches_param_type(value, expected.removesuffix("_or_null"))
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object_or_array":
+        return isinstance(value, (dict, list))
+    if expected.endswith("_array"):
+        item_type = expected.removesuffix("_array")
+        return isinstance(value, list) and all(_matches_param_type(item, item_type) for item in value)
+    raise AssertionError(f"unknown typed RPC schema: {expected}")
+
+
+def _validate_path_steps(steps: list[dict]) -> None:
+    required = {"operation": "string", "radius": "integer", "fragment_row_id": "integer"}
+    optional = {
+        "second_smiles": "string_or_null", "second_source_id": "string_or_null",
+        "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null",
+        "protected_ids": "integer_array_or_null", "protected_ids_2": "integer_array_or_null",
+        "parameters": "object_or_null", "max_products": "integer",
+        "product_offset": "integer", "product_index": "integer",
+    }
+    for index, step in enumerate(steps, 1):
+        missing = set(required) - step.keys()
+        unknown = step.keys() - set(required) - set(optional)
+        if missing or unknown:
+            raise ConfigurationError(
+                f"apply_multistep_path.steps[{index}] has missing {sorted(missing)} "
+                f"or unknown {sorted(unknown)} fields"
+            )
+        for name, expected in {**required, **optional}.items():
+            if name in step and not _matches_param_type(step[name], expected):
+                raise ConfigurationError(
+                    f"apply_multistep_path.steps[{index}].{name} must be {expected.replace('_', ' ')}"
+                )
+
 _ACTIVE_RUN_REQUIRED_TOOLS = frozenset({
     "select_crem_seeds", "apply_multistep_path", "start_iteration",
     "record_hypothesis", "conclude_hypothesis", "record_rejection", "reject_candidate_token",
@@ -155,15 +248,38 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
         not isinstance(params["radius"], int) or isinstance(params["radius"], bool)
     ):
         raise InvalidArgumentsError("inspect_fragment.radius must be an integer")
+    if tool == "select_crem_seeds":
+        selections = params["selections"]
+        if not isinstance(selections, list):
+            raise ConfigurationError("select_crem_seeds.selections must be a list")
+        for selection in selections:
+            if not isinstance(selection, dict):
+                raise ConfigurationError("each seed selection must be an object")
+            fragment_id = selection.get("fragment_id")
+            membership_row_id = selection.get("membership_row_id")
+            rationale = selection.get("rationale")
+            if (
+                isinstance(fragment_id, bool) or not isinstance(fragment_id, int)
+                or isinstance(membership_row_id, bool) or not isinstance(membership_row_id, int)
+                or not isinstance(rationale, str) or not rationale.strip()
+            ):
+                raise ConfigurationError(
+                    "each seed selection requires integer fragment_id, integer membership_row_id, "
+                    "and a non-empty string rationale"
+                )
+    if tool == "apply_multistep_path" and any(
+        isinstance(step, dict) and "stereoisomer_smiles" in step for step in params["steps"]
+    ):
+        raise ConfigurationError("path stereochemistry is assigned automatically")
+    for name, expected in TOOL_PARAM_TYPES.get(tool, {}).items():
+        if name in params and not _matches_param_type(params[name], expected):
+            raise ConfigurationError(f"{tool}.{name} must be {expected.replace('_', ' ')}")
+    if tool == "apply_multistep_path":
+        _validate_path_steps(params["steps"])
     if tool == "record_rejection":
         validate_rejection_reason(params["reason"])
     if tool == "reject_candidate_token":
         validate_rejection_reason(params["reason"])
-    if tool == "apply_multistep_path":
-        if not isinstance(params["steps"], list):
-            raise ConfigurationError("apply_multistep_path.steps must be a list")
-        if any(isinstance(step, dict) and "stereoisomer_smiles" in step for step in params["steps"]):
-            raise ConfigurationError("path stereochemistry is assigned automatically")
     if isolated:
         if tool in {"apply_crem_operation", "apply_multistep_path"} and not params.get("event_key"):
             raise ConfigurationError(f"{tool} requires event_key in isolated production mode")

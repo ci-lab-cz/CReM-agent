@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -25,7 +26,8 @@ from crem_agent.repository import RunRepository
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
 from crem_agent.service import AgentService
-from crem_agent.tool_api import ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS, dispatch_tool, validate_tool_params
+from crem_agent.tool_api import (ALLOWED_TOOLS, TOOL_PARAM_SCHEMAS, TOOL_PARAM_TYPES,
+                                 dispatch_tool, validate_tool_params)
 from conftest import add_seed
 
 
@@ -115,13 +117,24 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
             info={"version": 2}, fragment_set=fragment_set
         ),
     )
-    result = store.initialize("abc123", RunConfig(
+    config = RunConfig(
         output_db=tmp_path / "agent-selected.db", crem_db=canonical,
         docking_config=docking, receptor=receptor,
-    ), additional_inputs={"protein_h.pdb": protein_h}, active_site_margin_angstrom=5.0)
+    )
+
+    def prepare_private_run(staging):
+        home = staging / "provider-home"
+        home.mkdir(mode=0o700)
+        (home / "owner").write_text("abc123")
+
+    result = store.initialize(
+        "abc123", config, additional_inputs={"protein_h.pdb": protein_h},
+        active_site_margin_angstrom=5.0, prepare_private_run=prepare_private_run,
+    )
     assert result["run_id"] == "abc123"
     run_dir = store.root / "abc123"
     assert store.db_path("abc123") == run_dir / "run.sqlite"
+    assert (run_dir / "provider-home" / "owner").read_text() == "abc123"
     boundary = json.loads((run_dir / "metadata" / "boundary.json").read_text())
     assert boundary["isolation_mode"] == "unix-service"
     assert boundary["isolation_metadata"] == {}
@@ -148,6 +161,13 @@ def test_admin_initialization_copies_inputs_and_fixes_database_path(tmp_path, mo
     assert dependency == str(executable.resolve())
     resumed = AgentService.resume(store.db_path("abc123"))
     assert resumed._real_docking_adapter().config_path == run_dir / "inputs" / "docking-config.yml"
+
+    def failed_private_run(_staging):
+        raise ConfigurationError("provider home preparation failed")
+
+    with pytest.raises(ConfigurationError, match="provider home preparation failed"):
+        store.initialize("abc124", config, prepare_private_run=failed_private_run)
+    assert not (store.root / "abc124").exists()
 
 
 def test_cli_requires_explicit_acknowledgement_for_same_user_database(capsys):
@@ -189,7 +209,9 @@ def test_isolated_server_enforces_provider_generation_capabilities(tmp_path, run
     """Retired providers cannot mutate, even if they retain the normal socket."""
     store = _store_with_run(tmp_path, run_db)
     with connect(store.db_path("test-run")) as conn:
-        conn.execute("UPDATE run_metadata SET agent_model='test-model',n_seeds=1")
+        conn.execute(
+            "UPDATE run_metadata SET agent_model='test-model',n_seeds=1,session_rollover_every=1"
+        )
     add_seed(RunRepository(store.db_path("test-run")))
     manager = "m" * 43
     token_a = "a" * 43
@@ -446,19 +468,6 @@ def test_query_too_broad_rpc_error_preserves_safe_structured_details(tmp_path, r
 def test_all_tool_schemas_reject_unknown_and_missing_parameters():
     for tool, (required, _optional) in TOOL_PARAM_SCHEMAS.items():
         params = {name: None for name in required}
-        if tool == "get_candidate_properties":
-            params["smiles"] = "C"
-        if tool in {"filter_candidates", "deduplicate_candidates"}:
-            params["smiles"] = []
-        if tool == "inspect_fragment":
-            params["radius"] = 3
-        if tool == "record_rejection":
-            params["reason"] = "OTHER"
-        if tool == "reject_candidate_token":
-            params["reason"] = "NOT_SELECTED"
-        if tool == "apply_multistep_path":
-            params["steps"] = []
-        validate_tool_params(tool, params)
         with pytest.raises(ConfigurationError, match="unknown parameters"):
             validate_tool_params(tool, {**params, "unexpected_parameter": True})
         if required:
@@ -466,11 +475,104 @@ def test_all_tool_schemas_reject_unknown_and_missing_parameters():
                 validate_tool_params(tool, {name: None for name in sorted(required)[1:]})
 
 
+def test_typed_rpc_schema_covers_every_declared_tool_parameter():
+    for tool, (required, optional) in TOOL_PARAM_SCHEMAS.items():
+        assert set(TOOL_PARAM_TYPES.get(tool, {})) == required | optional
+
+
+@pytest.mark.parametrize(("tool", "params", "field"), [
+    ("record_open_iteration_checkpoint", {
+        "iteration": {"iteration_id": 1}, "trigger": "CONTEXT_THRESHOLD", "state": {},
+    }, "iteration"),
+    ("query_compatible_fragments", {
+        "operation": "grow", "smiles": "CC", "radius": 3, "replace_ids": ["not-an-id"],
+    }, "replace_ids"),
+    ("apply_multistep_path", {"steps": ["not-an-object"]}, "steps"),
+    ("apply_multistep_path", {"steps": [{"operation": "grow", "radius": 3,
+                                             "fragment_row_id": "wrong"}]}, "steps[1].fragment_row_id"),
+])
+def test_typed_rpc_boundary_rejects_wrong_field_types(tool, params, field):
+    with pytest.raises(ConfigurationError, match=re.escape(f"{tool}.{field}")):
+        validate_tool_params(tool, params)
+
+
+def test_checkpoint_wrong_type_returns_actionable_rpc_error(tmp_path):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    response = server.request_response({
+        "run_id": "not-created", "tool": "record_open_iteration_checkpoint",
+        "params": {
+            "iteration": {"iteration_id": 1}, "trigger": "CONTEXT_THRESHOLD", "state": {},
+        },
+    })
+    assert response == {
+        "ok": False, "error": "ConfigurationError",
+        "message": "record_open_iteration_checkpoint.iteration must be integer",
+    }
+
+
 def test_inspect_fragment_requires_an_explicit_radius():
     with pytest.raises(ConfigurationError, match="missing required"):
         validate_tool_params("inspect_fragment", {"fragment_id": 1})
     with pytest.raises(InvalidArgumentsError, match="radius must be an integer"):
         validate_tool_params("inspect_fragment", {"fragment_id": 1, "radius": None})
+
+
+@pytest.mark.parametrize("invalid_selection", [
+    {"fragment_id": 1, "membership_row_id": 1},
+    {"fragment_id": 1, "membership_row_id": 1, "rationale": 7},
+    {"fragment_id": 1, "membership_row_id": 1, "rationale": "   "},
+])
+def test_seed_selection_nested_schema_returns_configuration_error(
+        tmp_path, invalid_selection):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    response = server.request_response({
+        "run_id": "not-created", "tool": "select_crem_seeds",
+        "params": {"selections": [invalid_selection]},
+    })
+    assert response["ok"] is False
+    assert response["error"] == "ConfigurationError"
+    assert "fragment_id" in response["message"]
+    assert "membership_row_id" in response["message"]
+    assert "rationale" in response["message"]
+
+
+@pytest.mark.parametrize("run_id", ["not-created", "", "../malformed"])
+def test_unknown_or_invalid_run_id_returns_configuration_error(tmp_path, run_id):
+    server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    response = server.request_response({"run_id": run_id, "tool": "summary", "params": {}})
+    assert response["ok"] is False
+    assert response["error"] == "ConfigurationError"
+    assert response["error"] != "InternalServiceError"
+    if run_id == "not-created":
+        assert response["message"] == "unknown run ID: not-created"
+
+
+def test_isolated_service_rejects_sibling_run_before_loading_it(tmp_path):
+    class Store:
+        def db_path(self, _run_id):
+            raise AssertionError("sibling run must not be opened")
+
+    server = AgentRPCServer(
+        tmp_path / "agent.sock", Store(), bound_run_id="run-a",
+        management_token="m" * 43,
+    )
+    for tool, params in (("inspect_run_state", {}), ("start_iteration", {})):
+        response = server.request_response({
+            "run_id": "run-b", "tool": tool, "params": params,
+            "session_token": "s" * 43,
+        })
+        assert response == {
+            "ok": False, "error": "ConfigurationError",
+            "message": "run ID is not available on this service socket",
+        }
+
+
+def test_private_agent_socket_keeps_its_parent_private(tmp_path):
+    store = RunStore(tmp_path / "runs")
+    for name in ("run-a", "run-b"):
+        server = AgentRPCServer(tmp_path / name / "agent.sock", store, socket_mode=0o600)
+        server._prepare_socket()
+        assert server.socket_path.parent.stat().st_mode & 0o777 == 0o700
 
 
 def test_removed_stereoisomer_api_is_not_exposed():
@@ -514,33 +616,59 @@ def test_boundary_parameter_schema_rejects_before_opening_run(tmp_path):
                          "params": {"path": "/tmp/escape"}})
 
 
-def test_unexpected_rpc_exception_is_logged_and_sanitized(tmp_path, monkeypatch, caplog):
+def test_unexpected_rpc_exception_is_logged_and_sanitized(tmp_path, monkeypatch, caplog, capsys):
     server = AgentRPCServer(tmp_path / "agent.sock", RunStore(tmp_path / "runs"))
+    secret = "synthetic-management-capability-123456"
 
     class PrivateFailure(Exception):
         pass
 
     def fail(_request):
-        raise PrivateFailure("secret internal detail")
+        raise PrivateFailure(f"management_token={secret}")
 
     monkeypatch.setattr(server, "dispatch", fail)
     with caplog.at_level("ERROR"):
         response = server.request_response({"run_id": "x", "tool": "summary", "params": {}})
     assert response == {"ok": False, "error": "InternalServiceError",
                         "message": "internal deterministic service error"}
-    assert "secret internal detail" not in response["message"]
+    assert secret not in json.dumps(response)
+    assert secret not in caplog.text
     assert "unhandled RPC failure" in caplog.text
+
+    def fail_with_tool_error(_request):
+        raise ConfigurationError("refresh_token=synthetic-refresh-123456")
+
+    monkeypatch.setattr(server, "dispatch", fail_with_tool_error)
+    response = server.request_response({"run_id": "x", "tool": "summary", "params": {}})
+    assert response["error"] == "ConfigurationError"
+    assert "synthetic-refresh-123456" not in json.dumps(response)
+    captured = capsys.readouterr()
+    assert secret not in captured.out + captured.err
+    assert "synthetic-refresh-123456" not in captured.out + captured.err
 
 
 def test_docking_backend_failure_is_persisted_with_private_diagnostics(
-    tmp_path, run_db, monkeypatch,
+    tmp_path, run_db, monkeypatch, capsys,
 ):
     store = _store_with_run(tmp_path, run_db)
     server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+    secrets = (
+        "provider_access_token=synthetic-access-123456",
+        "refresh_token=synthetic-refresh-123456",
+        "api_key=synthetic-api-123456",
+        "Authorization: Bearer synthetic-auth-123456",
+        "session_token=synthetic-session-123456",
+        "mutation_capability=synthetic-mutation-123456",
+        "management_token=synthetic-management-123456",
+        "Cookie: session=synthetic-cookie-123456",
+    )
 
     def fail(*_args, **_kwargs):
         try:
-            raise RuntimeError("precise protonation failure /private/model password=hunter2")
+            raise RuntimeError(
+                "precise protonation failure /private/model password=hunter2\n"
+                + "\n".join(secrets)
+            )
         except RuntimeError as cause:
             raise DockingBackendError(
                 "Docking backend failed during protonation selection.",
@@ -569,6 +697,11 @@ def test_docking_backend_failure_is_persisted_with_private_diagnostics(
     assert "precise protonation failure /private/model" in diagnostic
     assert "Traceback (most recent call last)" in diagnostic
     assert "hunter2" not in diagnostic
+    for secret in secrets:
+        assert secret.split("synthetic-", 1)[1] not in diagnostic
+        assert secret.split("synthetic-", 1)[1] not in json.dumps(response)
+    captured = capsys.readouterr()
+    assert "synthetic-" not in captured.out + captured.err
     assert "password=REDACTED" in diagnostic
     assert diagnostic_path.stat().st_mode & 0o777 == 0o600
 
