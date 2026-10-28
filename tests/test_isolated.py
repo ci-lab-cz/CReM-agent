@@ -1,7 +1,9 @@
+import errno
 import io
 import json
 import os
 import signal
+import shutil
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +17,7 @@ from crem_agent.config import RunConfig
 from crem_agent.errors import ConfigurationError, StateError
 from crem_agent.isolated import (
     IsolatedRunConfig,
+    _remove_private_directory,
     ProviderRuntime,
     _claim_sandbox,
     _preflight_resumed_provider,
@@ -72,6 +75,73 @@ def _mount_pairs(command):
         if value in {"--bind", "--ro-bind"}:
             pairs.append((value, command[index + 1], command[index + 2]))
     return pairs
+
+
+def test_private_directory_removal_retries_transient_nfs_error(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    attempts = 0
+    real_rmtree = shutil.rmtree
+    delays = []
+
+    def flaky_rmtree(path):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OSError(errno.ENOTEMPTY, "Directory not empty", path)
+        real_rmtree(path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", flaky_rmtree)
+    monkeypatch.setattr("crem_agent.isolated.time.sleep", delays.append)
+
+    _remove_private_directory(directory)
+
+    assert attempts == 3
+    assert delays == [0.05, 0.1]
+    assert not directory.exists()
+
+
+def test_private_directory_removal_retries_missing_child_race(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    (directory / "remaining").touch()
+    attempts = 0
+    real_rmtree = shutil.rmtree
+    delays = []
+
+    def flaky_rmtree(path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise FileNotFoundError(errno.ENOENT, "No such file", path / "vanished")
+        real_rmtree(path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", flaky_rmtree)
+    monkeypatch.setattr("crem_agent.isolated.time.sleep", delays.append)
+
+    _remove_private_directory(directory)
+
+    assert attempts == 2
+    assert delays == [0.05]
+    assert not directory.exists()
+
+
+def test_private_directory_removal_does_not_retry_other_errors(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    attempts = 0
+
+    def denied_rmtree(path):
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", denied_rmtree)
+
+    with pytest.raises(PermissionError):
+        _remove_private_directory(directory)
+
+    assert attempts == 1
 
 
 def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
@@ -556,6 +626,20 @@ def test_provider_preflight_uses_production_mount_builder(tmp_path, monkeypatch)
         "/workspace/tool/provider/codex", "native-executable",
     )
     calls = []
+    connections = []
+    real_connect = sqlite3.connect
+
+    class TrackingConnection(sqlite3.Connection):
+        was_closed = False
+
+        def close(self):
+            self.was_closed = True
+            super().close()
+
+    def tracking_connect(*args, **kwargs):
+        connection = real_connect(*args, factory=TrackingConnection, **kwargs)
+        connections.append(connection)
+        return connection
 
     def fake_builder(*args, child=None, **kwargs):
         calls.append((args, child, kwargs))
@@ -565,12 +649,14 @@ def test_provider_preflight_uses_production_mount_builder(tmp_path, monkeypatch)
         output = "Logged in using ChatGPT" if "status" in command else ""
         return SimpleNamespace(returncode=0, stdout=output)
 
+    monkeypatch.setattr("crem_agent.isolated.sqlite3.connect", tracking_connect)
     monkeypatch.setattr("crem_agent.isolated.build_bwrap_command", fake_builder)
     monkeypatch.setattr("crem_agent.isolated.subprocess.run", fake_run)
     preflight_isolated_provider(
         config, sandbox, provider_home, runtime, Path("/usr/bin/bwrap")
     )
 
+    assert connections[0].was_closed
     assert len(calls) == 3
     assert all(call[0][0] is config for call in calls)
     assert all(call[0][6] is runtime for call in calls)
@@ -1534,3 +1620,20 @@ def test_sandbox_child_receives_the_trimmed_claude_tool_surface(tmp_path):
 def test_sandbox_child_defaults_to_the_trimmed_tool_surface(tmp_path):
     config = _isolated_config(tmp_path, agent="claude")
     assert config.claude_tools == "Bash,Read,Write"
+
+
+def test_private_directory_cleanup_exhaustion_is_bounded(tmp_path, monkeypatch):
+    directory = tmp_path / "private"
+    directory.mkdir()
+    attempts = []
+    monkeypatch.setattr("crem_agent.isolated.time.sleep", lambda _: None)
+
+    def busy(path):
+        attempts.append(path)
+        raise OSError(errno.EBUSY, "busy", path)
+
+    monkeypatch.setattr("crem_agent.isolated.shutil.rmtree", busy)
+    with pytest.raises(OSError):
+        _remove_private_directory(directory)
+    assert len(attempts) == 10
+    assert directory.is_dir()
