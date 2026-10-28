@@ -647,9 +647,14 @@ def _initialize_run_locked(config: RunConfig, target: Path, input_seeds: Path | 
 
 
 class AgentService:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, runtime_ncpu: int | None = None):
+        if runtime_ncpu is not None and (
+            isinstance(runtime_ncpu, bool) or not isinstance(runtime_ncpu, int) or runtime_ncpu <= 0
+        ):
+            raise ConfigurationError("runtime_ncpu must be a positive integer")
         self.repo = RunRepository(db_path)
         self.metadata = self.repo.metadata()
+        self.ncpu = self.metadata["ncpu"] if runtime_ncpu is None else runtime_ncpu
         stored_config = json.loads(self.metadata["config_json"])
         self.crem = CReMDatabase(
             self.metadata["crem_db_path"], self.metadata["crem_set"],
@@ -675,7 +680,7 @@ class AgentService:
                 f"run DB schema is {found}, expected {SCHEMA_VERSION}; "
                 "ordinary resume does not perform migrations"
             )
-        service = cls(db_path)
+        service = cls(db_path, runtime_ncpu=expected.ncpu if expected is not None else None)
         service._verify_current_inputs()
         if expected:
             expected.validate()
@@ -2502,7 +2507,7 @@ class AgentService:
         if not fake:
             self._verify_docking_protocol()
         adapter = FakeDockingAdapter(failures=failures) if fake else self._real_docking_adapter()
-        return dock_pending(self.repo, 0, self.metadata["ncpu"], self.metadata["docking_backend"], adapter)
+        return dock_pending(self.repo, 0, self.ncpu, self.metadata["docking_backend"], adapter)
 
     def dock_pending(self, iteration: int, fake: bool = False, failures: set[str] | None = None) -> dict:
         self.require_active_run()
@@ -2511,7 +2516,7 @@ class AgentService:
         else:
             self._verify_docking_protocol()
             adapter = self._real_docking_adapter()
-        return dock_pending(self.repo, iteration, self.metadata["ncpu"], self.metadata["docking_backend"], adapter)
+        return dock_pending(self.repo, iteration, self.ncpu, self.metadata["docking_backend"], adapter)
 
     def _real_docking_adapter(self) -> EasyDockAdapter:
         with connect(self.db_path, readonly=True) as conn:

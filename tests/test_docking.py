@@ -128,6 +128,7 @@ def test_real_docking_verifies_the_run_scoped_frozen_protocol(monkeypatch):
     service = object.__new__(AgentService)
     service.repo = object()
     service.metadata = {"ncpu": 4, "docking_backend": "qvina"}
+    service.ncpu = 4
     service.require_active_run = lambda: None
     verified = []
     adapter = object()
@@ -425,3 +426,51 @@ def test_easydock_interrupt_propagates_preserves_results_and_cleans_up(repo, tmp
                FROM agent_iterations WHERE iteration_id=1"""
         ).fetchone()
     assert tuple(counts) == (4, 1)
+
+
+def test_resume_uses_current_cpu_allocation_for_seeds_and_candidates(run_db, repo):
+    from dataclasses import replace
+    from crem_agent.config import RunConfig
+    from crem_agent.util import canonical_json
+
+    metadata = repo.metadata()
+    initialized = RunConfig(
+        output_db=run_db, crem_db=Path(metadata["crem_db_path"]), ncpu=8, n_seeds=1,
+        max_successful_dockings=metadata["max_successful_dockings"],
+        max_dock_batch=metadata["max_dock_batch"],
+    )
+    stored_config = canonical_json(initialized.serializable())
+    with connect(run_db) as conn:
+        conn.execute(
+            "UPDATE run_metadata SET ncpu=8,n_seeds=1,config_json=?,protonation_config=?",
+            (stored_config, canonical_json({"program": None, "kind": "none", "sha256": None})),
+        )
+    add_seed(repo, score=None)
+    assert AgentService(run_db).ncpu == 8
+    resumed = AgentService.resume(run_db, expected=replace(initialized, ncpu=32))
+    assert resumed.ncpu == 32
+    assert resumed.dock_seeds(fake=True)["allocation"]["ncpu_total"] == 32
+    iteration = repo.start_iteration()["iteration_id"]
+    add_candidate(repo, iteration, "CCCO")
+    assert resumed.dock_pending(iteration, fake=True)["allocation"]["ncpu_total"] == 32
+    with connect(run_db, readonly=True) as conn:
+        row = conn.execute("SELECT ncpu,config_json FROM run_metadata").fetchone()
+        assert row["ncpu"] == 8 and row["config_json"] == stored_config
+        batch = conn.execute(
+            "SELECT ncpu_total,ncpu_per_complex,dock_in_parallel FROM agent_iterations WHERE iteration_id=?",
+            (iteration,),
+        ).fetchone()
+    expected_allocation = allocate_docking_cpus(32, 1, "qvina")
+    assert tuple(batch) == (32, expected_allocation.ncpu_per_complex, expected_allocation.dock_in_parallel)
+    assert AgentService.resume(run_db).ncpu == 8  # Direct callers retain the recorded fallback.
+    assert AgentService(run_db, runtime_ncpu=4).ncpu == 4
+
+
+@pytest.mark.parametrize("ncpu", [0, -1, True, 1.5, "32"])
+def test_invalid_runtime_cpu_override_is_rejected_before_opening_state(tmp_path, ncpu):
+    from crem_agent.errors import ConfigurationError
+
+    missing = tmp_path / "missing.sqlite"
+    with pytest.raises(ConfigurationError, match="runtime_ncpu must be a positive integer"):
+        AgentService(missing, runtime_ncpu=ncpu)
+    assert not missing.exists()

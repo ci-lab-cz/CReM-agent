@@ -169,3 +169,16 @@ def test_directory_config_is_rejected(tmp_path):
 def test_removed_early_stop_cli_flag_is_rejected(command, options):
     with pytest.raises(CLIError, match="unrecognized arguments: --allow-agent-early-stop"):
         build_parser().parse_args([command, *options, "--allow-agent-early-stop"])
+
+
+@pytest.mark.parametrize("override, expected", [(None, 10), (32, 32)])
+def test_cpu_launch_setting_uses_cli_then_yaml(settings, monkeypatch, override, expected):
+    settings.write_text(settings.read_text() + "ncpu: 10\n")
+    captured = {}
+    monkeypatch.setattr("crem_agent.cli._run_isolated", lambda args:
+                        captured.update(ncpu=args.run_config.ncpu) or {})
+    args = ["isolated-run", "--config", str(settings)]
+    if override is not None:
+        args += ["--ncpu", str(override)]
+    assert main(args) == 0
+    assert captured["ncpu"] == expected

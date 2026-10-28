@@ -74,6 +74,12 @@ Claude accepts `low|medium|high|xhigh|max`.
 
 ## Progress reporting and logs
 
+Docking CPU allocation is chosen per `isolated-run` launch, including resume, in this
+order: explicit `--ncpu`, YAML `ncpu`, then the current available CPU count.
+The job-local service uses this allocation rather than the original run's CPU setting.
+Original initialization metadata remains unchanged; iteration docking statistics record
+the actual `ncpu_total`, `ncpu_per_complex`, and `dock_in_parallel` used for that batch.
+
 `isolated-run` prints concise `CREM-AGENT` progress lines alongside the complete provider
 event stream. Lifecycle lines show preflight, initialization/resume, service startup,
 agent launch, and cleanup. Authoritative task lines show the current task and iteration,

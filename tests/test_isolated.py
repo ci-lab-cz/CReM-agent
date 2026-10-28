@@ -1635,3 +1635,30 @@ def test_private_directory_cleanup_exhaustion_is_bounded(tmp_path, monkeypatch):
         _remove_private_directory(directory)
     assert len(attempts) == 10
     assert directory.is_dir()
+
+
+def test_job_service_factory_receives_launch_cpu_allocation(tmp_path, run_db, monkeypatch):
+    from crem_agent.isolated import _serve_job
+
+    observed = {}
+    monkeypatch.setattr("crem_agent.isolated.os.setsid", lambda: None)
+    monkeypatch.setattr("crem_agent.isolated._set_parent_death_signal", lambda _: None)
+    monkeypatch.setattr("crem_agent.isolated.signal.signal", lambda *_: None)
+    monkeypatch.setattr("crem_agent.isolated.RunStore", lambda *_a, **_k:
+                        SimpleNamespace(db_path=lambda _run: run_db))
+
+    class Server:
+        def __init__(self, *_args, **kwargs):
+            observed["service"] = kwargs["service_factory"](run_db)
+            observed["bound_run"] = kwargs["bound_run_id"]
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr("crem_agent.isolated.AgentRPCServer", Server)
+    _serve_job(tmp_path / "agent.sock", tmp_path, tmp_path, "test-run",
+               tmp_path / "snapshot", {}, os.getppid(), tmp_path / "progress.log",
+               "claude", tmp_path / "orchestrator.json", "m" * 32, 32)
+    assert observed["service"].ncpu == 32
+    assert observed["service"].metadata["ncpu"] == 8
+    assert observed["bound_run"] == "test-run"
