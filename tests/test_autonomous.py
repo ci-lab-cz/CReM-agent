@@ -303,7 +303,8 @@ def test_all_provider_instruction_fragments_are_packaged_and_renderable():
         "isolated_boundary": {},
         "protein_h_input": {"PROTEIN_H_PATH": "/workspace/inputs/protein_h.pdb"},
         "active_site_input": {"ACTIVE_SITE_PATH": "/workspace/inputs/active_site.pdb"},
-        "rollover_prompt": {},
+        "rollover_prompt": {"CALL_PREFIX": "crem-agent call --run test",
+                            "MANIFEST_PATH": "/workspace/work/tool-manifest.json"},
         "resume_prompt": {},
     }
     for name, values in expected.items():
@@ -851,6 +852,10 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
          "current_session_rollover": {
              "completed_iteration": 1, "retired_session_id": retired,
              "handoff_sha256": "a" * 64,
+         },
+         "current_handoff": {
+             "available": True, "completed_iteration": 1,
+             "handoff_sha256": "a" * 64,
          }},
         {**_active_state(), "stopped": True},
     ])
@@ -887,7 +892,12 @@ def test_runner_never_resumes_authoritatively_retired_session(tmp_path, monkeypa
     result = runner.run()
 
     assert result["session_id"] == replacement
-    assert prompts == [_render_template(_load_template("rollover_prompt"), {})]
+    assert prompts == [_render_template(_load_template("rollover_prompt"), {
+        "CALL_PREFIX": runner._call_prefix(),
+        "MANIFEST_PATH": str(workspace / "tool-manifest.json"),
+    })]
+    assert "{{" not in prompts[0]
+    assert "Read AGENT_CONTRACT.md." not in prompts[0]
     assert ("register_provider_session", {
         "session_id": replacement, "provider": "codex", "model": "gpt-test",
     }) in calls

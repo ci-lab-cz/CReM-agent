@@ -871,6 +871,18 @@ class AutonomousRunner:
         # Compatibility for direct callers of the former provider-specific helper.
         self._preflight_subscription()
 
+    @staticmethod
+    def _has_authoritative_handoff(run_state: dict) -> bool:
+        handoff = run_state.get("current_handoff")
+        return isinstance(handoff, dict) and handoff.get("available") is True
+
+    @staticmethod
+    def _needs_bounded_continuation(state: dict, run_state: dict) -> bool:
+        retired = run_state.get("last_retired_session")
+        retired_id = retired.get("session_id") if isinstance(retired, dict) else None
+        return bool(AutonomousRunner._has_authoritative_handoff(run_state)
+                    or retired_id or state.get("last_retired_session_id"))
+
     def _call_prefix(self) -> str:
         if self.db_path is not None:
             return shlex.join([
@@ -1126,7 +1138,10 @@ class AutonomousRunner:
             if self._synchronize_provider_session(state, initial, recorded_model):
                 _atomic_json(self.state_path, state)
             contract = self._write_contract()
-            rollover_prompt = _render_template(_load_template("rollover_prompt"), {})
+            rollover_prompt = _render_template(_load_template("rollover_prompt"), {
+                "CALL_PREFIX": self._call_prefix(),
+                "MANIFEST_PATH": str(self.workspace / "tool-manifest.json"),
+            })
             checkpoint_prompt = _render_template(_load_template("checkpoint_prompt"), {})
             resume_prompt = _render_template(_load_template("resume_prompt"), {})
             current_state = initial
@@ -1138,8 +1153,7 @@ class AutonomousRunner:
                     raise StateError("maximum agent turn count reached while the run is still active")
                 if state.get("session_id"):
                     prompt = resume_prompt
-                elif (current_state.get("current_session_rollover")
-                      or current_state.get("last_retired_session")):
+                elif self._needs_bounded_continuation(state, current_state):
                     # Either rollover kind leaves an authoritative continuation to fetch.
                     prompt = rollover_prompt
                 else:

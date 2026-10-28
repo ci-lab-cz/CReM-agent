@@ -228,8 +228,11 @@ fresh provider session is registered. Read-only inspection remains available, an
 most recently retired session may still terminate the run before its replacement is
 registered. The runner consults SQLite before every resume, so a crash after retirement
 but before updating disposable `orchestrator.json` cannot accidentally resume the old
-session. The new session receives a short instruction to read the contract, inspect the
-run, retrieve the current handoff, and verify its hash. Use
+session. The new session receives a bounded continuation prompt with its typed command
+prefix: inspect the run, retrieve the current handoff, and verify its hash. It reads
+relevant contract sections only when a rule is missing or unclear, rather than routinely
+loading the full contract. Both handoff retrieval and the compact state summary select
+the same eligible continuation. Use
 `--session-rollover-every N` for a wider boundary or `--no-session-rollover` to disable
 rollover. No rollover is created once the successful-docking budget is exhausted.
 

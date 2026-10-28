@@ -128,6 +128,12 @@ def test_checkpoint_captures_open_iteration_and_agent_strategy(run_db, repo):
     handoff = service.get_current_handoff()
     assert handoff["kind"] == "OPEN_ITERATION_CHECKPOINT"
     assert handoff["open_iteration"] == iteration
+    inspected = service.inspect_run_state()["current_handoff"]
+    assert inspected == {
+        "available": True,
+        "completed_iteration": None,
+        "handoff_sha256": handoff["handoff_sha256"],
+    }
     payload = handoff["handoff"]
     # Deterministic parts are rebuilt from SQLite...
     assert payload["open_iteration"]["iteration_id"] == iteration
@@ -384,3 +390,83 @@ def test_checkpoint_telemetry_is_validated(run_db, repo, value):
         service.record_open_iteration_checkpoint(
             iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state(),
             observed_context_tokens=value)
+
+@pytest.mark.parametrize("local", [False, True])
+def test_retirement_uses_bounded_continuation_even_without_handoff(local):
+    from crem_agent.autonomous import AutonomousRunner
+    state = {"last_retired_session_id": SESSION} if local else {}
+    run = {"current_handoff": {"available": False}}
+    if not local:
+        run["last_retired_session"] = {"session_id": SESSION}
+    assert AutonomousRunner._needs_bounded_continuation(state, run)
+    assert not AutonomousRunner._has_authoritative_handoff(run)
+    assert not AutonomousRunner._needs_bounded_continuation({}, {})
+
+
+def test_checkpoint_summary_matches_latest_valid_continuation(run_db, repo):
+    service, iteration = _open_run(run_db, repo)
+    service.record_open_iteration_checkpoint(iteration=iteration, trigger="CONTEXT_THRESHOLD", state=_state())
+    old = service.get_current_handoff()["handoff_sha256"]
+    state = _state()
+    state["next_step_priorities"] = ["different next experiment"]
+    service.record_open_iteration_checkpoint(iteration=iteration, trigger="TURN_THRESHOLD", state=state)
+    current = service.get_current_handoff()
+    assert current["handoff_sha256"] != old
+    assert service.inspect_run_state()["current_handoff"]["handoff_sha256"] == current["handoff_sha256"]
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_iterations SET status='ABORTED' WHERE iteration_id=?", (iteration,))
+    assert service.get_current_handoff() is None
+    assert not service.inspect_run_state()["current_handoff"]["available"]
+
+
+def test_open_checkpoint_takes_precedence_over_completed_iteration_handoff(run_db, repo):
+    service, first = _open_run(run_db, repo)
+    with connect(run_db) as conn:
+        conn.execute("UPDATE run_metadata SET session_rollover_every=1")
+    service.finish_iteration(first, observation="done", conclusion="continue", ranking_method={}, state=_state())
+    rollover = service.get_current_handoff()
+    assert rollover["kind"] == "ITERATION_HANDOFF"
+    with connect(run_db) as conn:
+        conn.execute("""INSERT INTO agent_provider_sessions(session_id,provider,model,status,started_at)
+                        VALUES ('session-checkpoint-0002','codex','gpt-test','ACTIVE',datetime('now'))""")
+    second = repo.start_iteration()["iteration_id"]
+    service.record_open_iteration_checkpoint(iteration=second, trigger="TURN_THRESHOLD", state=_state())
+    checkpoint = service.get_current_handoff()
+    inspected = service.inspect_run_state()
+    assert checkpoint["kind"] == "OPEN_ITERATION_CHECKPOINT"
+    assert checkpoint["open_iteration"] == second
+    assert inspected["current_handoff"]["handoff_sha256"] == checkpoint["handoff_sha256"]
+    assert inspected["current_session_rollover"]["handoff_sha256"] == rollover["handoff_sha256"]
+    assert "handoff_json" not in inspected["current_session_rollover"]
+    with connect(run_db) as conn:
+        conn.execute("UPDATE agent_iterations SET status='ABORTED' WHERE iteration_id=?", (second,))
+    assert service.get_current_handoff()["handoff_sha256"] == rollover["handoff_sha256"]
+
+
+def test_inspection_keeps_iteration_and_handoff_on_one_read_snapshot(run_db, repo, monkeypatch):
+    service, iteration = _open_run(run_db, repo)
+    service.record_open_iteration_checkpoint(
+        iteration=iteration, trigger="TURN_THRESHOLD", state=_state(),
+    )
+    digest = service.get_current_handoff()["handoff_sha256"]
+    select_handoff = service._current_handoff_record
+
+    def abort_before_handoff_selection(reader):
+        # Commit from an independent connection after inspection read the iteration.
+        with connect(run_db) as writer:
+            writer.execute(
+                "UPDATE agent_iterations SET status='ABORTED' WHERE iteration_id=?",
+                (iteration,),
+            )
+        return select_handoff(reader)
+
+    monkeypatch.setattr(service, "_current_handoff_record", abort_before_handoff_selection)
+    inspected = service.inspect_run_state()
+    assert inspected["latest_iteration"]["status"] == "STARTED"
+    assert inspected["current_handoff"]["available"] is True
+    assert inspected["current_handoff"]["handoff_sha256"] == digest
+
+    monkeypatch.setattr(service, "_current_handoff_record", select_handoff)
+    after = service.inspect_run_state()
+    assert after["latest_iteration"]["status"] == "ABORTED"
+    assert after["current_handoff"]["available"] is False
