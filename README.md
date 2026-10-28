@@ -14,6 +14,8 @@ state into its private sandbox home.
 
 ## Documentation
 
+See [CHANGELOG.md](CHANGELOG.md) for important changes and compatibility notes.
+
 | Document | Contents |
 | --- | --- |
 | [Autonomous runner](docs/autonomous-runner.md) | Bubblewrap mode, mount policy, lifecycle, session rollover and handoff, provider history, progress logs, restart and failure |
