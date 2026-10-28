@@ -625,6 +625,23 @@ def test_interaction_details_never_silently_truncates_one_occurrence(monkeypatch
         service.get_interaction_details(result["analysis_id"], view="occurrences")
 
 
+def test_prolif_detail_reader_rejects_oversized_decompression(monkeypatch, repo, tmp_path):
+    _stored_pose(repo)
+    protein = tmp_path / "protein_h.pdb"
+    protein.write_text("MODEL\nENDMDL\n")
+    monkeypatch.setattr("crem_agent.service.calculate_interactions", lambda *args, **kwargs: {
+        "mol_id": "pose-01", "smiles": "CCO", "prolif_version": "test",
+        "prolif_provenance": None,
+        "crem_atom_mapping": {"status": "exact", "atoms": []},
+        "relevant_ligand_atoms": [], "relevant_protein_atoms": [], "interactions": [],
+    })
+    service = AgentService(repo.path)
+    analysis_id = service.analyze_interactions("pose-01", protein)["analysis_id"]
+    monkeypatch.setattr("crem_agent.service._PROLIF_ARTIFACT_MAX_BYTES", 64)
+    with pytest.raises(StateError, match="decompression safety limit"):
+        service.get_interaction_details(analysis_id)
+
+
 def test_prolif_artifact_publication_failure_rolls_back(monkeypatch, repo, tmp_path):
     _stored_pose(repo)
     protein = tmp_path / "protein_h.pdb"
