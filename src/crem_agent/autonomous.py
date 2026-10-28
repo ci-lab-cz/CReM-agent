@@ -433,7 +433,7 @@ class AutonomousConfig:
     claude_tools: str = "Bash,Read,Write"
     local_base_url: str | None = None
     local_allow_remote: bool = False
-    local_timeout_seconds: float = 900.0
+    local_timeout_seconds: float = 10_800.0
     local_max_context_tokens: int = 32_768
     local_max_output_tokens: int = 4_096
     local_temperature: float = 0.2

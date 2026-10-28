@@ -43,7 +43,8 @@ def _add_local_provider_options(parser: argparse.ArgumentParser, *, include_key:
             "--local-api-key-file", type=Path,
             help="optional API key file; alternatively set CREM_AGENT_LOCAL_API_KEY",
         )
-    parser.add_argument("--local-timeout", type=float, default=900.0, metavar="SECONDS")
+    parser.add_argument("--local-timeout", type=float, default=10_800.0, metavar="SECONDS",
+                        help="provider HTTP request timeout (default: 10800 seconds / 3 hours)")
     parser.add_argument("--local-max-context-tokens", type=int, default=32_768)
     parser.add_argument("--local-max-output-tokens", type=int, default=4_096)
     parser.add_argument("--local-temperature", type=float, default=0.2)

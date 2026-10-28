@@ -45,6 +45,7 @@ def test_isolated_runner_forwards_reminder_policy_without_changing_provider(tmp_
     config.validate()
     assert config.local_progress_reminders is (not disabled)
     assert "local_progress_reminders" not in config.run_config.agent_provider_config
+    assert config.local_timeout_seconds == 10_800.0
     command = build_bwrap_command(config, tmp_path / "sandbox", tmp_path / "agent.sock",
                                   tmp_path / "snapshot", tmp_path / "inputs", tmp_path / "provider-home",
                                   None, Path("/usr/bin/bwrap"))
@@ -140,3 +141,16 @@ def test_initialize_rejects_hosted_typed_mode(tmp_path, monkeypatch, agent):
         "--crem-db", str(tmp_path / "v2.db"), "--agent-provider", agent,
         "--local-tool-mode", "structured-tool",
     ]) == 2
+
+
+@pytest.mark.parametrize("override, expected", [(None, 10_800.0), (60, 60.0)])
+def test_cli_forwards_three_hour_timeout_and_explicit_override(monkeypatch, override, expected):
+    captured = {}
+    monkeypatch.setattr("crem_agent.cli.run_autonomous",
+                        lambda config: captured.update(config=config) or {})
+    args = ["run", "--run", "timeout-test", "--agent", "local", "--model", "test-model",
+            "--local-base-url", "http://127.0.0.1:8000/v1"]
+    if override is not None:
+        args += ["--local-timeout", str(override)]
+    assert main(args) == 0
+    assert captured["config"].local_timeout_seconds == expected

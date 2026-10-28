@@ -101,7 +101,7 @@ class IsolatedRunConfig:
     local_tool_mode: str = "structured-command"
     local_allow_remote: bool = False
     local_api_key_file: Path | None = None
-    local_timeout_seconds: float = 900.0
+    local_timeout_seconds: float = 10_800.0
     local_max_context_tokens: int = 32_768
     local_max_output_tokens: int = 4_096
     local_temperature: float = 0.2

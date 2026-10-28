@@ -22,6 +22,10 @@ can change; record the exact requested and reported model for each experiment.
 
 ## Optional settings
 
+- `--local-timeout SECONDS` defaults to `10800` (3 hours) per provider HTTP request,
+  including preflight requests. This is not a total run or scheduler wall-time limit;
+  supply an explicit value to override it.
+
 - `--no-local-progress-reminders` on `run` or `isolated-run` disables the experimental
   typed-mode advisory policy for a fresh comparison. The current default is preserved;
   see [progress reminders](local-vllm.md#experimental-typed-tool-actions) for resume behaviour.

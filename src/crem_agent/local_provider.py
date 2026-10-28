@@ -71,7 +71,7 @@ def validate_local_base_url(value: str, *, allow_remote: bool = False) -> str:
 class LocalProviderConfig:
     base_url: str
     model: str
-    timeout_seconds: float = 900.0
+    timeout_seconds: float = 10_800.0
     max_context_tokens: int = 32_768
     max_output_tokens: int = 4_096
     temperature: float = 0.2

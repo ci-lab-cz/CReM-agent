@@ -1367,3 +1367,14 @@ def test_configured_local_server_integration():
     ))
     metadata = provider.preflight()
     assert metadata["reported_model"]
+
+
+@pytest.mark.parametrize("override, expected", [(None, 10_800.0), (60.0, 60.0)])
+def test_http_timeout_defaults_to_three_hours_and_respects_override(override, expected):
+    provider = _provider({"data": [{"id": "qwen-test"}]})
+    if override is not None:
+        provider.config = replace(provider.config, timeout_seconds=override)
+    provider.list_models()
+    assert provider.config.timeout_seconds == expected
+    assert provider._opener.requests[0][1] == expected
+    assert AutonomousConfig(run_id="timeout-test").local_timeout_seconds == 10_800.0
