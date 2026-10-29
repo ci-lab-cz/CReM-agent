@@ -134,8 +134,10 @@ supply its `auth.json`, regardless of the source filename. Only this file is cop
 atomically with mode `0600`; neither the original file nor its parent is mounted.
 The host-only `metadata/provider-home.json` records the source path, never its contents,
 for future authentication recovery. Resume first validates the run-private credential;
-on authentication failure it retries the recorded source. An explicit launch setting
-overrides that source and is remembered after successful preflight. Without a configured
+on authentication failure or a missing credential file it retries the recorded source.
+An explicitly changed source is authenticated first and replaces the private credential
+and recorded source only after successful preflight. Unsafe or unreadable private paths
+remain fatal. Without a configured
 source, the normal selected provider's host credential remains the default.
 
 Native provider executables are mounted as one read-only file. A recognized official

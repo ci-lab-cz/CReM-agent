@@ -1743,8 +1743,9 @@ def test_resume_restores_recorded_credential_source(tmp_path, monkeypatch, expli
     monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda *_args: {})
     monkeypatch.setattr("crem_agent.isolated._prepare_analysis_environment", lambda *_args: None)
 
-    def preflight(actual_config, *_args):
+    def preflight(actual_config, *_args, prefer_source=False):
         assert actual_config.agent_credentials_file == (override if explicit else source)
+        assert prefer_source is explicit
         return {}
 
     monkeypatch.setattr("crem_agent.isolated._preflight_resumed_provider", preflight)
@@ -1756,3 +1757,72 @@ def test_resume_restores_recorded_credential_source(tmp_path, monkeypatch, expli
         run_isolated(launch_config)
     record = json.loads((run_dir / "metadata" / "provider-home.json").read_text())
     assert record["agent_credentials_file"] == str(override if explicit else source)
+
+
+@pytest.mark.parametrize("agent,credential", [
+    ("claude", ".claude/.credentials.json"), ("codex", ".codex/auth.json"),
+])
+@pytest.mark.parametrize("case", ["missing-private", "changed-source", "missing-source", "invalid-source"])
+def test_resume_missing_private_or_changed_source(tmp_path, monkeypatch, agent, credential, case):
+    source = tmp_path / "selected.json"
+    source.write_text('{"token":"selected"}')
+    config = replace(_isolated_config(tmp_path, agent=agent), agent_credentials_file=source)
+    home = tmp_path / "provider-home"
+    prepare_provider_home(agent, home, credential_source_file=source)
+    private = home / credential
+    private.write_text('{"token":"previous"}')
+    (home / "history").write_text("preserve run history")
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    if case == "missing-private":
+        private.unlink()
+    if case == "missing-source":
+        source.unlink()
+    seen = []
+
+    def preflight(_config, _sandbox, candidate, *_args):
+        seen.append((candidate / credential).read_text())
+        if case == "invalid-source":
+            raise _SubscriptionPreflightError("rejected")
+        (candidate / credential).write_text('{"token":"validated-refreshed"}')
+        return {}
+
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider", preflight)
+    if case in {"missing-source", "invalid-source"}:
+        with pytest.raises(ConfigurationError):
+            _preflight_resumed_provider(config, sandbox, home, None, Path("/usr/bin/bwrap"),
+                                        prefer_source=True)
+        assert private.read_text() == '{"token":"previous"}'
+    else:
+        _preflight_resumed_provider(config, sandbox, home, None, Path("/usr/bin/bwrap"),
+                                    prefer_source=case == "changed-source")
+        assert private.read_text() == '{"token":"validated-refreshed"}'
+        assert private.stat().st_mode & 0o777 == 0o600
+    assert seen == ([] if case == "missing-source" else ['{"token":"selected"}'])
+    assert (home / "history").read_text() == "preserve run history"
+    assert not list(sandbox.glob(".credential-recovery-*"))
+
+
+@pytest.mark.parametrize("agent,credential", [
+    ("claude", ".claude/.credentials.json"), ("codex", ".codex/auth.json"),
+])
+def test_resume_symlink_private_credential_does_not_fallback(tmp_path, monkeypatch, agent, credential):
+    source = tmp_path / "selected.json"
+    source.write_text("{}")
+    config = replace(_isolated_config(tmp_path, agent=agent), agent_credentials_file=source)
+    home = tmp_path / "provider-home"
+    prepare_provider_home(agent, home, credential_source_file=source)
+    private = home / credential
+    private.unlink()
+    private.symlink_to(source)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    calls = []
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider",
+                        lambda *_args: calls.append(True) or {})
+    with pytest.raises(OSError):
+        _preflight_resumed_provider(config, sandbox, home, None, Path("/usr/bin/bwrap"))
+    assert calls == []
+    assert private.is_symlink()
+    assert source.read_text() == "{}"
+    assert not list(sandbox.glob(".credential-recovery-*"))

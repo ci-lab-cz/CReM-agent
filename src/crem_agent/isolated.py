@@ -47,6 +47,10 @@ class _SubscriptionPreflightError(ConfigurationError):
     """A provider ran, but its selected subscription credential was not accepted."""
 
 
+class _MissingSubscriptionCredential(ConfigurationError):
+    """An approved credential file is absent, rather than unsafe or unreadable."""
+
+
 _PROXY_ENV_NAMES = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 )
@@ -363,7 +367,7 @@ def _copy_auth_file(source: Path, destination: Path) -> None:
         try:
             source_fd = os.open(source, flags)
         except FileNotFoundError as exc:
-            raise ConfigurationError("selected provider subscription state was not found") from exc
+            raise _MissingSubscriptionCredential("selected provider subscription state was not found") from exc
         info = os.fstat(source_fd)
         if not stat.S_ISREG(info.st_mode):
             raise ConfigurationError("selected provider subscription state is not a regular file")
@@ -1431,20 +1435,24 @@ for path in sys.argv[1:]:
 
 def _preflight_resumed_provider(config: IsolatedRunConfig, sandbox: Path,
                                 provider_home: Path, provider_runtime: ProviderRuntime,
-                                bwrap: Path) -> dict:
+                                bwrap: Path, *, prefer_source: bool = False) -> dict:
     """Validate a private copy before replacing one run's approved credential."""
     temporary = Path(tempfile.mkdtemp(prefix=".credential-recovery-", dir=sandbox))
     try:
         recovered_from_host = False
         private_home = temporary / "private"
-        prepare_provider_home(config.agent, private_home,
-                              credential_source_home=provider_home)
-        try:
-            result = preflight_isolated_provider(
-                config, sandbox, private_home, provider_runtime, bwrap,
-            )
-            validated_home = private_home
-        except _SubscriptionPreflightError:
+        validated_home = None
+        if not prefer_source:
+            try:
+                prepare_provider_home(config.agent, private_home,
+                                      credential_source_home=provider_home)
+                result = preflight_isolated_provider(
+                    config, sandbox, private_home, provider_runtime, bwrap,
+                )
+                validated_home = private_home
+            except (_SubscriptionPreflightError, _MissingSubscriptionCredential):
+                pass
+        if validated_home is None:
             host_home = temporary / "host"
             prepare_provider_home(config.agent, host_home,
                                   credential_source_file=config.agent_credentials_file)
@@ -1484,6 +1492,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     if run_dir.is_symlink():
         raise ConfigurationError("authoritative run directory may not be a symlink")
     fresh_run = not run_dir.exists()
+    credential_source_changed = False
     published_sandbox = workspace_root / f"crem-agent-{config.run_id}"
     if fresh_run:
         _reject_stale_scratch(published_sandbox)
@@ -1494,8 +1503,13 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         sandbox = published_sandbox
         # Ownership is validated before consulting persistent authentication provenance.
         _verify_provider_home(run_dir, config)
+        record = json.loads(_provider_home_manifest_path(run_dir).read_text(encoding="utf-8"))
+        if config.agent_credentials_file is not None:
+            credential_source_changed = (
+                str(config.agent_credentials_file.expanduser().absolute())
+                != record.get("agent_credentials_file")
+            )
         if config.agent_credentials_file is None:
-            record = json.loads(_provider_home_manifest_path(run_dir).read_text(encoding="utf-8"))
             source = record.get("agent_credentials_file")
             if source is not None:
                 if not isinstance(source, str) or not Path(source).is_absolute():
@@ -1527,6 +1541,7 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         else:
             provider_preflight_metadata = _preflight_resumed_provider(
                 config, sandbox, provider_home, provider_runtime, bwrap,
+                prefer_source=credential_source_changed,
             )
             if config.agent_credentials_file is not None:
                 manifest = _provider_home_manifest_path(run_dir)
