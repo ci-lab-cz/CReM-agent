@@ -20,7 +20,7 @@ import time
 import traceback
 import venv
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -87,6 +87,7 @@ class IsolatedRunConfig:
     active_site_margin_angstrom: float = 5.0
     input_seeds: Path | None = None
     bwrap_executable: Path | None = None
+    agent_credentials_file: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
     rollover_context_tokens: int = 0
@@ -406,13 +407,16 @@ def _prepare_provider_directory(path: Path) -> None:
 
 
 def prepare_provider_home(agent: str, destination: Path, *,
-                          credential_source_home: Path | None = None) -> None:
+                          credential_source_home: Path | None = None,
+                          credential_source_file: Path | None = None) -> None:
     if agent not in {"claude", "codex"}:
         raise ConfigurationError("provider home requires Claude or Codex")
     if destination.parent.is_symlink() or not destination.parent.is_dir():
         raise ConfigurationError("provider-home parent must be a real directory")
     if destination.exists() or destination.is_symlink():
         raise ConfigurationError("a new run requires a fresh provider home")
+    if credential_source_home is not None and credential_source_file is not None:
+        raise ConfigurationError("specify only one provider credential source")
     source_home = credential_source_home if credential_source_home is not None else Path.home()
     state_directory = source_home / (".codex" if agent == "codex" else ".claude")
     if credential_source_home is not None and (
@@ -421,15 +425,12 @@ def prepare_provider_home(agent: str, destination: Path, *,
     ):
         raise ConfigurationError("preflight credential source must be a real provider directory")
     destination.mkdir(mode=0o700)
-    if agent == "codex":
-        _prepare_provider_directory(destination / ".codex")
-        _copy_auth_file(state_directory / "auth.json", destination / ".codex" / "auth.json")
-        return
-    _prepare_provider_directory(destination / ".claude")
-    _copy_auth_file(
-        state_directory / ".credentials.json",
-        destination / ".claude" / ".credentials.json",
-    )
+    target = _provider_credential_path(agent, destination)
+    _prepare_provider_directory(target.parent)
+    source = (credential_source_file.expanduser().absolute()
+              if credential_source_file is not None
+              else _provider_credential_path(agent, source_home))
+    _copy_auth_file(source, target)
 
 
 def _provider_credential_path(agent: str, home: Path) -> Path:
@@ -493,6 +494,8 @@ def _record_provider_home(run_dir: Path, config: IsolatedRunConfig,
         "provider_home_reused_from_other_run": False,
         "reusable_for_other_runs": False,
         "auth_mode": "run-private-credential-copy",
+        "agent_credentials_file": (str(config.agent_credentials_file.expanduser().absolute())
+                                   if config.agent_credentials_file is not None else None),
         "sandbox_mode": "same-user-bubblewrap",
         "provider_cli_version": preflight.get("provider_cli_version"),
         "config_sha256": hashlib.sha256(json.dumps(
@@ -1443,7 +1446,8 @@ def _preflight_resumed_provider(config: IsolatedRunConfig, sandbox: Path,
             validated_home = private_home
         except _SubscriptionPreflightError:
             host_home = temporary / "host"
-            prepare_provider_home(config.agent, host_home)
+            prepare_provider_home(config.agent, host_home,
+                                  credential_source_file=config.agent_credentials_file)
             try:
                 result = preflight_isolated_provider(
                     config, sandbox, host_home, provider_runtime, bwrap,
@@ -1488,6 +1492,15 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         ))
     else:
         sandbox = published_sandbox
+        # Ownership is validated before consulting persistent authentication provenance.
+        _verify_provider_home(run_dir, config)
+        if config.agent_credentials_file is None:
+            record = json.loads(_provider_home_manifest_path(run_dir).read_text(encoding="utf-8"))
+            source = record.get("agent_credentials_file")
+            if source is not None:
+                if not isinstance(source, str) or not Path(source).is_absolute():
+                    raise ConfigurationError("invalid persisted provider credential source")
+                config = replace(config, agent_credentials_file=Path(source))
     try:
         _claim_sandbox(sandbox, config.run_id, state_root)
         for name in (
@@ -1504,7 +1517,8 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         if fresh_run:
             if provider_home.is_symlink():
                 raise ConfigurationError("provider home may not be a symlink")
-            prepare_provider_home(config.agent, provider_home)
+            prepare_provider_home(config.agent, provider_home,
+                                  credential_source_file=config.agent_credentials_file)
         provider_preflight_metadata = {}
         if fresh_run:
             provider_preflight_metadata = preflight_isolated_provider(
@@ -1514,6 +1528,22 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             provider_preflight_metadata = _preflight_resumed_provider(
                 config, sandbox, provider_home, provider_runtime, bwrap,
             )
+            if config.agent_credentials_file is not None:
+                manifest = _provider_home_manifest_path(run_dir)
+                record = json.loads(manifest.read_text(encoding="utf-8"))
+                record["agent_credentials_file"] = str(config.agent_credentials_file.expanduser().absolute())
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile(mode="w", dir=manifest.parent,
+                                                     delete=False, encoding="utf-8") as stream:
+                        temporary = Path(stream.name)
+                        json.dump(record, stream, sort_keys=True)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temporary, manifest)
+                finally:
+                    if temporary is not None:
+                        temporary.unlink(missing_ok=True)
     except BaseException:
         if fresh_run:
             _remove_private_directory(sandbox)

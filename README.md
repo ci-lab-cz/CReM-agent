@@ -92,6 +92,11 @@ outside the namespace and are reachable only through typed socket calls.
 See [autonomous runner](docs/autonomous-runner.md) for the mount policy, rollover, history
 retrieval, and log locations.
 
+Use `--agent-credentials-file /path/to/profile/credential.json` (YAML:
+`agent_credentials_file`) to select a Claude `.credentials.json` or Codex `auth.json`.
+The launcher copies only that file into the run-private home with mode `0600`, never
+mounts the source, and remembers only its path for future authentication recovery.
+
 ### Two-Unix-identity service (strongest boundary)
 
 Separate `search-agent` and `crem-agent-svc` identities, where available. The service

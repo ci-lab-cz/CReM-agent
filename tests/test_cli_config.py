@@ -182,3 +182,15 @@ def test_cpu_launch_setting_uses_cli_then_yaml(settings, monkeypatch, override, 
         args += ["--ncpu", str(override)]
     assert main(args) == 0
     assert captured["ncpu"] == expected
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_credentials_file_yaml_and_cli_precedence(settings, tmp_path, monkeypatch, agent):
+    settings.write_text(settings.read_text() + "agent_credentials_file: profile/credentials.json\n")
+    captured = []
+    monkeypatch.setattr("crem_agent.cli._run_isolated", lambda config: captured.append(config) or {})
+    arguments = ["isolated-run", "--config", str(settings), "--agent", agent]
+    assert main(arguments) == 0
+    assert captured[-1].agent_credentials_file == tmp_path / "profile/credentials.json"
+    assert main([*arguments, "--agent-credentials-file", "selected.json"]) == 0
+    assert captured[-1].agent_credentials_file == Path("selected.json")

@@ -127,6 +127,17 @@ credential. Only an authentication failure permits retry with the host credentia
 runtime/isolation failures remain fatal. The validated credential is then atomically
 copied back. Host history, settings, memory, and caches are never copied.
 
+To select another subscription profile, pass `--agent-credentials-file /path/to/credential.json`
+or set `agent_credentials_file: /path/to/credential.json` in run YAML (relative YAML
+paths resolve beside that YAML). For Claude supply its `.credentials.json`; for Codex
+supply its `auth.json`, regardless of the source filename. Only this file is copied,
+atomically with mode `0600`; neither the original file nor its parent is mounted.
+The host-only `metadata/provider-home.json` records the source path, never its contents,
+for future authentication recovery. Resume first validates the run-private credential;
+on authentication failure it retries the recorded source. An explicit launch setting
+overrides that source and is remembered after successful preflight. Without a configured
+source, the normal selected provider's host credential remains the default.
+
 Native provider executables are mounted as one read-only file. A recognized official
 Node package wrapper is mounted at its package root, preserving its relative layout.
 Unknown script/wrapper layouts are rejected rather than exposing a broad package,

@@ -144,8 +144,12 @@ def test_private_directory_removal_does_not_retry_other_errors(tmp_path, monkeyp
     assert attempts == 1
 
 
-def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
+@pytest.mark.parametrize("custom_credentials", [False, True])
+def test_bwrap_command_mounts_only_explicit_resources(tmp_path, custom_credentials):
     config = _isolated_config(tmp_path)
+    credential_source = tmp_path / "external-profile" / "selected.json"
+    if custom_credentials:
+        config = replace(config, agent_credentials_file=credential_source)
     sandbox = tmp_path / "scratch" / "crem-agent-target-r0"
     for name in ("work", "tmp", "analysis-env", "tool-bin"):
         (sandbox / name).mkdir(parents=True, exist_ok=True)
@@ -171,6 +175,8 @@ def test_bwrap_command_mounts_only_explicit_resources(tmp_path):
         provider_home, provider_runtime, bwrap,
     )
     mounts = _mount_pairs(command)
+    assert str(credential_source) not in command
+    assert not any(credential_source.is_relative_to(Path(source)) for _, source, _ in mounts)
     assert ("--bind", str(sandbox / "work"), "/workspace/work") in mounts
     assert ("--ro-bind", str(snapshot), "/workspace/run.sqlite3") in mounts
     assert ("--ro-bind", str(config.run_config.crem_db.resolve()), "/workspace/crem-db/v2.db") in mounts
@@ -1036,7 +1042,7 @@ def test_provider_sandbox_preflight_fails_before_creating_authoritative_state(
     monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda _path: None)
     monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda _path: {})
     monkeypatch.setattr("crem_agent.isolated._prepare_analysis_environment", lambda _path: None)
-    monkeypatch.setattr("crem_agent.isolated.prepare_provider_home", lambda *_args: None)
+    monkeypatch.setattr("crem_agent.isolated.prepare_provider_home", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         "crem_agent.isolated.preflight_isolated_provider",
         lambda *_args: (_ for _ in ()).throw(ConfigurationError("provider preflight failed")),
@@ -1662,3 +1668,91 @@ def test_job_service_factory_receives_launch_cpu_allocation(tmp_path, run_db, mo
     assert observed["service"].ncpu == 32
     assert observed["service"].metadata["ncpu"] == 8
     assert observed["bound_run"] == "test-run"
+
+
+@pytest.mark.parametrize("agent,credential", [
+    ("claude", ".claude/.credentials.json"), ("codex", ".codex/auth.json"),
+])
+def test_explicit_credential_source_is_private_and_preserves_preflight_refresh(tmp_path, agent, credential):
+    source = tmp_path / "profile" / "custom-name.json"
+    source.parent.mkdir()
+    source.write_text('{"token":"bootstrap"}')
+    (source.parent / "history").write_text("unrelated")
+    preflight = tmp_path / "preflight"
+    prepare_provider_home(agent, preflight, credential_source_file=source)
+    assert (preflight / credential).read_text() == source.read_text()
+    assert (preflight / credential).stat().st_mode & 0o777 == 0o600
+    assert not (preflight / "history").exists()
+    (preflight / credential).write_text('{"token":"refreshed"}')
+    persistent = tmp_path / "persistent"
+    prepare_provider_home(agent, persistent, credential_source_home=preflight)
+    assert (persistent / credential).read_text() == '{"token":"refreshed"}'
+    assert (persistent / credential).stat().st_mode & 0o777 == 0o600
+    assert source.read_text() == '{"token":"bootstrap"}'
+    config = replace(_isolated_config(tmp_path, agent=agent), agent_credentials_file=source)
+    run_dir = tmp_path / "run"
+    (run_dir / "metadata").mkdir(parents=True)
+    _record_provider_home(run_dir, config, persistent, {})
+    text = (run_dir / "metadata" / "provider-home.json").read_text()
+    assert json.loads(text)["agent_credentials_file"] == str(source)
+    assert "bootstrap" not in text and "refreshed" not in text
+
+
+@pytest.mark.parametrize("agent,credential", [
+    ("claude", ".claude/.credentials.json"), ("codex", ".codex/auth.json"),
+])
+def test_resume_recovers_from_explicit_profile_only(tmp_path, monkeypatch, agent, credential):
+    source = tmp_path / "selected.json"
+    source.write_text('{"token":"selected"}')
+    config = replace(_isolated_config(tmp_path, agent=agent), agent_credentials_file=source)
+    home = tmp_path / "provider-home"
+    prepare_provider_home(agent, home, credential_source_file=source)
+    (home / credential).write_text('{"token":"expired"}')
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    observed = []
+
+    def preflight(_config, _sandbox, candidate, *_args):
+        value = (candidate / credential).read_text()
+        observed.append(value)
+        if "expired" in value:
+            raise _SubscriptionPreflightError("expired")
+        return {}
+
+    monkeypatch.setattr("crem_agent.isolated.preflight_isolated_provider", preflight)
+    _preflight_resumed_provider(config, sandbox, home, None, Path("/usr/bin/bwrap"))
+    assert observed == ['{"token":"expired"}', '{"token":"selected"}']
+    assert (home / credential).read_text() == source.read_text()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_resume_restores_recorded_credential_source(tmp_path, monkeypatch, explicit):
+    source = tmp_path / "profile.json"
+    source.write_text("{}")
+    config = replace(_isolated_config(tmp_path), agent_credentials_file=source)
+    run_dir = config.state_root / config.run_id
+    (run_dir / "metadata").mkdir(parents=True)
+    home = run_dir / "provider-home"
+    prepare_provider_home(config.agent, home, credential_source_file=source)
+    _record_provider_home(run_dir, config, home, {})
+    override = tmp_path / "override.json"
+    launch_config = replace(config, agent_credentials_file=override if explicit else None)
+    monkeypatch.setattr("crem_agent.isolated._regular_executable", lambda *_args: Path("/usr/bin/true"))
+    monkeypatch.setattr("crem_agent.isolated.discover_provider_runtime", lambda *_args: None)
+    monkeypatch.setattr("crem_agent.isolated.preflight_bwrap", lambda *_args: None)
+    monkeypatch.setattr("crem_agent.isolated._bwrap_provenance", lambda *_args: {})
+    monkeypatch.setattr("crem_agent.isolated._prepare_analysis_environment", lambda *_args: None)
+
+    def preflight(actual_config, *_args):
+        assert actual_config.agent_credentials_file == (override if explicit else source)
+        return {}
+
+    monkeypatch.setattr("crem_agent.isolated._preflight_resumed_provider", preflight)
+    def stop_after_preflight(*_args, **_kwargs):
+        raise ConfigurationError("resume preflight succeeded")
+
+    monkeypatch.setattr("crem_agent.isolated.RunStore", stop_after_preflight)
+    with pytest.raises(ConfigurationError, match="resume preflight succeeded"):
+        run_isolated(launch_config)
+    record = json.loads((run_dir / "metadata" / "provider-home.json").read_text())
+    assert record["agent_credentials_file"] == str(override if explicit else source)

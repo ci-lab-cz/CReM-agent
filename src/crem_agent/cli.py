@@ -187,6 +187,8 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--receptor", type=Path)
     isolated.add_argument("--protonation")
     isolated.add_argument("--agent", choices=("codex", "claude"), default="codex")
+    isolated.add_argument("--agent-credentials-file", type=Path,
+                          help="subscription credential file copied privately; source is never mounted")
     isolated.add_argument("--model", required=True)
     isolated.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"))
     isolated.add_argument("--seed", type=int)
@@ -387,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 effort=args.effort,
                 bwrap_executable=args.bwrap_executable,
+                agent_credentials_file=args.agent_credentials_file,
                 max_agent_turns=args.max_agent_turns,
                 max_stalled_turns=args.max_stalled_turns,
                 rollover_context_tokens=args.rollover_context_tokens,
