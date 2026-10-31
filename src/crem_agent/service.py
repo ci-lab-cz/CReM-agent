@@ -6,6 +6,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -25,7 +26,7 @@ from .analysis import (analyze_interactions as calculate_interactions,
                        compact_interaction_result)
 from .config import RunConfig
 from .crem_adapter import CReMDatabase
-from .docking import EasyDockAdapter, FakeDockingAdapter, dock_pending
+from .docking import EasyDockAdapter, FakeDockingAdapter, allocate_docking_cpus, dock_pending
 from .errors import (AgentSessionAuthenticationError, ChemistryError,
                      ConfigurationError, DuplicateMoleculeError,
                      ImmutableProtocolDriftError, SessionRolloverRequiredError,
@@ -433,6 +434,8 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
                            external_dependencies: list[dict], run_root: Path | None,
                            published_output: Path) -> None:
     config.validate()
+    if config.no_redock and input_seeds is None:
+        raise ConfigurationError("no_redock requires SDF/MOL input seeds")
     score_direction = _resolve_score_direction(config)
     protonation = _protonation_config(config.protonation)
     input_files = _input_files(config, external_dependencies)
@@ -692,11 +695,15 @@ class AgentService:
                 "compatible_query_memory_mb": expected.compatible_query_memory_mb,
                 "session_rollover_every": expected.session_rollover_every,
                 "crem_parameters": expected.crem_parameters,
+                "no_redock": expected.no_redock,
+                "n_seeds": expected.n_seeds,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
             for key, expected_value in comparisons.items():
-                if key == "crem_parameters":
+                if key == "no_redock":
+                    actual = stored_config.get(key, False)
+                elif key == "crem_parameters":
                     actual = stored_config.get(key, {})
                 elif key.startswith("compatible_query_"):
                     actual = stored_config.get(key)
@@ -2002,27 +2009,52 @@ class AgentService:
 
     def add_user_seeds(self, path: Path) -> list[str]:
         self.require_active_run()
+        no_redock = json.loads(self.metadata["config_json"]).get("no_redock", False)
         candidates = []
         suffix = path.suffix.lower()
         if suffix in {".smi", ".smiles"}:
+            if no_redock:
+                raise ConfigurationError("no_redock requires SDF/MOL input with 3D poses")
             for line_no, line in enumerate(path.read_text().splitlines(), 1):
                 if line.strip() and not line.lstrip().startswith("#"):
-                    candidates.append((line.split()[0], f"input line {line_no}"))
+                    candidates.append((line.split()[0], f"input line {line_no}", None))
         elif suffix in {".sdf", ".mol"}:
             for i, mol in enumerate(Chem.SDMolSupplier(str(path), removeHs=False), 1):
-                if mol is not None:
-                    candidates.append((Chem.MolToSmiles(mol, isomericSmiles=True), f"input record {i}"))
+                if mol is None:
+                    if no_redock:
+                        raise ConfigurationError(f"invalid seed structure in input record {i}")
+                    continue
+                candidates.append((Chem.MolToSmiles(mol, isomericSmiles=True), f"input record {i}", mol))
         else:
             raise ConfigurationError("input seeds must be SMI/SMILES/SDF/MOL")
         unique = []
         seen = set()
-        for smi, source in candidates:
+        for smi, source, mol in candidates:
             can, props = validate_final(self._sample_stereoisomer(smi), self._limits())
+            pose = None
+            if no_redock:
+                if not mol.GetNumConformers() or not mol.GetConformer().Is3D():
+                    raise ConfigurationError(f"no_redock requires a 3D pose in {source}")
+                if any(not math.isfinite(v) for point in mol.GetConformer().GetPositions() for v in point):
+                    raise ConfigurationError(f"non-finite seed coordinates in {source}")
+                if canonical_smiles(smi) != can:
+                    raise ConfigurationError(f"no_redock cannot assign unspecified stereochemistry in {source}")
+                if not mol.HasProp("docking_score") or not mol.GetProp("docking_score").strip():
+                    raise ConfigurationError(f"no_redock requires a docking_score property in {source}")
+                try:
+                    score = float(mol.GetProp("docking_score"))
+                except ValueError as exc:
+                    raise ConfigurationError(f"invalid docking_score in {source}") from exc
+                if not math.isfinite(score):
+                    raise ConfigurationError(f"non-finite docking_score in {source}")
+                pose = {"mol_block": Chem.MolToMolBlock(mol), "docking_score": score}
             if can not in seen:
                 seen.add(can)
-                unique.append((can, props, source))
+                unique.append((can, props, source, pose))
+        if no_redock and not unique:
+            raise ConfigurationError("no_redock input contains no valid seed poses")
         if len(unique) > self.metadata["n_seeds"]:
-            raise ConfigurationError("input contains more than 10 valid unique seeds")
+            raise ConfigurationError("input contains more valid unique seeds than n_seeds")
         current = self._seed_count()
         if current + len(unique) > self.metadata["n_seeds"]:
             raise ConfigurationError("input seeds would exceed the fixed seed count")
@@ -2031,9 +2063,12 @@ class AgentService:
             {
                 "smiles": smi, "props": props, "provenance": "USER_INPUT",
                 "rationale": f"User-provided seed from {source}",
-                "metrics": {"input_sha256": input_sha256},
+                "metrics": {"input_sha256": input_sha256, **({"pose_source": "USER_INPUT",
+                            "score_source": "SDF_docking_score"}
+                            if pose is not None else {})},
+                **({"initial_pose": pose} if pose is not None else {}),
             }
-            for smi, props, source in unique
+            for smi, props, source, pose in unique
         ], expected_existing_count=current)
 
     def select_crem_seeds(self, selections: list[dict]) -> list[str]:
@@ -2139,7 +2174,7 @@ class AgentService:
                 "a fresh provider session must be registered before starting the next iteration"
             )
         if self._seed_count() != self.metadata["n_seeds"]:
-            raise StateError("all 10 seeds must be selected once before optimization iterations")
+            raise StateError(f"all {self.metadata['n_seeds']} seeds must be selected once before optimization iterations")
         with connect(self.db_path, readonly=True) as conn:
             pending = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='PENDING'").fetchone()[0]
             successful = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
@@ -2504,6 +2539,10 @@ class AgentService:
         self.require_active_run()
         if self._seed_count() != self.metadata["n_seeds"]:
             raise StateError("all seeds must be selected before initial docking")
+        if not self.repo.pending(0):
+            allocation = allocate_docking_cpus(self.ncpu, 0, self.metadata["docking_backend"])
+            return {"allocation": allocation.__dict__, "successful": 0, "failed": 0,
+                    "pending_transient": 0, "already_complete": True}
         if not fake:
             self._verify_docking_protocol()
         adapter = FakeDockingAdapter(failures=failures) if fake else self._real_docking_adapter()

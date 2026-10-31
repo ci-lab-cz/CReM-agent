@@ -14,6 +14,10 @@ Changes present only on other branches are excluded.
 
 ### Run configuration
 
+- Added SDF/MOL seed-pose reuse with `--input-seeds ... --no-redock` (alias
+  `--no_redock`, YAML `no_redock: true`). Supplied finite `docking_score` values are
+  reused; missing, blank, invalid, or non-finite scores reject initialization.
+  Input coordinates are retained and seeds remain outside the generated-molecule budget.
 - Added `--config FILE.yml` to `isolated-run` and `initialize_run`.
   Explicit CLI arguments override YAML; relative YAML paths resolve from the
   configuration file's directory. Lists and parameter maps are replaced as a

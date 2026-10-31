@@ -97,6 +97,14 @@ Use `--agent-credentials-file /path/to/profile/credential.json` (YAML:
 The launcher copies only that file into the run-private home with mode `0600`, never
 mounts the source, and remembers only its path for future authentication recovery.
 
+To start from docked or X-ray seed poses, add `--input-seeds seeds.sdf --no-redock`
+(`--no_redock` is an alias; YAML: `input_seeds: seeds.sdf`, `no_redock: true`).
+Each valid 3D pose is preserved, and a finite SDF `docking_score` property is reused.
+Missing, blank, invalid, or non-finite scores fail initialization; no rescoring is
+performed. Supplied scores must use the same scoring function, units, and direction
+as the run. Seed scores do not consume the generated-molecule budget. Without the flag,
+the existing seed-docking workflow is unchanged.
+
 ### Two-Unix-identity service (strongest boundary)
 
 Separate `search-agent` and `crem-agent-svc` identities, where available. The service

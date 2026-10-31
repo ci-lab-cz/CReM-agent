@@ -209,7 +209,8 @@ iteration: end the current {{AGENT_NAME}} turn immediately. The runner starts a 
 session, which must call `get_current_handoff`, verify its reported hash, and continue
 from that authoritative bounded handoff.
 
-Dock initial seeds explicitly before iteration 1. If authoritative state shows an open
+Call `dock_seeds` before iteration 1: supplied `no_redock` poses and scores are already
+imported; other pending seeds are docked normally. If authoritative state shows an open
 `DOCKING` iteration with `PENDING` molecules after an interruption, resume that iteration
 and call `dock_pending` for it; do not start a new iteration and do not regenerate those
 candidates, whose rows already exist and are deliberately left `PENDING` for retry. A

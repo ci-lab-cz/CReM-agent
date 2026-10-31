@@ -45,8 +45,11 @@ class RunConfig:
     session_rollover_every: int = 0
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
+    no_redock: bool = False
 
     def validate(self) -> None:
+        if not isinstance(self.no_redock, bool):
+            raise ConfigurationError("no_redock must be boolean")
         if not self.crem_db.is_file():
             raise ConfigurationError(f"CReM DB does not exist: {self.crem_db}")
         if not self.crem_set or not self.crem_set.replace("_", "").isalnum():

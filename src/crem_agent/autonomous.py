@@ -180,7 +180,7 @@ _TOOL_NOTES = {
         "submits the concrete automatically stereo-assigned molecule bound to one READY server candidate_token "
         "after deterministic replay; use the exact candidate_token issued by apply_multistep_path"
     ),
-    "dock_seeds": "terminally docks only iteration-0 seed rows with the frozen protocol",
+    "dock_seeds": "docks only pending iteration-0 seeds with the frozen protocol; supplied no_redock poses and scores are already imported",
     "dock_pending": (
         "requires at least one pending row before the first transition to DOCKING and docks pending rows with the "
         "frozen protocol; an empty pre-docking call is rejected without changing phase, while an empty retry of "

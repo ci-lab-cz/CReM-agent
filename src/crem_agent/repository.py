@@ -172,6 +172,13 @@ class RunRepository:
                      props.qed, props.scaffold, props.fcsp3_bm, now),
                 )
                 conn.execute("UPDATE mols SET parent_original_id=id WHERE id=?", (mol_id,))
+                pose = seed.get("initial_pose")
+                if pose is not None:
+                    conn.execute(
+                        """UPDATE mols SET mol_block=?,pose_available=1,docking_score=?,docking_status='SUCCESS'
+                           WHERE id=?""",
+                        (pose["mol_block"], pose["docking_score"], mol_id),
+                    )
                 conn.execute(
                     """INSERT INTO agent_seed_selection(selection_rank,mol_id,provenance,source_fragment_id,fragment_set,
                        source_fragment_smiles,selection_rationale,metrics_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)""",

@@ -113,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--agent-provider", choices=("codex", "claude"), default="codex")
     init.add_argument("--agent-model")
     init.add_argument("--seed", type=int)
+    init.add_argument("--n-seeds", type=int, default=10)
     init.add_argument("--max-successful-dockings", type=int, default=1000)
     init.add_argument("--max-dock-batch", type=int, default=20)
     init.add_argument("--store-shortlist", type=int, default=50)
@@ -132,6 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_const", const=0, help="keep one provider session for the complete run",
     )
     init.add_argument("--input-seeds", type=Path)
+    init.add_argument("--no-redock", "--no_redock", action="store_true",
+                      help="reuse supplied SDF/MOL seed poses; every record requires a finite docking_score property")
     run = sub.add_parser("run", help="start or resume a subscription-authenticated Codex/Claude policy")
     run_target = run.add_mutually_exclusive_group(required=True)
     run_target.add_argument("--run", dest="run_id",
@@ -212,6 +215,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_const", const=0, help="keep one provider session for the complete run",
     )
     isolated.add_argument("--input-seeds", type=Path)
+    isolated.add_argument("--no-redock", "--no_redock", action="store_true",
+                          help="reuse supplied SDF/MOL seed poses; every record requires a finite docking_score property")
     isolated.add_argument(
         "--protein-h", "--protein_h", dest="protein_h", type=Path,
         help=("hydrogenated protein PDB archived for agent analysis/ProLIF only; "
@@ -363,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
                     "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",
                     "max_ringless_fraction", "compatible_query_timeout_seconds",
-                    "compatible_query_memory_mb", "session_rollover_every",
+                    "compatible_query_memory_mb", "session_rollover_every", "no_redock",
                 )
             }
             if args.ncpu is not None:
