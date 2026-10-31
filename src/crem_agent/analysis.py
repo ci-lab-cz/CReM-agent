@@ -11,7 +11,7 @@ from rdkit import Chem
 
 from .errors import ConfigurationError, StateError
 from .repository import RunRepository
-from .chemistry import mol_from_smiles
+from .chemistry import canonical_smiles, mol_from_smiles, pose_heavy_atom_matches
 from .schema import connect
 
 
@@ -144,9 +144,26 @@ def _same_mapped_connectivity(left: Chem.Mol, right: Chem.Mol, match: tuple[int,
 
 def ligand_atom_mapping_with_preparation(
     smiles: str, pose: Chem.Mol, mol_block: str, raw_block: str | None,
+    *, input_pose_smiles: str | None = None,
 ) -> dict:
     """Prefer Meeko's preserved SMILES order, then use conservative graph matching."""
     pose_smiles = _meeko_pose_smiles(raw_block)
+    if pose_smiles is None and input_pose_smiles is not None:
+        if canonical_smiles(pose) == canonical_smiles(input_pose_smiles):
+            matches = pose_heavy_atom_matches(smiles, pose)
+            if matches:
+                return {
+                    "status": "exact" if len(matches) == 1 else "symmetry_equivalent",
+                    "reason": None, "input_smiles": smiles,
+                    "input_smiles_sha256": hashlib.sha256(smiles.encode()).hexdigest(),
+                    "pose_sha256": hashlib.sha256(mol_block.encode()).hexdigest(),
+                    "atom_id_basis": "zero-based inspect_atoms IDs for this exact input_smiles",
+                    "method": "validated_supplied_search_pose_isomorphism",
+                    "prepared_smiles": input_pose_smiles,
+                    "equivalent_mapping_count": len(matches),
+                    "atoms": _mapped_atom_records(mol_from_smiles(smiles), pose,
+                                                  list(enumerate(matches[0]))),
+                }
     if pose_smiles is None:
         return ligand_atom_mapping(smiles, pose, mol_block)
     parent = mol_from_smiles(smiles)
@@ -284,7 +301,8 @@ def _load_pose(repo: RunRepository, mol_id: str):
     if mol is None:
         raise StateError("stored mol_block cannot be parsed")
     mapping = ligand_atom_mapping_with_preparation(
-        row["smi"], mol, row["mol_block"], row["raw_block"])
+        row["smi"], mol, row["mol_block"], row["raw_block"],
+        input_pose_smiles=row.get("smi_protonated"))
     return row, mol, mapping
 
 
@@ -601,7 +619,8 @@ def analyze_interactions(repo: RunRepository, mol_id: str, receptor: Path, inter
         raise StateError("ligand pose or receptor could not be parsed with explicit hydrogens")
     original_atom_count = ligand_mol.GetNumAtoms()
     mapping = ligand_atom_mapping_with_preparation(
-        row["smi"], ligand_mol, row["mol_block"], row["raw_block"])
+        row["smi"], ligand_mol, row["mol_block"], row["raw_block"],
+        input_pose_smiles=row.get("smi_protonated"))
     mapped_atoms = {a["pose_atom_id"]: a["crem_atom_id"] for a in mapping["atoms"]}
     # Add only missing H vertices/coordinates to a copy. Existing atom indices,
     # coordinates, charges and bonding are retained; this does not predict pH states.

@@ -20,7 +20,7 @@ from typing import Any
 
 from rdkit import Chem
 
-from .chemistry import (canonical_smiles, filter_reasons, mol_from_smiles, properties,
+from .chemistry import (canonical_smiles, filter_reasons, mol_from_smiles, pose_heavy_atom_matches, properties,
                         sample_stereoisomer, validate_final)
 from .analysis import (analyze_interactions as calculate_interactions,
                        compact_interaction_result)
@@ -309,7 +309,7 @@ def _serializable_config(config: RunConfig, run_root: Path | None,
             raise ConfigurationError("output database escapes run root") from exc
     else:
         value["output_db"] = str(published_output.resolve())
-    for key in ("docking_config", "receptor"):
+    for key in ("docking_config", "receptor", "input_seed_smiles"):
         path = getattr(config, key)
         value[key] = _stored_run_path(path, run_root) if path is not None else None
     # CReM is an EXTERNAL_PINNED dependency, never a run-relative reference.
@@ -409,6 +409,8 @@ def _protonation_config(value: str | None) -> dict:
 
 def _input_files(config: RunConfig, external_dependencies: list[dict] | None = None) -> list[tuple[str, Path]]:
     files: list[tuple[str, Path]] = []
+    if config.input_seed_smiles is not None:
+        files.append(("seed_search_smiles", config.input_seed_smiles.resolve()))
     external_paths = {
         str(Path(item["resolved_reference"]).resolve())
         for item in (external_dependencies or [])
@@ -607,7 +609,7 @@ def _validate_initialized_run(db_path: Path, expected_input_seeds: int | None = 
     serialized = json.loads(metadata["config_json"])
     production_relative = not Path(serialized["output_db"]).is_absolute()
     if production_relative:
-        for key in ("output_db", "docking_config", "receptor"):
+        for key in ("output_db", "docking_config", "receptor", "input_seed_smiles"):
             if serialized.get(key) is not None and Path(serialized[key]).is_absolute():
                 raise ConfigurationError(f"production run-owned config path is absolute: {key}")
         if any(Path(item["original_path"]).is_absolute() for item in inputs):
@@ -721,6 +723,11 @@ class AgentService:
         service._verify_current_inputs()
         if expected:
             expected.validate()
+            if expected.input_seed_smiles is not None:
+                with connect(service.db_path, readonly=True) as conn:
+                    recorded = conn.execute("SELECT sha256 FROM run_input_files WHERE role='seed_search_smiles'").fetchone()
+                if recorded is None or recorded[0] != file_sha256(expected.input_seed_smiles):
+                    raise ConfigurationError("restart input_seed_smiles differs from the initialized run")
             comparisons = {
                 "crem_db_path": str(expected.crem_db.resolve()), "crem_set": expected.crem_set,
                 "docking_backend": expected.docking_backend, "max_successful_dockings": expected.max_successful_dockings,
@@ -2044,6 +2051,29 @@ class AgentService:
     def add_user_seeds(self, path: Path) -> list[str]:
         self.require_active_run()
         no_redock = json.loads(self.metadata["config_json"]).get("no_redock", False)
+        search_by_id = None
+        search_sha256 = None
+        if json.loads(self.metadata["config_json"]).get("input_seed_smiles") is not None:
+            with connect(self.db_path, readonly=True) as conn:
+                archived = conn.execute("SELECT content,sha256 FROM run_input_files WHERE role='seed_search_smiles'").fetchone()
+            if archived is None:
+                raise ConfigurationError("paired seed SMILES input was not archived")
+            search_by_id = {}
+            search_sha256 = archived[1]
+            try:
+                text = archived[0].decode("utf-8")
+            except UnicodeError as exc:
+                raise ConfigurationError("input_seed_smiles must be UTF-8") from exc
+            for line in text.splitlines():
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                fields = line.split()
+                if len(fields) != 2 or len(fields[1]) > 256:
+                    raise ConfigurationError("input_seed_smiles rows must contain exactly SMILES and molecule ID")
+                smi, name = fields
+                if name in search_by_id:
+                    raise ConfigurationError("duplicate molecule ID in input_seed_smiles")
+                search_by_id[name] = smi
         candidates = []
         suffix = path.suffix.lower()
         if suffix in {".smi", ".smiles"}:
@@ -2063,7 +2093,17 @@ class AgentService:
             raise ConfigurationError("input seeds must be SMI/SMILES/SDF/MOL")
         unique = []
         seen = set()
+        paired_ids = set()
         for smi, source, mol in candidates:
+            input_pose_smiles = None
+            name = None
+            if search_by_id is not None:
+                name = mol.GetProp("_Name").strip() if mol is not None and mol.HasProp("_Name") else ""
+                if not name or name not in search_by_id or name in paired_ids:
+                    raise ConfigurationError(f"missing, unmatched, or duplicate SDF molecule ID in {source}")
+                paired_ids.add(name)
+                input_pose_smiles = canonical_smiles(smi)
+                smi = search_by_id[name]
             can, props = validate_final(self._sample_stereoisomer(smi), self._limits())
             pose = None
             if no_redock:
@@ -2073,6 +2113,8 @@ class AgentService:
                     raise ConfigurationError(f"non-finite seed coordinates in {source}")
                 if canonical_smiles(smi) != can:
                     raise ConfigurationError(f"no_redock cannot assign unspecified stereochemistry in {source}")
+                if search_by_id is not None and not pose_heavy_atom_matches(can, mol):
+                    raise ConfigurationError(f"search SMILES and SDF pose differ in connectivity or stereochemistry in {source}")
                 if not mol.HasProp("docking_score") or not mol.GetProp("docking_score").strip():
                     raise ConfigurationError(f"no_redock requires a docking_score property in {source}")
                 try:
@@ -2081,12 +2123,15 @@ class AgentService:
                     raise ConfigurationError(f"invalid docking_score in {source}") from exc
                 if not math.isfinite(score):
                     raise ConfigurationError(f"non-finite docking_score in {source}")
-                pose = {"mol_block": Chem.MolToMolBlock(mol), "docking_score": score}
+                pose = {"mol_block": Chem.MolToMolBlock(mol), "docking_score": score,
+                        "input_pose_smiles": input_pose_smiles, "input_id": name}
             if can not in seen:
                 seen.add(can)
                 unique.append((can, props, source, pose))
         if no_redock and not unique:
             raise ConfigurationError("no_redock input contains no valid seed poses")
+        if search_by_id is not None and paired_ids != set(search_by_id):
+            raise ConfigurationError("input_seed_smiles IDs must match the SDF molecule IDs exactly")
         if len(unique) > self.metadata["n_seeds"]:
             raise ConfigurationError("input contains more valid unique seeds than n_seeds")
         current = self._seed_count()
@@ -2099,7 +2144,9 @@ class AgentService:
                 "rationale": f"User-provided seed from {source}",
                 "metrics": {"input_sha256": input_sha256, **({"pose_source": "USER_INPUT",
                             "score_source": "SDF_docking_score"}
-                            if pose is not None else {})},
+                            if pose is not None else {}),
+                            **({"search_smiles_sha256": search_sha256, "input_id": pose["input_id"]}
+                               if search_by_id is not None else {})},
                 **({"initial_pose": pose} if pose is not None else {}),
             }
             for smi, props, source, pose in unique

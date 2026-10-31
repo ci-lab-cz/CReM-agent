@@ -718,8 +718,9 @@ def test_prolif_nonfinite_native_metadata_is_not_persisted(monkeypatch, repo, tm
 
 
 @pytest.mark.parametrize("hydrogens", ["none", "partial", "complete"])
+@pytest.mark.parametrize("search_form", ["pose", "neutral"])
 def test_prolif_completes_only_missing_ligand_hydrogens_and_preserves_pose(
-        repo, tmp_path, monkeypatch, hydrogens):
+        repo, tmp_path, monkeypatch, hydrogens, search_form):
     import prolif
     from rdkit.Chem import AllChem
     from conftest import add_seed
@@ -774,9 +775,11 @@ def test_prolif_completes_only_missing_ligand_hydrogens_and_preserves_pose(
         return real_generate(self, ligand, protein_mol, **kwargs)
 
     monkeypatch.setattr(prolif.Fingerprint, "generate", check_geometry)
-    add_seed(repo, smiles="C[NH3+]", score=-7.2)
+    add_seed(repo, smiles="CN" if search_form == "neutral" else "C[NH3+]", score=-7.2)
     with connect(repo.path) as conn:
         conn.execute("UPDATE mols SET mol_block=? WHERE id='seed-01'", (block,))
+        if search_form == "neutral":
+            conn.execute("UPDATE mols SET smi_input='C[NH3+]',smi_protonated='C[NH3+]' WHERE id='seed-01'")
     service = AgentService(repo.path)
     result = service.analyze_interactions("seed-01", receptor, interactions=["HBDonor"])
     assert result["total_occurrence_count"] >= 1
@@ -801,6 +804,10 @@ def test_prolif_completes_only_missing_ligand_hydrogens_and_preserves_pose(
     assert len(details) == result["total_occurrence_count"]
     assert all(len(item["ligand_analysis_atom_ids"]) == len(item["ligand_pose_atom_ids"]) for item in details)
     archived = service._interaction_archive(result["analysis_id"])
+    if search_form == "neutral":
+        assert archived["smiles"] == "CN"
+        assert all(a["formal_charge"] == 0 for a in archived["crem_atom_mapping"]["atoms"])
+        assert any(a["element"] == "N" and a["formal_charge"] == 1 for a in atoms)
     assert archived["schema_version"] == 3
     _validate_prolif_payload(archived)
     assert archived["pose_hashes"]["mol_block_sha256"] == hashlib.sha256(block.encode()).hexdigest()

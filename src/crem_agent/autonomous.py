@@ -240,7 +240,8 @@ _TOOL_NOTES = {
     ),
     "inspect_pose": (
         "returns the exact stored CReM SMILES with a compact pose summary, CReM atom-mapping status, closest "
-        "protein contact, and associated ProLIF analysis IDs without atom coordinates; a symmetry_equivalent "
+        "protein contact; a supplied seed's search SMILES may differ in protonation from its preserved SDF pose; "
+        "returns associated ProLIF analysis IDs without atom coordinates; a symmetry_equivalent "
         "mapping is one complete deterministically selected graph isomorphism whose IDs are chemically equivalent "
         "and safe for CReM; mapped atom elements/charges describe the parent molecule, raw pose and ProLIF indices "
         "are separate index spaces, and a null crem_atom_id marks an unmapped atom such as an added hydrogen"

@@ -105,6 +105,13 @@ performed. Supplied scores must use the same scoring function, units, and direct
 as the run. Seed scores do not consume the generated-molecule budget. Without the flag,
 the existing seed-docking workflow is unchanged.
 
+To supply a separate neutral search form, add `--input-seed-smiles seeds.smi` with
+`--no-redock`. Each SMILES row must be `SMILES ID`, and IDs must exactly match the
+SDF molecule titles. For example, `CN lead1` can pair with a `C[NH3+]` pose named
+`lead1`. CReM uses the supplied search SMILES; pose analysis and the reused score keep
+the original SDF form. Pairing validates heavy-atom connectivity and stereochemistry;
+only charge/hydrogen differences are allowed. No automatic neutralization is performed.
+
 ### Two-Unix-identity service (strongest boundary)
 
 Separate `search-agent` and `crem-agent-svc` identities, where available. The service

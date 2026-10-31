@@ -102,6 +102,30 @@ these supplied seeds; their stored poses remain unchanged. Scores must already b
 function and receptor coordinate frame; imported scores are not independently verified.
 Duplicate canonical molecules retain the first record, matching normal seed deduplication.
 
+Optionally provide `--input-seed-smiles seeds.smi` (YAML: `input_seed_smiles`) with
+`--input-seeds poses.sdf --no-redock`. The SMILES file defines the search form explicitly:
+
+```text
+CN amine
+CC(=O)O acid
+```
+
+Each SDF record's title (`_Name`) must match exactly one ID in this file. File ordering
+may differ; missing/extra IDs, duplicate IDs, different heavy-atom connectivity, isotope
+changes, or incompatible stereochemistry reject initialization. The search form may be
+neutral while the pose is protonated, but tautomer/bond-order changes are not accepted.
+Charges are not automatically removed, so permanent charges can be supplied explicitly.
+The existing physicochemical limits apply to the search form.
+
+The run archives the SMILES file as `inputs/input-seed-smiles.smi`. Canonical search
+SMILES are stored in `mols.smi`; the original SDF form is retained in `smi_input` and
+`smi_protonated`, with the untouched pose and score. CReM uses the search form; ProLIF
+uses the supplied pose form. Heavy-atom correspondence is validated between these two
+forms; equivalent full mappings are labelled `symmetry_equivalent`. Isotope-labelled
+hydrogens and atom correspondences exceeding the symmetry bound are rejected.
+Resume uses the archived input if the original SMILES file is omitted; explicitly
+supplying a different SMILES file on resume is rejected by content hash.
+
 For ProLIF, missing ligand hydrogens are added with coordinates to an analysis copy
 using RDKit. This preserves the supplied charge/protonation state, existing atom indices,
 and every existing coordinate; it does not run MolGpKa or predict a different pH state.

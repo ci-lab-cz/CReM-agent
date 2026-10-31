@@ -175,9 +175,11 @@ class RunRepository:
                 pose = seed.get("initial_pose")
                 if pose is not None:
                     conn.execute(
-                        """UPDATE mols SET mol_block=?,pose_available=1,docking_score=?,docking_status='SUCCESS'
+                        """UPDATE mols SET mol_block=?,pose_available=1,docking_score=?,docking_status='SUCCESS',
+                           smi_input=COALESCE(?,smi_input),smi_protonated=?
                            WHERE id=?""",
-                        (pose["mol_block"], pose["docking_score"], mol_id),
+                        (pose["mol_block"], pose["docking_score"], pose.get("input_pose_smiles"),
+                         pose.get("input_pose_smiles"), mol_id),
                     )
                 conn.execute(
                     """INSERT INTO agent_seed_selection(selection_rank,mol_id,provenance,source_fragment_id,fragment_set,

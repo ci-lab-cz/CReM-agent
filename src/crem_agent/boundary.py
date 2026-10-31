@@ -340,6 +340,11 @@ class RunStore:
                     require_controlled_path=self.strict_external_inputs,
                 )
                 _boundary_initialization_stage("after_seed_archive")
+            seed_smiles = None
+            if config.input_seed_smiles is not None:
+                seed_smiles = inputs / "input-seed-smiles.smi"
+                _copy_regular(config.input_seed_smiles, seed_smiles,
+                              require_controlled_path=self.strict_external_inputs)
             if self.strict_external_inputs:
                 crem_db = _require_immutable_regular(config.crem_db, self.administrator_input_uids)
             else:
@@ -391,7 +396,8 @@ class RunStore:
                     })
                 _boundary_initialization_stage("after_active_site_derivation")
             owned = replace(config, output_db=staging / "run.sqlite", crem_db=crem_db,
-                            receptor=receptor, docking_config=docking_config, protonation=protonation)
+                            receptor=receptor, docking_config=docking_config, protonation=protonation,
+                            input_seed_smiles=seed_smiles)
             result = initialize_run(
                 owned, seeds, external_dependencies=external_dependencies, run_root=staging
             )

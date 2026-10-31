@@ -46,10 +46,16 @@ class RunConfig:
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
     no_redock: bool = False
+    input_seed_smiles: Path | None = None
 
     def validate(self) -> None:
         if not isinstance(self.no_redock, bool):
             raise ConfigurationError("no_redock must be boolean")
+        if self.input_seed_smiles is not None:
+            if not self.no_redock:
+                raise ConfigurationError("input_seed_smiles requires no_redock and supplied SDF/MOL poses")
+            if not self.input_seed_smiles.is_file():
+                raise ConfigurationError("input_seed_smiles file does not exist")
         if not self.crem_db.is_file():
             raise ConfigurationError(f"CReM DB does not exist: {self.crem_db}")
         if not self.crem_set or not self.crem_set.replace("_", "").isalnum():
@@ -84,6 +90,6 @@ class RunConfig:
 
     def serializable(self) -> dict:
         value = asdict(self)
-        for key in ("output_db", "crem_db", "docking_config", "receptor"):
+        for key in ("output_db", "crem_db", "docking_config", "receptor", "input_seed_smiles"):
             value[key] = str(value[key]) if value[key] is not None else None
         return value
