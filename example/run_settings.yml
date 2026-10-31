@@ -57,10 +57,11 @@ effort: low
 seed: 9
 n_seeds: 10
 # Optional supplied docked/X-ray seed poses. Set n_seeds to the intended total.
-# input_seeds: ./inputs/seed_poses.sdf
-# no_redock: true
-# Optional separate search forms: rows are "SMILES ID", matching SDF titles exactly.
+# seed_poses: ./inputs/seed_poses.sdf
+# Required with SDF/MOL input: rows are "SMILES ID", matching structure titles exactly.
 # input_seed_smiles: ./inputs/seed_search.smi
+# With only input_seed_smiles, seeds are docked normally. Adding seed_poses reuses
+# the supplied poses/scores automatically; no redocking flag is needed.
 # Every supplied pose requires a finite docking_score SDF property; missing or
 # invalid scores reject initialization. Poses and scores are reused unchanged.
 max_successful_dockings: 70

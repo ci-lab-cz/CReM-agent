@@ -374,10 +374,11 @@ def _manifest_config(path: Path, output: Path) -> tuple[RunConfig, Path | None]:
     if "output_db" in value:
         raise ConfigurationError("manifest may not select output_db; the run store owns that path")
     limits = PropertyLimits(**value.pop("limits", {}))
-    for name in ("crem_db", "docking_config", "receptor", "input_seed_smiles"):
+    for name in ("crem_db", "docking_config", "receptor", "input_seed_smiles", "seed_poses"):
         if value.get(name) is not None:
             value[name] = Path(value[name])
-    return RunConfig(output_db=output, limits=limits, **value), seeds
+    config = RunConfig(output_db=output, limits=limits, **value)
+    return config, seeds or config.seed_poses or config.input_seed_smiles
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -97,16 +97,17 @@ Use `--agent-credentials-file /path/to/profile/credential.json` (YAML:
 The launcher copies only that file into the run-private home with mode `0600`, never
 mounts the source, and remembers only its path for future authentication recovery.
 
-To start from docked or X-ray seed poses, add `--input-seeds seeds.sdf --no-redock`
-(`--no_redock` is an alias; YAML: `input_seeds: seeds.sdf`, `no_redock: true`).
+To start from docked or X-ray seed poses, add
+`--seed-poses poses.sdf --input-seed-smiles seeds.smi`
+(YAML: `seed_poses`, `input_seed_smiles`). Providing poses automatically reuses them.
 Each valid 3D pose is preserved, and a finite SDF `docking_score` property is reused.
 Missing, blank, invalid, or non-finite scores fail initialization; no rescoring is
 performed. Supplied scores must use the same scoring function, units, and direction
-as the run. Seed scores do not consume the generated-molecule budget. Without the flag,
-the existing seed-docking workflow is unchanged.
+as the run. Seed scores do not consume the generated-molecule budget. To dock seeds
+normally, supply only `--input-seed-smiles seeds.smi` and omit `--seed-poses`.
 
-To supply a separate neutral search form, add `--input-seed-smiles seeds.smi` with
-`--no-redock`. Each SMILES row must be `SMILES ID`, and IDs must exactly match the
+SDF/MOL seed inputs **require** `--input-seed-smiles seeds.smi`, which defines the
+search form independently of the pose form. Each SMILES row must be `SMILES ID`, and IDs must exactly match the
 SDF molecule titles. For example, `CN lead1` can pair with a `C[NH3+]` pose named
 `lead1`. CReM uses the supplied search SMILES; pose analysis and the reused score keep
 the original SDF form. Pairing validates heavy-atom connectivity and stereochemistry;

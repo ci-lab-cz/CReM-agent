@@ -132,11 +132,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-session-rollover", dest="session_rollover_every",
         action="store_const", const=0, help="keep one provider session for the complete run",
     )
-    init.add_argument("--input-seeds", type=Path)
+    init.add_argument("--seed-poses", type=Path,
+                      help="SDF/MOL with scored 3D seed poses; reuse poses/scores without docking")
     init.add_argument("--input-seed-smiles", type=Path,
-                      help="search SMILES and IDs paired with SDF titles; requires --no-redock")
-    init.add_argument("--no-redock", "--no_redock", action="store_true",
-                      help="reuse supplied SDF/MOL seed poses; every record requires a finite docking_score property")
+                      help="seed search SMILES; dock normally unless --seed-poses supplies matching poses/scores")
     run = sub.add_parser("run", help="start or resume a subscription-authenticated Codex/Claude policy")
     run_target = run.add_mutually_exclusive_group(required=True)
     run_target.add_argument("--run", dest="run_id",
@@ -216,11 +215,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-session-rollover", dest="session_rollover_every",
         action="store_const", const=0, help="keep one provider session for the complete run",
     )
-    isolated.add_argument("--input-seeds", type=Path)
+    isolated.add_argument("--seed-poses", type=Path,
+                          help="SDF/MOL with scored 3D seed poses; reuse poses/scores without docking")
     isolated.add_argument("--input-seed-smiles", type=Path,
-                          help="search SMILES and IDs paired with SDF titles; requires --no-redock")
-    isolated.add_argument("--no-redock", "--no_redock", action="store_true",
-                          help="reuse supplied SDF/MOL seed poses; every record requires a finite docking_score property")
+                          help="seed search SMILES; dock normally unless --seed-poses supplies matching poses/scores")
     isolated.add_argument(
         "--protein-h", "--protein_h", dest="protein_h", type=Path,
         help=("hydrogenated protein PDB archived for agent analysis/ProLIF only; "
@@ -327,7 +325,6 @@ def main(argv: list[str] | None = None) -> int:
             kwargs = vars(args).copy()
             kwargs.pop("command")
             kwargs.pop("config")
-            input_seeds = kwargs.pop("input_seeds")
             output = kwargs.pop("output")
             backend = kwargs.pop("backend")
             radius = kwargs.pop("crem_radius")
@@ -336,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
             if kwargs.get("ncpu") is None:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
-            result = _initialize(config, input_seeds)
+            result = _initialize(config, config.seed_poses or config.input_seed_smiles)
         elif args.command == "run":
             if args.db is not None and not args.local_dev:
                 raise CLIError(
@@ -372,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
                     "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",
                     "max_ringless_fraction", "compatible_query_timeout_seconds",
-                    "compatible_query_memory_mb", "session_rollover_every", "no_redock", "input_seed_smiles",
+                    "compatible_query_memory_mb", "session_rollover_every", "seed_poses", "input_seed_smiles",
                 )
             }
             if args.ncpu is not None:
@@ -391,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
                 workspace_root=args.workspace_root,
                 state_root=state_root,
                 run_config=run_config,
-                input_seeds=args.input_seeds,
+                input_seeds=args.seed_poses or args.input_seed_smiles,
                 scientific_inputs=_parse_scientific_inputs(args.input, args.protein_h),
                 active_site_margin_angstrom=args.active_site_margin,
                 agent=args.agent,

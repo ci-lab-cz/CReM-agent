@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from .active_site import create_active_site_input
-from .config import RunConfig
+from .config import RunConfig, resolve_seed_inputs
 from .errors import ConfigurationError, StateError
 from .service import AgentService, _validate_initialized_run, initialize_run
 from .util import (acquire_initialization_lock, file_sha256, finalize_sqlite,
@@ -289,6 +289,7 @@ class RunStore:
                    active_site_margin_angstrom: float | None = None,
                    prepare_private_run: Callable[[Path], None] | None = None) -> dict:
         """Trusted administrator entry point; it is deliberately not an RPC method."""
+        input_seeds = resolve_seed_inputs(config, input_seeds)
         run_id = validate_run_id(run_id)
         if isolation_mode not in {"unix-service", "same-user-bubblewrap"}:
             raise ConfigurationError("unknown run isolation mode")
@@ -342,9 +343,12 @@ class RunStore:
                 _boundary_initialization_stage("after_seed_archive")
             seed_smiles = None
             if config.input_seed_smiles is not None:
-                seed_smiles = inputs / "input-seed-smiles.smi"
-                _copy_regular(config.input_seed_smiles, seed_smiles,
-                              require_controlled_path=self.strict_external_inputs)
+                if input_seeds is not None and input_seeds.suffix.lower() not in {".sdf", ".mol"}:
+                    seed_smiles = seeds
+                else:
+                    seed_smiles = inputs / "input-seed-smiles.smi"
+                    _copy_regular(config.input_seed_smiles, seed_smiles,
+                                  require_controlled_path=self.strict_external_inputs)
             if self.strict_external_inputs:
                 crem_db = _require_immutable_regular(config.crem_db, self.administrator_input_uids)
             else:
@@ -397,7 +401,8 @@ class RunStore:
                 _boundary_initialization_stage("after_active_site_derivation")
             owned = replace(config, output_db=staging / "run.sqlite", crem_db=crem_db,
                             receptor=receptor, docking_config=docking_config, protonation=protonation,
-                            input_seed_smiles=seed_smiles)
+                            input_seed_smiles=seed_smiles,
+                            seed_poses=seeds if seeds is not None and seeds.suffix.lower() in {".sdf", ".mol"} else None)
             result = initialize_run(
                 owned, seeds, external_dependencies=external_dependencies, run_root=staging
             )

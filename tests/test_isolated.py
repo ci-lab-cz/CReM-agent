@@ -1826,3 +1826,20 @@ def test_resume_symlink_private_credential_does_not_fallback(tmp_path, monkeypat
     assert private.is_symlink()
     assert source.read_text() == "{}"
     assert not list(sandbox.glob(".credential-recovery-*"))
+
+
+def test_missing_search_smiles_for_sdf_fails_before_provider_auth(tmp_path, monkeypatch):
+    config = _isolated_config(tmp_path)
+    seeds = tmp_path / 'poses.sdf'
+    seeds.write_text('not read before argument validation')
+    config = replace(config, input_seeds=seeds)
+    monkeypatch.setattr('crem_agent.isolated._regular_executable', lambda *_args: Path('/usr/bin/true'))
+    monkeypatch.setattr('crem_agent.isolated.preflight_bwrap', lambda *_args: None)
+    monkeypatch.setattr('crem_agent.isolated._bwrap_provenance', lambda *_args: {})
+    monkeypatch.setattr('crem_agent.isolated.discover_provider_runtime', lambda *_args: None)
+    monkeypatch.setattr('crem_agent.isolated.preflight_isolated_provider',
+                        lambda *_args: pytest.fail('must validate before provider authentication'))
+    with pytest.raises(ConfigurationError, match='require --input-seed-smiles'):
+        run_isolated(config)
+    assert not config.workspace_root.exists() or not list(config.workspace_root.iterdir())
+    assert not config.state_root.exists()

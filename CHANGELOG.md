@@ -17,8 +17,11 @@ Changes present only on other branches are excluded.
 - Added `--input-seed-smiles` / YAML `input_seed_smiles` to pair explicit search
   SMILES with scored SDF poses by ID. Search and pose forms may differ in charge/H
   state while retaining compatible heavy-atom connectivity and stereochemistry.
-- Added SDF/MOL seed-pose reuse with `--input-seeds ... --no-redock` (alias
-  `--no_redock`, YAML `no_redock: true`). Supplied finite `docking_score` values are
+  This file is required for all SDF/MOL seed poses. Used alone, it supplies seeds
+  for normal docking.
+- Added SDF/MOL seed-pose reuse with `--seed-poses` (YAML `seed_poses`). Providing
+  poses automatically reuses them; `--input-seeds` and the `--no-redock`/`--no_redock`
+  flags are removed. Supplied finite `docking_score` values are
   reused; missing, blank, invalid, or non-finite scores reject initialization.
   Input coordinates are retained and seeds remain outside the generated-molecule budget.
 - Added `--config FILE.yml` to `isolated-run` and `initialize_run`.

@@ -30,7 +30,7 @@ from .autonomous import (
     validate_subscription_status,
 )
 from .boundary import RunStore, validate_run_id
-from .config import RunConfig
+from .config import RunConfig, resolve_seed_inputs
 from .errors import ConfigurationError, StateError
 from .rpc import call as rpc_call
 from .server import AgentRPCServer
@@ -1492,6 +1492,8 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
     if run_dir.is_symlink():
         raise ConfigurationError("authoritative run directory may not be a symlink")
     fresh_run = not run_dir.exists()
+    if fresh_run:
+        resolve_seed_inputs(config.run_config, config.input_seeds)
     credential_source_changed = False
     published_sandbox = workspace_root / f"crem-agent-{config.run_id}"
     if fresh_run:

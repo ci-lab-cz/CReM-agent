@@ -8,6 +8,23 @@ from .errors import ConfigurationError
 from .crem_parameters import validate_parameters, validate_radii
 
 
+def validate_seed_inputs(input_seeds: Path | None, input_seed_smiles: Path | str | None) -> None:
+    structure_input = input_seeds is not None and input_seeds.suffix.lower() in {".sdf", ".mol"}
+    if structure_input and input_seed_smiles is None:
+        raise ConfigurationError("SDF/MOL input seeds require --input-seed-smiles (YAML: input_seed_smiles)")
+    if input_seed_smiles is not None and not structure_input and input_seeds is not None:
+        if input_seeds.resolve() != Path(input_seed_smiles).resolve():
+            raise ConfigurationError("SMILES seed input differs from input_seed_smiles")
+
+
+def resolve_seed_inputs(config: RunConfig, input_seeds: Path | None = None) -> Path | None:
+    if input_seeds is not None and config.seed_poses is not None and input_seeds.resolve() != config.seed_poses.resolve():
+        raise ConfigurationError("seed_poses differs from the supplied seed input")
+    source = input_seeds or config.seed_poses or config.input_seed_smiles
+    validate_seed_inputs(source, config.input_seed_smiles)
+    return source
+
+
 @dataclass(frozen=True)
 class PropertyLimits:
     mw: float = 450.0
@@ -45,15 +62,15 @@ class RunConfig:
     session_rollover_every: int = 0
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
-    no_redock: bool = False
     input_seed_smiles: Path | None = None
+    seed_poses: Path | None = None
 
     def validate(self) -> None:
-        if not isinstance(self.no_redock, bool):
-            raise ConfigurationError("no_redock must be boolean")
+        if self.seed_poses is not None:
+            if self.seed_poses.suffix.lower() not in {".sdf", ".mol"} or not self.seed_poses.is_file():
+                raise ConfigurationError("seed_poses must reference an existing SDF/MOL file")
+            validate_seed_inputs(self.seed_poses, self.input_seed_smiles)
         if self.input_seed_smiles is not None:
-            if not self.no_redock:
-                raise ConfigurationError("input_seed_smiles requires no_redock and supplied SDF/MOL poses")
             if not self.input_seed_smiles.is_file():
                 raise ConfigurationError("input_seed_smiles file does not exist")
         if not self.crem_db.is_file():
@@ -90,6 +107,6 @@ class RunConfig:
 
     def serializable(self) -> dict:
         value = asdict(self)
-        for key in ("output_db", "crem_db", "docking_config", "receptor", "input_seed_smiles"):
+        for key in ("output_db", "crem_db", "docking_config", "receptor", "input_seed_smiles", "seed_poses"):
             value[key] = str(value[key]) if value[key] is not None else None
         return value

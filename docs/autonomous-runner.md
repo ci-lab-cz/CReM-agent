@@ -91,8 +91,9 @@ estimate of the full compatible CReM space.
 The seed fields distinguish selection from docking: `seeds=selected/required` and
 `docked_seeds=successful/selected`.
 
-Supply `--input-seeds seeds.sdf --no-redock` to retain docked/X-ray seed coordinates.
-The underscore alias `--no_redock` and YAML `no_redock: true` are also accepted.
+Supply `--seed-poses poses.sdf --input-seed-smiles seeds.smi`
+to retain docked/X-ray seed coordinates.
+The YAML keys are `seed_poses` and `input_seed_smiles`; providing poses implies reuse.
 SDF/MOL records must contain valid 3D coordinates and resolved stereochemistry; they
 are checked against the existing physicochemical limits. Every supplied record must
 have a finite `docking_score` property and is marked successful immediately. Missing,
@@ -102,8 +103,8 @@ these supplied seeds; their stored poses remain unchanged. Scores must already b
 function and receptor coordinate frame; imported scores are not independently verified.
 Duplicate canonical molecules retain the first record, matching normal seed deduplication.
 
-Optionally provide `--input-seed-smiles seeds.smi` (YAML: `input_seed_smiles`) with
-`--input-seeds poses.sdf --no-redock`. The SMILES file defines the search form explicitly:
+SDF/MOL seed poses require `--input-seed-smiles seeds.smi` (YAML: `input_seed_smiles`).
+The SMILES file defines the search form explicitly:
 
 ```text
 CN amine
@@ -139,9 +140,10 @@ Set `n_seeds` to the desired total (for example, 2 for an SDF containing two see
 If fewer are supplied, the agent may select the remaining seeds and those new seeds
 are docked normally. Selection provenance stores the input hash and score source.
 Seed results never consume the
-generated-molecule budget. The `no_redock` policy is persisted and checked on resume;
-it does not affect docking of generated molecules. Without it, SDF poses and properties
-continue to be ignored and seeds are docked normally.
+generated-molecule budget. Frozen seed inputs and explicitly supplied replacements
+are checked by hash on resume. Generated molecules are docked normally. SMILES-only
+seed input (`--input-seed-smiles seeds.smi`) is also docked normally and needs no pose
+file. The old `--input-seeds`, `--no-redock`, and `--no_redock` options are removed.
 
 After initialization the same concise lines are appended and immediately flushed to
 `<state-root>/<run-id>/logs/progress.log`. The persistent file survives batch-job and
