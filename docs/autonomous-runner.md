@@ -102,6 +102,15 @@ these supplied seeds; their stored poses remain unchanged. Scores must already b
 function and receptor coordinate frame; imported scores are not independently verified.
 Duplicate canonical molecules retain the first record, matching normal seed deduplication.
 
+For ProLIF, missing ligand hydrogens are added with coordinates to an analysis copy
+using RDKit. This preserves the supplied charge/protonation state, existing atom indices,
+and every existing coordinate; it does not run MolGpKa or predict a different pH state.
+The stored pose and docking score remain unchanged. ProLIF details use
+`analysis_atom_id` for that copy and `pose_atom_id` for the original stored pose.
+Added hydrogens have `pose_atom_id: null`, `crem_atom_id: null`, and
+`derived_hydrogen: true`; coordinates of participating hydrogens are retained in the
+analysis archive. Original heavy-atom mappings remain in the CReM SMILES index space.
+
 Set `n_seeds` to the desired total (for example, 2 for an SDF containing two seeds).
 If fewer are supplied, the agent may select the remaining seeds and those new seeds
 are docked normally. Selection provenance stores the input hash and score source.

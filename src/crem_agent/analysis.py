@@ -213,7 +213,8 @@ def _jsonable(value):
 
 
 def _interaction_atom_record(mol: Chem.Mol, atom_id: int, *, ligand: bool,
-                             crem_atom_id: int | None = None) -> dict:
+                             crem_atom_id: int | None = None,
+                             original_atom_count: int | None = None) -> dict:
     if atom_id < 0 or atom_id >= mol.GetNumAtoms():
         raise StateError("ProLIF returned an atom index outside its parent molecule")
     atom = mol.GetAtomWithIdx(atom_id)
@@ -227,6 +228,10 @@ def _interaction_atom_record(mol: Chem.Mol, atom_id: int, *, ligand: bool,
     }
     if ligand:
         record["crem_atom_id"] = crem_atom_id
+        if original_atom_count is not None:
+            record["analysis_atom_id"] = atom_id
+            record["pose_atom_id"] = atom_id if atom_id < original_atom_count else None
+            record["derived_hydrogen"] = atom_id >= original_atom_count
     conformer = mol.GetConformer() if mol.GetNumConformers() else None
     if conformer is not None:
         point = conformer.GetAtomPosition(atom_id)
@@ -594,10 +599,20 @@ def analyze_interactions(repo: RunRepository, mol_id: str, receptor: Path, inter
     protein_mol = Chem.MolFromPDBFile(str(receptor), removeHs=False, sanitize=True)
     if ligand_mol is None or protein_mol is None:
         raise StateError("ligand pose or receptor could not be parsed with explicit hydrogens")
-    ligand = plf.Molecule(ligand_mol)
+    original_atom_count = ligand_mol.GetNumAtoms()
     mapping = ligand_atom_mapping_with_preparation(
-        row["smi"], ligand, row["mol_block"], row["raw_block"])
+        row["smi"], ligand_mol, row["mol_block"], row["raw_block"])
     mapped_atoms = {a["pose_atom_id"]: a["crem_atom_id"] for a in mapping["atoms"]}
+    # Add only missing H vertices/coordinates to a copy. Existing atom indices,
+    # coordinates, charges and bonding are retained; this does not predict pH states.
+    ligand_mol = Chem.AddHs(ligand_mol, addCoords=True)
+    preparation = {
+        "method": "rdkit_addhs_addcoords_v1", "protonation_state": "preserved",
+        "original_atom_count": original_atom_count,
+        "analysis_atom_count": ligand_mol.GetNumAtoms(),
+        "added_hydrogen_count": ligand_mol.GetNumAtoms() - original_atom_count,
+    }
+    ligand = plf.Molecule(ligand_mol)
     protein = plf.Molecule(protein_mol)
     fingerprint = plf.Fingerprint(interactions=interactions, count=True)
     result = fingerprint.generate(ligand, protein, metadata=True)
@@ -619,6 +634,7 @@ def analyze_interactions(repo: RunRepository, mol_id: str, receptor: Path, inter
                         relevant_ligand_atoms[atom_id] = _interaction_atom_record(
                             ligand_mol, atom_id, ligand=True,
                             crem_atom_id=None if crem_atom_ids is None else crem_atom_ids[position],
+                            original_atom_count=original_atom_count,
                         )
                 for atom_id in protein_atom_ids:
                     if atom_id not in relevant_protein_atoms:
@@ -628,7 +644,9 @@ def analyze_interactions(repo: RunRepository, mol_id: str, receptor: Path, inter
                 records.append({
                     "ligand_residue": str(ligand_residue), "protein_residue": str(protein_residue),
                     "interaction": interaction, "metadata": _jsonable(occurrence),
-                    "ligand_pose_atom_ids": ligand_atom_ids,
+                    "ligand_analysis_atom_ids": ligand_atom_ids,
+                    "ligand_pose_atom_ids": [i if i < original_atom_count else None
+                                             for i in ligand_atom_ids],
                     "protein_atom_ids": protein_atom_ids,
                     "crem_atom_ids": crem_atom_ids,
                 })
@@ -637,6 +655,7 @@ def analyze_interactions(repo: RunRepository, mol_id: str, receptor: Path, inter
         "mol_id": mol_id, "smiles": row["smi"],
         "prolif_version": importlib.metadata.version("prolif"),
         "prolif_provenance": provenance, "crem_atom_mapping": mapping,
+        "ligand_preparation": preparation,
         "relevant_ligand_atoms": [relevant_ligand_atoms[key]
                                   for key in sorted(relevant_ligand_atoms)],
         "relevant_protein_atoms": [relevant_protein_atoms[key]
@@ -670,7 +689,7 @@ def compact_interaction_result(result: dict) -> tuple[dict, dict]:
         "prolif_provenance": result["prolif_provenance"],
     }
     archive = {
-        "schema_version": 2,
+        "schema_version": 3 if "ligand_preparation" in result else 2,
         "mol_id": result["mol_id"],
         "smiles": result["smiles"],
         "prolif_version": result["prolif_version"],
@@ -684,4 +703,7 @@ def compact_interaction_result(result: dict) -> tuple[dict, dict]:
         "relevant_protein_atoms": result["relevant_protein_atoms"],
         "occurrences": occurrences,
     }
+    if "ligand_preparation" in result:
+        archive["ligand_preparation"] = result["ligand_preparation"]
+        summary["ligand_preparation"] = result["ligand_preparation"]
     return summary, archive

@@ -715,3 +715,106 @@ def test_prolif_nonfinite_native_metadata_is_not_persisted(monkeypatch, repo, tm
     with connect(repo.path, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM agent_analyses").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM agent_artifacts").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("hydrogens", ["none", "partial", "complete"])
+def test_prolif_completes_only_missing_ligand_hydrogens_and_preserves_pose(
+        repo, tmp_path, monkeypatch, hydrogens):
+    import prolif
+    from rdkit.Chem import AllChem
+    from conftest import add_seed
+    from crem_agent.service import AgentService, _validate_prolif_payload
+
+    original = Chem.AddHs(Chem.MolFromSmiles("C[NH3+]"))
+    assert AllChem.EmbedMolecule(original, randomSeed=42) == 0
+    if hydrogens == "none":
+        original = Chem.RemoveHs(original)
+    elif hydrogens == "partial":
+        # Existing C-H vertices coexist with missing N-H vertices.
+        original = Chem.AddHs(Chem.RemoveHs(original), onlyOnAtoms=[0], addCoords=True)
+    block = Chem.MolToMolBlock(original)
+    original = Chem.MolFromMolBlock(block, removeHs=False)
+    before_coordinates = original.GetConformer().GetPositions().copy()
+    before_charges = [atom.GetFormalCharge() for atom in original.GetAtoms()]
+    prepared = Chem.AddHs(original, addCoords=True)
+    nitrogen = next(atom for atom in prepared.GetAtoms() if atom.GetSymbol() == "N")
+    donor_h = next(atom for atom in nitrogen.GetNeighbors() if atom.GetSymbol() == "H")
+    n_pos = prepared.GetConformer().GetAtomPosition(nitrogen.GetIdx())
+    h_pos = prepared.GetConformer().GetAtomPosition(donor_h.GetIdx())
+    direction = h_pos - n_pos
+    direction.Normalize()
+    acceptor = n_pos + direction * 2.8
+    protein = Chem.MolFromSmiles("[O-]C=O")
+    for atom in protein.GetAtoms():
+        info = Chem.AtomPDBResidueInfo()
+        info.SetName(f" {atom.GetSymbol():<3}")
+        info.SetResidueName("ASP")
+        info.SetResidueNumber(2)
+        atom.SetMonomerInfo(info)
+    conformer = Chem.Conformer(3)
+    conformer.Set3D(True)
+    conformer.SetAtomPosition(0, acceptor)
+    conformer.SetAtomPosition(1, acceptor + direction * 1.3)
+    conformer.SetAtomPosition(2, acceptor + direction * 2.5)
+    protein.AddConformer(conformer)
+    receptor = tmp_path / "protein.pdb"
+    receptor.write_text("test receptor fixture")
+    monkeypatch.setattr(Chem, "MolFromPDBFile", lambda *args, **kwargs: Chem.Mol(protein))
+
+    real_generate = prolif.Fingerprint.generate
+    generated = []
+
+    def check_geometry(self, ligand, protein_mol, **kwargs):
+        generated.append(ligand)
+        assert ligand.GetNumAtoms() == prepared.GetNumAtoms()
+        for i in range(original.GetNumAtoms()):
+            assert list(ligand.GetConformer().GetAtomPosition(i)) == list(before_coordinates[i])
+            assert ligand.GetAtomWithIdx(i).GetFormalCharge() == before_charges[i]
+        assert Chem.MolToSmiles(Chem.RemoveHs(ligand)) == "C[NH3+]"
+        return real_generate(self, ligand, protein_mol, **kwargs)
+
+    monkeypatch.setattr(prolif.Fingerprint, "generate", check_geometry)
+    add_seed(repo, smiles="C[NH3+]", score=-7.2)
+    with connect(repo.path) as conn:
+        conn.execute("UPDATE mols SET mol_block=? WHERE id='seed-01'", (block,))
+    service = AgentService(repo.path)
+    result = service.analyze_interactions("seed-01", receptor, interactions=["HBDonor"])
+    assert result["total_occurrence_count"] >= 1
+    prep = result["ligand_preparation"]
+    assert prep["added_hydrogen_count"] == prepared.GetNumAtoms() - original.GetNumAtoms()
+    assert prep["protonation_state"] == "preserved"
+    assert len(generated) == 1
+    atoms = service.get_interaction_details(result["analysis_id"], view="ligand_atoms")["records"]
+    for atom in atoms:
+        index = atom["analysis_atom_id"]
+        if index >= original.GetNumAtoms():
+            assert atom["pose_atom_id"] is None
+            assert atom["crem_atom_id"] is None
+            assert atom["derived_hydrogen"] is True
+            assert atom["element"] == "H"
+        else:
+            assert atom["pose_atom_id"] == index
+            assert atom["derived_hydrogen"] is False
+    if hydrogens != "complete":
+        assert any(atom["derived_hydrogen"] for atom in atoms)
+    details = service.get_interaction_details(result["analysis_id"], view="occurrences")["records"]
+    assert len(details) == result["total_occurrence_count"]
+    assert all(len(item["ligand_analysis_atom_ids"]) == len(item["ligand_pose_atom_ids"]) for item in details)
+    archived = service._interaction_archive(result["analysis_id"])
+    assert archived["schema_version"] == 3
+    _validate_prolif_payload(archived)
+    assert archived["pose_hashes"]["mol_block_sha256"] == hashlib.sha256(block.encode()).hexdigest()
+    if hydrogens != "complete":
+        bad = json.loads(json.dumps(archived))
+        derived = next(atom for atom in bad["relevant_ligand_atoms"] if atom["derived_hydrogen"])
+        derived["pose_atom_id"] = 0
+        with pytest.raises(StateError, match="analysis atom disagrees"):
+            _validate_prolif_payload(bad)
+        del derived["pose_atom_id"]
+        with pytest.raises(StateError, match="analysis atom disagrees"):
+            _validate_prolif_payload(bad)
+    again = service.analyze_interactions("seed-01", receptor, interactions=["HBDonor"])
+    assert again["cache_hit"] is True
+    assert len(generated) == 1
+    with connect(repo.path, readonly=True) as conn:
+        assert tuple(conn.execute("SELECT mol_block,docking_score FROM mols WHERE id='seed-01'").fetchone()) == (block, -7.2)

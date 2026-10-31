@@ -235,6 +235,7 @@ _TOOL_NOTES = {
         "retrieves stable bounded pages from a stored ProLIF analysis without recalculation; residues view groups "
         "all residues alphabetically without ranking them, occurrences returns full raw records, and ligand_atoms "
         "or protein_atoms returns the corresponding relevant atom table; "
+        "ligand analysis_atom_id identifies the analysis copy; added hydrogens have null pose_atom_id and crem_atom_id; "
         "optional limit defaults to 25 and is capped at 100"
     ),
     "inspect_pose": (

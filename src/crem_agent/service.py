@@ -182,8 +182,9 @@ def _indexed_prolif_atoms(records: list, key: str, *, ligand: bool) -> dict[int,
 
 def _validate_prolif_occurrence(
     occurrence: Any, ligand_atoms: dict[int, dict], protein_atoms: dict[int, dict],
+    *, analysis_indices: bool = False,
 ) -> None:
-    ligand_ids = occurrence.get("ligand_pose_atom_ids") if isinstance(occurrence, dict) else None
+    ligand_ids = occurrence.get("ligand_analysis_atom_ids" if analysis_indices else "ligand_pose_atom_ids") if isinstance(occurrence, dict) else None
     protein_ids = occurrence.get("protein_atom_ids") if isinstance(occurrence, dict) else None
     crem_ids = occurrence.get("crem_atom_ids") if isinstance(occurrence, dict) else None
     if (
@@ -208,6 +209,12 @@ def _validate_prolif_occurrence(
         ))
     ):
         raise StateError("ProLIF detail artifact contains an invalid occurrence")
+    if analysis_indices:
+        stored_ids = occurrence.get("ligand_pose_atom_ids")
+        if (not isinstance(stored_ids, list)
+                or any(value is not None and type(value) is not int for value in stored_ids)
+                or stored_ids != [ligand_atoms[value]["pose_atom_id"] for value in ligand_ids]):
+            raise StateError("ProLIF occurrence disagrees with its stored pose indices")
 
 
 def _validate_prolif_payload(payload: dict) -> None:
@@ -225,10 +232,36 @@ def _validate_prolif_payload(payload: dict) -> None:
     mapped_atoms = _indexed_prolif_atoms(mapping_records, "pose_atom_id", ligand=True)
     if any(record.get("crem_atom_id") is None for record in mapped_atoms.values()):
         raise StateError("ProLIF detail artifact contains an invalid CReM atom mapping")
+    analysis_indices = payload.get("schema_version") == 3
+    original_count = analysis_count = 0
+    if analysis_indices:
+        preparation = payload.get("ligand_preparation")
+        if not isinstance(preparation, dict):
+            raise StateError("ProLIF detail artifact is missing ligand preparation")
+        original_count = preparation.get("original_atom_count")
+        analysis_count = preparation.get("analysis_atom_count")
+        added_count = preparation.get("added_hydrogen_count")
+        if (any(isinstance(v, bool) or not isinstance(v, int) for v in
+                (original_count, analysis_count, added_count))
+                or original_count < 1 or analysis_count < original_count
+                or added_count != analysis_count - original_count
+                or preparation.get("method") != "rdkit_addhs_addcoords_v1"
+                or preparation.get("protonation_state") != "preserved"):
+            raise StateError("ProLIF ligand preparation is invalid")
     ligand_atoms = _indexed_prolif_atoms(
-        payload["relevant_ligand_atoms"], "pose_atom_id", ligand=True,
+        payload["relevant_ligand_atoms"], "analysis_atom_id" if analysis_indices else "pose_atom_id", ligand=True,
     )
-    for pose_atom_id, record in ligand_atoms.items():
+    for atom_id, record in ligand_atoms.items():
+        pose_atom_id = record.get("pose_atom_id")
+        if analysis_indices:
+            derived = atom_id >= original_count
+            if (atom_id >= analysis_count
+                    or "pose_atom_id" not in record
+                    or (not derived and type(pose_atom_id) is not int)
+                    or record.get("derived_hydrogen") is not derived
+                    or pose_atom_id != (None if derived else atom_id)
+                    or (derived and (record.get("element") != "H" or record.get("crem_atom_id") is not None))):
+                raise StateError("ProLIF analysis atom disagrees with its stored pose")
         crem_atom_id = record.get("crem_atom_id")
         mapped = mapped_atoms.get(pose_atom_id)
         if crem_atom_id is not None and (
@@ -241,7 +274,8 @@ def _validate_prolif_payload(payload: dict) -> None:
         payload["relevant_protein_atoms"], "protein_atom_id", ligand=False,
     )
     for occurrence in payload["occurrences"]:
-        _validate_prolif_occurrence(occurrence, ligand_atoms, protein_atoms)
+        _validate_prolif_occurrence(occurrence, ligand_atoms, protein_atoms,
+                                   analysis_indices=analysis_indices)
 
 
 def _history_wire_size(value: Any) -> int:
@@ -2761,7 +2795,7 @@ class AgentService:
             return None if value is None else hashlib.sha256(value.encode()).hexdigest()
 
         cache_descriptor = {
-            "schema_version": 1,
+            "schema_version": 2,
             "mol_id": mol_id,
             "mol_block_sha256": text_sha256(molecule["mol_block"]),
             "raw_block_sha256": text_sha256(molecule["raw_block"]),
@@ -2901,7 +2935,7 @@ class AgentService:
                             "content_sha256": content_sha256,
                             "uncompressed_size_bytes": len(archive_bytes),
                             "format": "application/json+gzip",
-                            "schema_version": 2,
+                            "schema_version": archive["schema_version"],
                         }), utcnow(),
                     ),
                 )
@@ -3018,13 +3052,13 @@ class AgentService:
             raise StateError("ProLIF detail artifact contains invalid JSON") from exc
         if (
             not isinstance(payload, dict)
-            or set(payload) != {
+            or set(payload) - ({"ligand_preparation"} if payload.get("schema_version") == 3 else set()) != {
                 "analysis_id", "schema_version", "mol_id", "smiles", "pose_hashes",
                 "prolif_version", "prolif_provenance", "crem_atom_mapping",
                 "mapping_sha256", "relevant_ligand_atoms", "relevant_protein_atoms",
                 "receptor", "runtime", "occurrences",
             }
-            or payload["schema_version"] != 2
+            or payload["schema_version"] not in (2, 3)
             or payload["analysis_id"] != analysis_id
             or payload["mol_id"] != analysis["mol_id"]
             or payload["smiles"] != analysis["smi"]
@@ -3036,7 +3070,7 @@ class AgentService:
             or not isinstance(payload["relevant_protein_atoms"], list)
             or not isinstance(metadata, dict)
             or metadata.get("analysis_id") != analysis_id
-            or metadata.get("schema_version") != 2
+            or metadata.get("schema_version") != payload["schema_version"]
             or metadata.get("format") != "application/json+gzip"
             or metadata.get("content_sha256") != hashlib.sha256(content).hexdigest()
             or metadata.get("uncompressed_size_bytes") != len(content)
