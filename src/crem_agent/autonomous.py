@@ -185,6 +185,8 @@ _TOOL_NOTES = {
         "requires at least one pending row before the first transition to DOCKING and docks pending rows with the "
         "frozen protocol; an empty pre-docking call is rejected without changing phase, while an empty retry of "
         "an already-DOCKING iteration is idempotent; submit the complete intended batch before calling it; "
+        "progress separates positive parent/link-source gains from beating the fixed pre-iteration best, "
+        "with seed/generated best scores and full-scope outcome counts; "
         "a DockingBackendError with retryable false must not be repeated identically: stop the run with ERROR "
         "and include its incident ID so an operator can find the exact service-side failure"
     ),

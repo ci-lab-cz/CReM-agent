@@ -151,3 +151,26 @@ equality requirement is imposed.
 
 All known SMILES, pending states, successful budget, incomplete iteration, and the latest
 immutable state snapshot are reconstructed from SQLite.
+
+### Docking-batch progress
+
+`dock_pending` and `dock_seeds` return a compact `progress` summary derived from
+one authoritative SQLite read, without additional persisted counters. Gains are
+optimization-oriented: positive means improvement for either score direction.
+Per-candidate fields report gain over the primary parent, strict improvement over
+`agent_iterations.best_score_before`, and gain over that fixed pre-iteration best.
+For link paths, the reference is the best-scoring primary parent or explicitly linked
+`second_source_id` molecule across the path. Missing references produce null gains.
+Seed and generated best raw scores are reported separately across the entire run.
+
+Counts of improved, unchanged and worsened candidates compare against the primary
+parent; failed, pending, not-docked and uncomparable counts are separate. The
+`beat_iteration_best` count is an additional, overlapping diagnostic. A large gain
+over a weak parent can therefore coexist with no improvement over the incumbent.
+Exact ties are unchanged. Seeds have no parent-relative gain.
+
+Normal responses cover IDs attempted by that docking call (`scope: batch`). An
+already-complete retry returns iteration-wide feedback (`scope: iteration`), since
+no new batch was attempted. Counts cover the full scope; per-molecule details are
+limited to 20 records in molecule-ID order, with `candidates_truncated` indicating
+additional records. Detailed molecule results remain available through existing tools.
