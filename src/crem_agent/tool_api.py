@@ -52,7 +52,7 @@ TOOL_PARAM_SCHEMAS = {
     "inspect_fragment": _schema("fragment_id radius"),
     "inspect_atoms": _schema("smiles"),
     "query_compatible_fragments": _schema(
-        "operation smiles radius", "second_smiles replace_ids replace_ids_2 parameters limit offset"
+        "operation smiles radius", "second_smiles replace_ids replace_ids_2 parameters limit offset fragment_smarts"
     ),
     "apply_crem_operation": _schema(
         "operation smiles radius fragment_row_id",
@@ -130,7 +130,7 @@ TOOL_PARAM_TYPES = {
     "select_crem_seeds": {"selections": "array"},
     "inspect_fragment": {"fragment_id": "integer", "radius": "integer"},
     "inspect_atoms": {"smiles": "string"},
-    "query_compatible_fragments": {"operation": "string", "smiles": "string", "radius": "integer", "second_smiles": "string_or_null", "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null", "parameters": "object_or_null", "limit": "integer", "offset": "integer"},
+    "query_compatible_fragments": {"operation": "string", "smiles": "string", "radius": "integer", "second_smiles": "string_or_null", "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null", "parameters": "object_or_null", "limit": "integer", "offset": "integer", "fragment_smarts": "string_or_null"},
     "apply_crem_operation": {"operation": "string", "smiles": "string", "radius": "integer", "fragment_row_id": "integer", "second_smiles": "string_or_null", "replace_ids": "integer_array_or_null", "replace_ids_2": "integer_array_or_null", "protected_ids": "integer_array_or_null", "protected_ids_2": "integer_array_or_null", "parameters": "object_or_null", "max_products": "integer", "offset": "integer", "iteration": "integer_or_null", "scope": "string_or_null", "event_key": "string_or_null"},
     "apply_multistep_path": {"steps": "object_array", "primary_parent_id": "string_or_null", "source_mol_ids": "string_array_or_null", "candidate_token": "string_or_null", "iteration": "integer_or_null", "event_key": "string_or_null"},
     "get_candidate_properties": {"smiles": "string"},

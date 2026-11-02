@@ -139,3 +139,43 @@ The DB identity and pre-existing zero-length WAL/32 KiB SHM sidecars were unchan
 Cursor/index pagination and guaranteed-uniform eligible-molecule sampling are not
 implemented. No cache, index, database copy or campaign deployment is created by this
 patch. Running campaigns must be handled separately by their operator.
+
+## SMARTS for transformation-fragment selection
+
+`query_compatible_fragments` accepts optional **top-level** `fragment_smarts`:
+
+```json
+{
+  "operation":"grow",
+  "smiles":"CCO",
+  "radius":3,
+  "replace_ids":[0],
+  "parameters":{"min_atoms":1,"max_atoms":4,"mw":{"range":[20,120]}},
+  "fragment_smarts":"[#8]",
+  "limit":20,
+  "offset":0
+}
+```
+
+CReM first authorizes fragments for that exact parent, site, operation, radius and
+parameters. SMARTS then matches their **H-capped fragment representation**, not
+attachment-point dummy atoms or the final generated molecule. Chirality-aware
+matching runs inside the existing compatibility worker, including parsing and all
+record batches, under its separate compatibility-query time/memory bounds.
+
+Multiple matches are returned up to `limit`. Ordering is by original fragment-row
+ID, and pagination applies **after filtering**. Different memberships with the same
+capped molecule remain distinct. `total_compatible` retains its original unfiltered
+CReM meaning; `total_matching` counts SMARTS matches. `fragment_filter` records the
+pattern, representation, chirality policy and `unmatchable_fragments` count for
+missing/invalid capped structures. An empty matching page does not mean there are
+no other CReM-compatible fragments. Truncation reflects the filtered result count.
+
+Omitting the pattern (or using null) preserves the previous response shape and
+behavior. Patterns are 1–512 characters; malformed patterns fail before compatibility
+enumeration. Do not put `fragment_smarts` inside `parameters`: it is a read-only
+selection filter, not a CReM generation parameter or final-product constraint.
+Returned IDs retain their original compatibility context and generation still
+revalidates them independently. This query creates no candidates and spends no
+docking budget. It does not change the earlier exhaustive compatibility enumeration
+or promise to make a broad CReM query faster; all existing safeguards remain active.

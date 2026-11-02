@@ -146,7 +146,9 @@ _TOOL_NOTES = {
         "CReM constraints such as min_freq/size (use min_freq, not min_frequency); timeout is non-authoritative "
         "and direct row proposals remain allowed; each returned fragment_row_id is compatible only with the exact "
         "queried parent, operation, radius, replace_ids, replace_ids_2, second_smiles, and parameters, so never "
-        "transfer a row ID to another site or parent because its fragment looks suitable"
+        "transfer a row ID to another site or parent because its fragment looks suitable; optional top-level "
+        "fragment_smarts matches H-capped fragments, not products, before pagination; total_compatible is the "
+        "CReM count and total_matching is the filtered count; this does not accelerate initial compatibility enumeration"
     ),
     "apply_crem_operation": (
         "optional preliminary enumeration when inspecting alternative products helps selection; "

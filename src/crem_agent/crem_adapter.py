@@ -282,12 +282,13 @@ class CReMDatabase:
         parameters: dict | None = None,
         limit: int = 50,
         offset: int = 0,
+        fragment_smarts: str | None = None,
     ) -> dict:
         query = {
             "operation": operation, "smiles": smiles, "radius": radius,
             "second_smiles": second_smiles, "replace_ids": replace_ids,
             "replace_ids_2": replace_ids_2, "parameters": parameters,
-            "limit": limit, "offset": offset,
+            "limit": limit, "offset": offset, "fragment_smarts": fragment_smarts,
         }
         self._validate_compatible_query(**query)
         request = {
@@ -405,7 +406,7 @@ class CReMDatabase:
             "elapsed_seconds": round(elapsed, 6),
             "rows_returned": len(result["fragments"]),
             "rows_discovered": result["total_compatible"],
-            "truncated": result["offset"] + len(result["fragments"]) < result["total_compatible"],
+            "truncated": result["offset"] + len(result["fragments"]) < result.get("total_matching", result["total_compatible"]),
             "termination_reason": "completed",
             "timeout_seconds": self.compatible_query_timeout_seconds,
             "memory_limit_mb": self.compatible_query_memory_mb,
@@ -431,7 +432,11 @@ class CReMDatabase:
         second_smiles: str | None = None, replace_ids: list[int] | None = None,
         replace_ids_2: list[int] | None = None, parameters: dict | None = None,
         limit: int = 50, offset: int = 0,
+        fragment_smarts: str | None = None,
     ) -> None:
+        if fragment_smarts is not None and (not isinstance(fragment_smarts, str)
+                or not fragment_smarts.strip() or len(fragment_smarts) > 512):
+            raise ConfigurationError("fragment_smarts must contain 1-512 characters")
         self._validate_operation(operation, radius, second_smiles)
         self._effective_parameters(operation, parameters)
         self._require_agent_site(operation, replace_ids, replace_ids_2)
@@ -443,12 +448,16 @@ class CReMDatabase:
         second_smiles: str | None = None, replace_ids: list[int] | None = None,
         replace_ids_2: list[int] | None = None, parameters: dict | None = None,
         limit: int = 50, offset: int = 0, progress_callback=None,
+        fragment_smarts: str | None = None,
     ) -> dict:
         self._validate_compatible_query(
             operation=operation, smiles=smiles, radius=radius, second_smiles=second_smiles,
             replace_ids=replace_ids, replace_ids_2=replace_ids_2, parameters=parameters,
-            limit=limit, offset=offset,
+            limit=limit, offset=offset, fragment_smarts=fragment_smarts,
         )
+        pattern = Chem.MolFromSmarts(fragment_smarts) if fragment_smarts is not None else None
+        if fragment_smarts is not None and pattern is None:
+            raise ConfigurationError("invalid fragment_smarts pattern")
         compatible: set[int] = set()
 
         def collect(row_ids, cursor, query_radius):
@@ -462,7 +471,29 @@ class CReMDatabase:
             replace_ids=replace_ids, replace_ids_2=replace_ids_2, parameters=parameters or {}, filter_func=collect,
         )
         list(generator)  # callback collects CReM-authorized rows; no products are constructed.
-        selected = sorted(compatible)[offset:offset + limit]
+        ordered = sorted(compatible)
+        if pattern is not None:
+            matching = []
+            unmatchable = 0
+            for start in range(0, len(ordered), 256):
+                for record in self._radius_records(radius, ordered[start:start+256]):
+                    capped = record.get('capped_smiles')
+                    if not isinstance(capped, str) or not capped:
+                        unmatchable += 1
+                        continue
+                    try:
+                        molecule = mol_from_smiles(capped)
+                    except ChemistryError:
+                        unmatchable += 1
+                        continue
+                    if molecule.HasSubstructMatch(pattern, useChirality=True):
+                        matching.append(record['fragment_row_id'])
+            selected = matching[offset:offset+limit]
+            return {"total_compatible": len(compatible), "total_matching": len(matching),
+                    "offset": offset, "limit": limit, "fragments": self._radius_records(radius,selected),
+                    "fragment_filter": {"smarts": fragment_smarts,"representation":"capped_smiles",
+                                        "use_chirality":True,"unmatchable_fragments":unmatchable}}
+        selected = ordered[offset:offset + limit]
         records = self._radius_records(radius, selected)
         return {"total_compatible": len(compatible), "offset": offset, "limit": limit, "fragments": records}
 
