@@ -274,6 +274,13 @@ methods/parameters, package provenance, deterministic seeds, appropriate validat
 (including scaffold-aware splits where applicable), limitations and the decision informed.
 Sparse or highly correlated data may not support a useful model.
 
+When useful, write a workspace/analysis script to filter or rank bounded seed pools or
+compatible-fragment results using custom descriptors, SMARTS, or scoring functions.
+Preserve the returned identities and compatibility context, then submit selections
+through the typed tools. These analyses are optional guidance; authoritative membership,
+CReM compatibility, property validation and docking remain decisive. Save large outputs
+as workspace artifacts.
+
 ## Ending the run
 
 Except after a required `finish_iteration` rollover or a runner-requested
