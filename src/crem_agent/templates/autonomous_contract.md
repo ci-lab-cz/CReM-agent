@@ -134,9 +134,11 @@ hydrogen requirement.
 - Record each seed's target rationale, expected interaction or pocket role, elaboration
   potential, diversity role, and uncertainty in the rationale and metrics fields. These
   are scientific hypotheses, not established facts.
-- Start with one bounded `query_seed_fragments` result at the run's `seed_radius`
-  (3 by default); retrieve another page or refine only when needed to select credible
-  seeds. Select directly from returned membership rows. Do not
+- Browse with bounded `query_seed_fragments` pages or explore `sample_seed_fragments`
+  pools at the run's `seed_radius` (3 by default); retrieve another page or refine only
+  when needed to select credible seeds. Change the sampling seed for another pool;
+  use property/SMARTS filters to refine and `get_seed_fragment` for
+  known identities, rather than deep offsets. Select directly from returned membership rows. Do not
   call `inspect_fragment` to rank or revalidate seeds: it adds no authority beyond that
   result and exact seed membership is revalidated during selection. Use
   `inspect_fragment` only for a specific later environment question, at one explicit

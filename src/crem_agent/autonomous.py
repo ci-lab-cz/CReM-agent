@@ -105,6 +105,22 @@ def validate_subscription_status(agent: str, returncode: int, output: str) -> No
 
 
 _TOOL_NOTES = {
+    "query_seed_fragments": (
+        "bounded canonical-deduplicated pages ordered by membership row ID; default maximum offset 1000 "
+        "(see inspect_crem_db.seed_query_limits), never use deep offsets for random exploration; "
+        "optional filters use stored mw/logp/rtb/tpsa/fcsp3 min/max ranges, and smarts matches capped molecules; "
+        "selection recalculates properties; QUERY_TOO_BROAD means a work limit, not no eligible chemistry"
+    ),
+    "sample_seed_fragments": (
+        "bounded reproducible pools across indexed row-ID regions, not uniform over unique molecules; "
+        "sampling_seed defaults to the run seed; change it for another pool (pools may overlap); "
+        "same stored-property filters and smarts as query_seed_fragments; returns fragments plus method, seed and metrics; "
+        "does not select seeds or spend docking budget"
+    ),
+    "get_seed_fragment": (
+        "bounded exact lookup by fragment_id and membership_row_id at the run's seed radius; "
+        "returns a verified fragment and capped properties without scanning previous pages; selection still revalidates membership"
+    ),
     "get_search_diagnostics": (
         "live read-only progress, scaffold and primary-lineage evidence from persisted outcomes, including open/failed iterations; "
         "iteration-grouped windows are not docking-arrival chronology; window_evaluations 1-200 (default 30), limit 1-10 (default 5); "
@@ -116,7 +132,7 @@ _TOOL_NOTES = {
     ),
     "select_crem_seeds": (
         "selections must contain exactly the missing seed count; each item has fragment_id, "
-        "membership_row_id from its run-configured seed-radius query_seed_fragments result, rationale, "
+        "membership_row_id from its run-configured seed-radius query_seed_fragments result or verified sampling/lookup result, rationale, "
         "and optional metrics; unassigned stereochemistry is sampled automatically"
     ),
     "inspect_fragment": (
