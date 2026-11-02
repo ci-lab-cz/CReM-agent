@@ -223,3 +223,27 @@ def test_seed_query_limits_persist_and_are_immutable_on_resume(run_db,monkeypatc
     expected=RunConfig(output_db=run_db,crem_db=service.crem.path,max_successful_dockings=3,max_dock_batch=2)
     with pytest.raises(ConfigurationError,match='seed_query_timeout_seconds'):
         AgentService.resume(run_db,expected=expected)
+
+
+@pytest.mark.parametrize('master_seed',[-7,-(2**63)])
+def test_negative_run_seed_is_a_valid_reproducible_sampling_default(database,tmp_path,master_seed):
+    RunConfig(output_db=tmp_path/'run.sqlite',crem_db=database.path,seed=master_seed).validate()
+    service=SimpleNamespace(crem=database,metadata={'random_seed':master_seed})
+    first=dispatch_tool(service,'sample_seed_fragments',{'limit':2})
+    second=dispatch_tool(service,'sample_seed_fragments',{'limit':2})
+    assert first['query']['sampling_seed']==master_seed
+    assert first['fragments']==second['fragments']
+
+
+def test_browse_does_not_claim_exhaustion_after_stopping_inside_final_batch(database):
+    result=seed_queries._evaluate(request(database,limit=1))
+    assert len(result['fragments'])==1
+    assert result['database_exhausted'] is False
+    full=seed_queries._evaluate(request(database,limit=100))
+    assert len(full['fragments'])==7
+    assert full['database_exhausted'] is True
+
+
+@pytest.mark.parametrize('seed',[True,-(2**63)-1,2**63])
+def test_sampling_seed_still_rejects_invalid_integer_domain(database,seed):
+    with pytest.raises(ConfigurationError): database.sample_seed_fragments(sampling_seed=seed)

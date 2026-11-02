@@ -36,6 +36,7 @@ For exploration beyond that prefix, use `sample_seed_fragments`:
 
 The response contains `fragments`, `query`, `method`, `uniform_sampling:false`,
 `complete`, and `metrics`. Omitted sampling seed defaults to the run's master seed.
+Signed 64-bit integer seeds are supported, including negative run seeds.
 The same immutable DB, seed and parameters reproduce the same ordered pool when
 the request completes. Use a different seed to request another pool; pools may
 overlap and a different seed need not produce different chemistry in a small set.
@@ -116,6 +117,8 @@ These are not physical I/O counts or a claim to count every internal SQLite row
 visit. On parent-enforced termination, progress counts are the last reported values
 and can lag work in flight. Successful browse metrics are recorded in trusted service
 logs; its public response remains a list. Sampling/lookup also return their metrics.
+Internal `database_exhausted` is true only after the ordered source is confirmed
+fully processed; stopping early to fill a page does not establish exhaustion.
 
 ## Local validation measurements
 

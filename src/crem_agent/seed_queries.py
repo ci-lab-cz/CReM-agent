@@ -52,7 +52,7 @@ def validate_query(mode, query, max_offset):
                                      'use sample_seed_fragments for other regions or get_seed_fragment for known identities')
         _integer('offset', query['offset'], 0, max_offset)
     else:
-        _integer('sampling_seed', query['sampling_seed'], 0)
+        _integer('sampling_seed', query['sampling_seed'], -(2**63))
     filters = query.get('filters')
     if filters is not None:
         if not isinstance(filters, dict) or filters.keys() - FILTER_COLUMNS:
@@ -175,7 +175,7 @@ def _evaluate(request, progress=lambda stats: None):
                     if len(output) == offset+query['limit']:
                         break
                 progress(stats)
-                if mode == 'browse' and len(raw) < size:
+                if mode == 'browse' and len(raw) < size and len(output) < offset+query['limit']:
                     exhausted = True
                     break
             if mode == 'sample' and len(output) < query['limit']:
