@@ -74,6 +74,42 @@ def test_optional_initial_selection_is_recommended_not_exact_and_explicit(servic
     assert service.start_iteration()['iteration_id']==1
 
 
+def test_seed_only_iteration_resume_budget_export_and_new_root_descendants(service):
+    iteration=start(service)
+    old=service.repo.known_smiles()
+    before=service.repo.budget_status()
+    event=introduce(service)
+    assert event==introduce(service)
+    assert service.repo.known_smiles()>old
+    state=service.inspect_run_state()
+    assert state['introduced_seeds']==1 and state['initial_seeds']==2
+    assert state['pending_seed_introductions'][0]['mol_id']==event['mol_id']
+    assert service.repo.budget_status()['remaining']==before['remaining']==3
+    with pytest.raises(StateError): finish(service,iteration)
+    # A new service process discovers the same pending molecule; it does not reinsert it.
+    resumed=AgentService(service.db_path)
+    assert resumed.inspect_run_state()['pending_seed_introductions']==state['pending_seed_introductions']
+    docking=resumed.dock_pending(iteration,fake=True)
+    assert docking['progress']['seed_outcomes']['successful']==1
+    assert resumed.repo.generated_success_count()==0
+    assert resumed.seed_status()['introduced_seed_backend_invocations']==1
+    diag=resumed.repo.search_diagnostics()
+    assert diag['recent_outcomes']['successful_scored']==0
+    finish(resumed,iteration)
+    second=resumed.start_iteration()['iteration_id']
+    child=candidate(resumed.repo,second,'CCCC',parent=event['mol_id'])
+    resumed.dock_pending(second,fake=True)
+    assert resumed.repo.generated_success_count()==1
+    rows={r['identity']['mol_id']:r for r in transformation_records(resumed.db_path,'test')['molecules']}
+    assert rows[event['mol_id']]['origin']=='introduced_seed'
+    assert rows[event['mol_id']]['iteration']==1
+    assert rows[event['mol_id']]['seed_introduction']['event_key']=='new-root'
+    source=json.loads(rows[event['mol_id']]['seed_introduction']['source_json'])
+    assert source['metrics']['membership_row_id']==30 and source['metrics']['seed_radius']==3
+    assert rows[child]['primary_root']['identity']['mol_id']==event['mol_id']
+    assert rows[child]['root_origin']['initial_vs_later_seed']=='introduced'
+    assert rows[child]['lineage_depth']==1 and rows[child]['cumulative_transformation_steps']==1
+    assert resumed.repo.search_diagnostics()['primary_root_lineages']['groups'][0]['root_id']==event['mol_id']
 
 
 def test_safe_point_idempotency_conflicts_duplicates_and_lifetime_limit(service):
@@ -216,6 +252,18 @@ def test_different_concurrent_seed_events_cannot_exceed_allowance(service):
     assert service.seed_status()['lifetime_seeds']==3
 
 
+def test_introduced_incumbent_updates_diagnostic_without_rewriting_baseline(service):
+    start(service)
+    with connect(service.db_path,readonly=True) as conn:
+        baseline=conn.execute('SELECT best_score_before FROM agent_iterations WHERE iteration_id=1').fetchone()[0]
+    event=introduce(service)
+    service.repo.set_docking_result(event['mol_id'],{'docking_score':-100})
+    diag=service.repo.search_diagnostics()
+    assert diag['recent_outcomes']['successful_scored']==0
+    assert diag['best_seed']['mol_id']==event['mol_id']
+    assert diag['iteration_grouped_no_improvement']['last_incumbent_improving_iteration']==1
+    assert diag['window_start_frozen_incumbent']==baseline
+    assert diag['iteration_grouped_no_improvement']['successful_evaluations_in_strictly_later_iterations']==0
 
 
 def test_recover_attempt_after_result_persisted_before_runner_exit(service):

@@ -11,7 +11,7 @@ from .errors import ConfigurationError
 from .util import utcnow
 
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 
 def _json_field(text, kind):
@@ -59,6 +59,12 @@ def transformation_records(db, run_id):
         seeds = {r['mol_id']: dict(r) for r in conn.execute('''SELECT mol_id,selection_rank,
             provenance,source_fragment_id,fragment_set,source_fragment_smiles,created_at
             FROM agent_seed_selection ORDER BY selection_rank''')}
+        introductions = ({r['mol_id']: dict(r) for r in conn.execute('SELECT * FROM agent_seed_introductions')}
+                         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='agent_seed_introductions' AND type='table'").fetchone() else {})
+        initial_selection = (conn.execute('SELECT finalized_at,initial_count FROM run_seed_state WHERE id=1').fetchone()
+                             if conn.execute("SELECT 1 FROM sqlite_master WHERE name='run_seed_state' AND type='table'").fetchone() else None)
+        seed_attempts = ([dict(r) for r in conn.execute('SELECT * FROM agent_seed_evaluation_attempts ORDER BY attempt_id')]
+                         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='agent_seed_evaluation_attempts' AND type='table'").fetchone() else [])
 
     by_id, by_child = {}, {}
     for index, row in enumerate(molecules):
@@ -117,6 +123,11 @@ def transformation_records(db, run_id):
         if source_status != 'complete' and action:
             errors.append('source_list_' + source_status)
         record = {'identity': identity(index), 'smi': row['smi'], 'iteration': row['iteration'],
+                  'origin': 'introduced_seed' if row['id'] in introductions else
+                            'initial_seed' if row['iteration'] == 0 and row['id'] in seeds and initial_selection else
+                            'seed' if row['iteration'] == 0 and row['id'] in seeds else
+                            'generated' if row['parent_id'] is not None else 'unknown',
+                  'seed_introduction': introductions.get(row['id']),
                   'parent_id': row['parent_id'], **_score(row),
                   'action_id': action['action_id'] if action else None,
                   'action_status': action_status,
@@ -152,7 +163,7 @@ def transformation_records(db, run_id):
                 break
             parent = parents[current]
             if parent is None:
-                if row['iteration'] == 0 and record['action_status'] == 'unavailable':
+                if (row['iteration'] == 0 or row['id'] in introductions) and record['action_status'] == 'unavailable':
                     ancestry[current] = (current, 0, 0, 'complete')
                     chain.pop()
                     result = ancestry[current]
@@ -179,7 +190,11 @@ def transformation_records(db, run_id):
         root_row = molecules[root] if root is not None else None
         seed = seeds.get(root_row['id']) if root_row else None
         record.update(primary_root=reference(root_row['id']) if root_row else None,
-                      root_origin={'seed_selection': seed, 'initial_vs_later_seed': 'unknown'} if root_row else None,
+                      root_origin={'seed_selection': seed,
+                                   'initial_vs_later_seed': 'introduced' if root_row['id'] in introductions else
+                                        'initial' if initial_selection and seed and root_row['iteration'] == 0
+                                        and seed['selection_rank'] <= initial_selection['initial_count'] else 'unknown',
+                                   'seed_introduction': introductions.get(root_row['id'])} if root_row else None,
                       root_origin_status='complete_recorded_provenance' if seed else 'unavailable',
                       lineage_status=status, lineage_depth=depth,
                       cumulative_transformation_steps=steps,
@@ -189,6 +204,8 @@ def transformation_records(db, run_id):
             'run_id': run_id, 'run_id_source': 'operator_supplied',
             'snapshot_observed_at': observed_at, 'database_schema_version': schema_version,
             'run_metadata': metadata,
+            'initial_seed_selection': dict(initial_selection) if initial_selection else None,
+            'seed_evaluation_attempts': seed_attempts,
             'score_semantics': 'recorded at export snapshot, not necessarily at action start',
             'molecule_count': len(records), 'molecules': records}
 

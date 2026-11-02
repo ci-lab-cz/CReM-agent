@@ -23,7 +23,7 @@ stopped and incomplete runs can be exported. All persisted molecule rows partici
 including seeds, failed/pending/not-docked molecules and invalid-score records.
 Unsubmitted candidate tokens are not persisted molecule endpoints and are not included.
 
-The top-level `format` is `crem-agent-transformations`, with `format_version: 1`,
+The top-level `format` is `crem-agent-transformations`, with `format_version: 2`,
 `database_schema_version`, `snapshot_observed_at`, selected `run_metadata`, and
 `molecule_count`. `run_id` is explicitly operator-supplied because it is not stored as
 a run identifier in this schema. Use the same unique run ID for repeated exports.
@@ -40,7 +40,8 @@ resolved identity when available, score/status and score validity.
 
 | Field | Meaning |
 | --- | --- |
-| `identity`, `smi`, `iteration`, `parent_id` | Recorded identity, CReM SMILES, generation group and molecule parent reference |
+| `identity`, `smi`, `iteration`, `parent_id` | Recorded identity, CReM SMILES, generation/introduction iteration and molecule parent reference |
+| `origin`, `seed_introduction` | Initial/introduced/generated origin (or unknown seed timing) and full persistent introduction event |
 | `docking_score`, `docking_status`, `score_validity` | Snapshot raw score/status; validity is `finite`, `missing`, or `nonfinite` |
 | `invalid_score_value` | Text representation of a nonfinite recorded score; otherwise null |
 | `action_id`, `action_status`, `associated_action_ids` | Unique associated action, resolution status and all matching action IDs |
@@ -73,11 +74,11 @@ ambiguous source row has an unresolved reference. These are separate from primar
 completeness. `sources_complete` concerns identities, not whether scores are present;
 it is false when the path cannot be interpreted to check secondary-source references.
 
-Root origin uses `agent_seed_selection` records rather than molecule names. The schema
-does not explicitly classify seeds as initial versus subsequently introduced, so
-`initial_vs_later_seed` is `unknown`. Do not interpret selection rank, iteration zero or
-creation time as proof of a reseeding event. Future reseeding-specific classification
-requires authoritative provenance that this format must not invent.
+Root origin uses `agent_seed_selection` and optional introduction/finalization records,
+never molecule names. `initial_vs_later_seed` is `introduced` for recorded introductions,
+`initial` when covered by explicit initial finalization, and `unknown` for legacy roots
+without timing provenance. Top-level `initial_seed_selection` and
+`seed_evaluation_attempts` preserve the associated records in the same snapshot.
 
 ## Analysis using only the artifact
 
@@ -88,7 +89,7 @@ from collections import Counter
 
 with gzip.open("transformations.json.gz", "rt") as stream:
     export = json.load(stream)
-generated = [r for r in export["molecules"] if r["iteration"] > 0]
+generated = [r for r in export["molecules"] if r["origin"] == "generated"]
 complete_paths = [r for r in generated if r["path_status"] == "complete"]
 operations = Counter(step["operation"] for r in complete_paths
                      for step in json.loads(r["transformation_path_json"]))

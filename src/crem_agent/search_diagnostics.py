@@ -19,6 +19,7 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
         conn.execute('BEGIN')
         direction = conn.execute('SELECT docking_score_direction FROM run_metadata WHERE id=1').fetchone()[0]
         timestamp = utcnow()
+        introduced = {r[0] for r in conn.execute('SELECT mol_id FROM agent_seed_introductions')}
         iterations = {r['iteration_id']: dict(r) for r in conn.execute(
             'SELECT iteration_id,status,best_score_before FROM agent_iterations ORDER BY iteration_id')}
         rows = [dict(r) for r in conn.execute('''SELECT m.id,m.smi,m.iteration,m.parent_id,m.scaffold,
@@ -29,7 +30,7 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
             LEFT JOIN mols p ON p.id=COALESCE(a.primary_parent_mol_id,m.parent_id) ORDER BY m.iteration,m.id''')]
     by_id = {r['id']: r for r in rows}
     scored = lambda r: r['docking_status'] == 'SUCCESS' and finite_score(r['docking_score'])
-    generated = [r for r in rows if r['iteration'] > 0]
+    generated = [r for r in rows if r['iteration'] > 0 and r['id'] not in introduced]
     successful = [r for r in rows if scored(r)]
     scores = {r['id']: r['docking_score'] for r in successful}
     groups = defaultdict(list)
@@ -55,14 +56,14 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
         row = min(items, key=lambda r: ((-1 if direction == 'maximize' else 1) * r['docking_score'], r['smi'], r['id']))
         return {'mol_id': row['id'], 'raw_docking_score': row['docking_score']}
 
-    best_seed = best_record(r for r in rows if r['iteration'] == 0)
+    best_seed = best_record(r for r in rows if r['iteration'] == 0 or r['id'] in introduced)
     best_generated = best_record(generated)
     overall = best_record(rows)
     evidence = {}
     improving_iterations = set()
     missing_baselines = set()
     invalid_success = sum(r['docking_status'] == 'SUCCESS' and not finite_score(r['docking_score']) for r in rows)
-    for row in generated:
+    for row in [*generated, *(r for r in rows if r['id'] in introduced)]:
         baseline = iterations.get(row['iteration'], {}).get('best_score_before')
         item = endpoint_evidence(row, scores, baseline, direction)
         evidence[row['id']] = item
@@ -73,7 +74,7 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
                 improving_iterations.add(row['iteration'])
     last_improving = max(improving_iterations) if improving_iterations else None
     tail = [r for r in generated if scored(r) and (last_improving is None or r['iteration'] > last_improving)]
-    missing_tail = {r['iteration'] for r in tail} & missing_baselines
+    missing_tail = {i for i in missing_baselines if last_improving is None or i > last_improving}
     plateau_available = not missing_tail and (last_improving is not None or best_seed is not None or not tail)
     if invalid_success:
         plateau_available = False
@@ -104,7 +105,7 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
             if row is None:
                 result = (None, 'missing_parent')
                 break
-            if row['iteration'] == 0 and row['parent_id'] is None:
+            if (row['iteration'] == 0 or row['id'] in introduced) and row['parent_id'] is None:
                 result = (current, None)
                 break
             if row['parent_id'] is None:
@@ -191,7 +192,7 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
                    'first_iteration': first, 'last_iteration': max(included) if included else None,
                    'iteration_groups': len(included)},
         'definitions': {'ordering': 'generation iteration groups; no docking-arrival chronology',
-            'evaluations': 'generated SUCCESS with finite score; seeds excluded',
+            'evaluations': 'generated SUCCESS with finite score; seeds excluded; introduced seeds can improve the incumbent',
             'scaffolds': 'successful scored generated molecules only; new means absent from earlier generation groups, not chemical novelty',
             'lineage': 'primary-parent ancestry; historical best through current snapshot, recent counts in window',
             'direction': 'same primary parent, ordered operations, first site/radius and recorded source IDs; one endpoint per action'},
