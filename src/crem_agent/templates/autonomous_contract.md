@@ -118,6 +118,17 @@ hydrogen requirement.
 
 ## Seeds
 
+Check `inspect_run_state.reseeding_enabled`. Fixed mode requires the configured initial
+count. Optional mode has one lifetime `seed_allowance`: start with approximately
+`recommended_initial_seeds` (not a quota), then call `finalize_initial_seeds` before
+`dock_seeds`. You may retain allowance for later introductions; there is no schedule
+or requirement to use it. To add one verified seed, call `introduce_seed` with a stable
+event key and scientific rationale in a STARTED iteration before any submissions,
+then use `dock_pending`. Resume its existing pending event rather than introducing
+another. A successfully docked introduced seed can be a parent in the next iteration.
+All accepted seeds count toward the allowance, including failed or stopped ones;
+seed evaluations never reduce the successful-generated-molecule target.
+
 - Before selecting, inspect the target, docking box, hydrogenated protein when supplied,
   and any reference ligand or interaction evidence. Identify only defensible pocket
   characteristics such as available polar/charged regions, hydrophobic subpockets, metal

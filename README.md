@@ -23,6 +23,7 @@ See [CHANGELOG.md](CHANGELOG.md) for important changes and compatibility notes.
 | [Tool interface](docs/tool-interface.md) | Calling convention, the typed allowlist, seed selection, interaction analysis |
 | [Semantics](docs/semantics.md) | Candidate tokens, docking states, budget, scores, iteration statistics, termination, migrations and restart |
 | [Transformation export](docs/transformation-export.md) | One read-only JSON artifact with complete paths, source scores and primary-root lineage provenance |
+| [Optional seeding](docs/reseeding.md) | Lifetime seed allowance, initial finalization, later root introductions and generated-output accounting |
 | [Reference audit](docs/reference_audit.md) | What was inspected in CReM-opt/EasyDock/CReM, and the discrepancies followed deliberately |
 
 ## Pinned scientific stack

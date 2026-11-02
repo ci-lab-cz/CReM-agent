@@ -14,7 +14,8 @@ do not print the whole manifest.
 
 Call `inspect_run_state` and `get_current_handoff`. If a handoff exists, verify its
 reported hash and recover strategy from it. Otherwise use authoritative run records.
-If no iteration exists, complete remaining seed selection and `dock_seeds`; preserve
+If no iteration exists, complete seed selection (including `finalize_initial_seeds` in
+optional mode) and `dock_seeds`; preserve
 existing seeds. Continue an existing open iteration rather than creating another.
 Recover its READY tokens with `list_ready_candidates`; submit selected existing tokens
 without regenerating them or searching transcripts for identifiers. Resume pending
