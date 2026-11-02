@@ -175,3 +175,82 @@ already-complete retry returns iteration-wide feedback (`scope: iteration`), sin
 no new batch was attempted. Counts cover the full scope; per-molecule details are
 limited to 20 records in molecule-ID order, with `candidates_truncated` indicating
 additional records. Detailed molecule results remain available through existing tools.
+
+### Live search diagnostics
+
+Call `get_search_diagnostics` with `{"window_evaluations":30,"limit":5}` when progress
+is unclear. It is an ordinary read-only scientific tool, available during docking and
+on stopped runs. One read-only transaction captures molecule outcomes, actions, frozen
+iteration baselines and iteration statuses; no diagnostic counters are persisted.
+Booleans are rejected as integers. Window size is 1–200; detail limit is 1–10.
+
+The window includes whole generation iterations, newest first, until it contains the
+requested number of generated `SUCCESS` records with finite scores. Trailing failure,
+pending and empty iterations are included. Whole-iteration overshoot and insufficient
+history are explicit. `FAILED`, `PENDING`, and `NOT_DOCKED` remain distinct, and invalid
+successful scores are reported rather than assigned zero. Seeds establish reference
+scores and never count as generated evaluations. Open, failed and aborted iterations'
+persisted results participate immediately. `snapshot_partial` identifies an unfinished
+latest iteration or pending molecules.
+
+All gains use optimization score differences, preserving raw backend scores in output.
+The common numerical tie tolerance is **1e-6 score units**: larger positive gains improve,
+larger negative gains worsen; gains within the tolerance are unchanged. This tolerance
+has no biological interpretation. Parent and best-source comparisons use successful,
+finite-scored references. A multi-step action contributes exactly one endpoint outcome.
+
+Historical comparisons use the unchanged `agent_iterations.best_score_before`, never a
+reconstruction from current lower-iteration rows. The iteration-grouped no-improvement
+statistic finds the highest generation iteration with a scored outcome beating its frozen
+baseline, excludes that entire iteration, and counts current scored outcomes in later
+iterations. Relevant missing baselines make this statistic unavailable; baseline coverage
+is reported. With no identified improving iteration, the seed baseline is named when
+available. `no_current_generated_score_beats_best_seed` describes the present snapshot.
+**None of these counts establishes docking-result arrival order or a chronological lower
+bound.** Later results from earlier iterations can change the current incumbent; boundary
+gain is not necessarily gain produced by the selected window.
+
+Scaffold statistics cover scored generated evaluations only. The authoritative scaffold
+is RDKit's Bemis–Murcko scaffold after removal of explicit H vertices, serialized as
+canonical isomeric SMILES; it is not a generic scaffold or separately neutralized here.
+Empty scaffold strings count as ringless evaluations, not one shared scaffold. “New”
+means absent from scored generated records in earlier generation-iteration groups,
+excluding seeds; this does not establish chronological discovery or chemical novelty.
+
+Lineage summaries follow only recorded primary parents to seed roots. Memoized traversal
+reports missing, conflicting and cyclic ancestry instead of guessing. Recent counts and
+shares use the selected window; the best generated descendant and its seed-relative gain
+use the whole current snapshot. Linking is assigned to its primary root, not both roots.
+Shares use all recent successful generated evaluations, including those whose ancestry
+cannot be resolved, so reported root shares need not sum to one.
+
+Direction groups use the same primary parent, ordered operation sequence, sorted first
+step attachment IDs (including the second site), first radius, and sorted recorded source
+IDs. Exact fragment IDs are excluded. Counts are per endpoint, with separate failures and
+mean/best comparable parent gain; at most three action IDs provide examples. Groups with
+one candidate are labelled `repeated: false`. Roots and directions sort by recent scored
+count descending, then a stable ID/group key—not by an inferred exhaustion ranking.
+
+Example evidence (abbreviated):
+
+```json
+{
+  "window": {"requested_evaluations":30,"actual_evaluations":32,"overshoot":2},
+  "recent_parent_comparisons": {"improved":18,"unchanged":2,"worsened":12,"uncomparable":0},
+  "recent_beating_frozen_incumbent":0,
+  "iteration_grouped_no_improvement": {
+    "available":true,
+    "last_incumbent_improving_iteration":3,
+    "successful_evaluations_in_strictly_later_iterations":32
+  }
+}
+```
+
+This is evidence about the search, not a local-minimum diagnosis or a required action.
+The response is limited to 8 KiB of compact JSON (ASCII-escaped transport representation).
+Aggregates and definitions take priority over detail groups; whole trailing groups are
+omitted with explicit total/returned/omitted counts. Identifiers and evidence are never
+silently shortened. The full diagnostic is requested on demand, not injected into every
+prompt. Batch feedback keeps its existing attempted-ID scope and adds an `invocation`
+section distinguishing selected IDs, newly completed successes/failures, and pending
+rows. An empty retry has zero new completions and explicitly iteration-wide progress.

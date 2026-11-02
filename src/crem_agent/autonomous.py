@@ -105,6 +105,11 @@ def validate_subscription_status(agent: str, returncode: int, output: str) -> No
 
 
 _TOOL_NOTES = {
+    "get_search_diagnostics": (
+        "live read-only progress, scaffold and primary-lineage evidence from persisted outcomes, including open/failed iterations; "
+        "iteration-grouped windows are not docking-arrival chronology; window_evaluations 1-200 (default 30), limit 1-10 (default 5); "
+        "bounded details, no automatic actions or local-minimum diagnosis"
+    ),
     "inspect_run_state": (
         "reports authoritative seeds, required_seeds, and missing_seeds; use missing_seeds to size the initial "
         "select_crem_seeds request without a probing mutation"

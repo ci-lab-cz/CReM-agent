@@ -226,6 +226,8 @@ when evidence is weak instead of repeatedly optimizing one apparent interaction 
 scaffold. A representative subset usually answers the current hypotheses, so do not
 inspect every pose.
 
+Use search diagnostics when progress is unclear. Treat plateaus, scaffold discovery and lineage concentration as evidence for your next decision, not proof of a local minimum or a requirement to change strategy.
+
 Use `get_budget_status` as the sole authority for the generated-molecule budget; seed
 dockings do not count toward `max_successful_dockings`, so never subtract seeds or total
 docked rows manually. The per-iteration allowance is a maximum. Use a smaller batch when

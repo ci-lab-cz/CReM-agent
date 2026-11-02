@@ -687,6 +687,10 @@ class RunRepository:
             "total_candidates": total, "candidates": candidates, "candidates_truncated": total > len(candidates),
         }
 
+    def search_diagnostics(self, window_evaluations: int = 30, limit: int = 5) -> dict:
+        from .search_diagnostics import search_diagnostics
+        return search_diagnostics(self.path, window_evaluations, limit)
+
     def set_docking_result(self, mol_id: str, result: dict | None, error: str | None = None, transient: bool = False) -> None:
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
