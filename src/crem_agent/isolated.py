@@ -926,6 +926,21 @@ def _validate_manifest_relative_input(value) -> Path:
     return path
 
 
+class _SeedQueryLogHandler(logging.Handler):
+    """Keep seed telemetry in trusted run storage without enabling unrelated logs."""
+
+    def __init__(self, path: Path, provider: str, session_state: Path):
+        super().__init__(logging.INFO)
+        self.path, self.provider, self.session_state = path, provider, session_state
+
+    def emit(self, record):
+        try:
+            _append_progress_line(self.path, redact_secret_text(record.getMessage()),
+                                  self.provider, self.session_state)
+        except OSError:
+            self.handleError(record)
+
+
 def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: str,
                snapshot: Path, aliases: dict[str, str], launcher_pid: int,
                progress_path: Path, provider: str, session_state: Path,
@@ -974,7 +989,20 @@ def _serve_job(socket_path: Path, runs_root: Path, exports_root: Path, run_id: s
 
     signal.signal(signal.SIGTERM, stop_service)
     signal.signal(signal.SIGINT, stop_service)
-    server.serve_forever()
+    query_logger = logging.getLogger('crem_agent.seed_queries')
+    previous_level, previous_propagate = query_logger.level, query_logger.propagate
+    handler = _SeedQueryLogHandler(store.db_path(run_id).parent / 'logs' / 'seed-queries.log',
+                                   provider, session_state)
+    query_logger.addHandler(handler)
+    query_logger.setLevel(logging.INFO)
+    query_logger.propagate = False
+    try:
+        server.serve_forever()
+    finally:
+        query_logger.removeHandler(handler)
+        query_logger.setLevel(previous_level)
+        query_logger.propagate = previous_propagate
+        handler.close()
 
 
 def _set_parent_death_signal(signum: int) -> None:

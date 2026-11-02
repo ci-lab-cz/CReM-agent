@@ -115,8 +115,10 @@ including revisits across sampling windows), joined/filter-passing rows processe
 approximate SQLite VM steps, elapsed time and worker peak RSS (KiB on Linux).
 These are not physical I/O counts or a claim to count every internal SQLite row
 visit. On parent-enforced termination, progress counts are the last reported values
-and can lag work in flight. Successful browse metrics are recorded in trusted service
-logs; its public response remains a list. Sampling/lookup also return their metrics.
+and can lag work in flight. In isolated runs, successful query metrics and sampling
+provenance append to persistent `<run>/logs/seed-queries.log` (mode 0600), with the
+provider/session tags used by other progress logs. This does not depend on the root
+logger's level. The browse response remains a list; sampling/lookup also return metrics.
 Internal `database_exhausted` is true only after the ordered source is confirmed
 fully processed; stopping early to fill a page does not establish exhaustion.
 

@@ -1670,6 +1670,36 @@ def test_job_service_factory_receives_launch_cpu_allocation(tmp_path, run_db, mo
     assert observed["bound_run"] == "test-run"
 
 
+def test_job_service_persists_seed_telemetry_with_warning_root_logger(tmp_path,run_db,monkeypatch,caplog):
+    import logging
+    from crem_agent.isolated import _serve_job
+    monkeypatch.setattr('crem_agent.isolated.os.setsid',lambda:None)
+    monkeypatch.setattr('crem_agent.isolated._set_parent_death_signal',lambda _:None)
+    monkeypatch.setattr('crem_agent.isolated.signal.signal',lambda *_:None)
+    monkeypatch.setattr('crem_agent.isolated.RunStore',lambda *_a,**_k:SimpleNamespace(db_path=lambda _:run_db))
+    query_logger=logging.getLogger('crem_agent.seed_queries')
+    before=(query_logger.level,query_logger.propagate,list(query_logger.handlers))
+    class Server:
+        def __init__(self,*args,**kwargs): pass
+        def serve_forever(self):
+            assert logging.getLogger().getEffectiveLevel()==logging.WARNING
+            assert query_logger.isEnabledFor(logging.INFO)
+            query_logger.info(json.dumps({'event':'seed_fragment_query','metrics':{'rows_examined':256}}))
+    monkeypatch.setattr('crem_agent.isolated.AgentRPCServer',Server)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            _serve_job(tmp_path/'agent.sock',tmp_path,tmp_path,'test-run',tmp_path/'snapshot',{},
+                os.getppid(),tmp_path/'progress.log','claude',tmp_path/'orchestrator.json','m'*32,8)
+            assert (query_logger.level,query_logger.propagate,list(query_logger.handlers))==before
+    path=run_db.parent/'logs'/'seed-queries.log'
+    lines=path.read_text().splitlines()
+    assert len(lines)==2  # Restart appends once; handlers never accumulate.
+    assert json.loads(lines[0].split(' provider=')[0])['metrics']['rows_examined']==256
+    assert 'provider=claude session=n/a' in lines[0]
+    assert path.stat().st_mode & 0o777==0o600
+    assert path.parent.stat().st_mode & 0o777==0o700
+
+
 @pytest.mark.parametrize("agent,credential", [
     ("claude", ".claude/.credentials.json"), ("codex", ".codex/auth.json"),
 ])
