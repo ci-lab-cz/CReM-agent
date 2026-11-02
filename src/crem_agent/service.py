@@ -2630,7 +2630,9 @@ class AgentService:
             allocation = allocate_docking_cpus(self.ncpu, 0, self.metadata["docking_backend"])
             return {"allocation": allocation.__dict__, "successful": 0, "failed": 0,
                     "pending_transient": 0, "already_complete": True,
-                    "progress": self.repo.docking_progress(0)}
+                    "progress": self.repo.docking_progress(0),
+                    "invocation": {"selected": 0, "newly_completed_successful": 0,
+                                   "newly_completed_failed": 0, "still_pending": 0}}
         if not fake:
             self._verify_docking_protocol()
         adapter = FakeDockingAdapter(failures=failures) if fake else self._real_docking_adapter()

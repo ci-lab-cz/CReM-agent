@@ -167,7 +167,8 @@ Counts of improved, unchanged and worsened candidates compare against the primar
 parent; failed, pending, not-docked and uncomparable counts are separate. The
 `beat_iteration_best` count is an additional, overlapping diagnostic. A large gain
 over a weak parent can therefore coexist with no improvement over the incumbent.
-Exact ties are unchanged. Seeds have no parent-relative gain.
+Gains within the shared 1e-6 numerical tie tolerance are unchanged. Seeds have no
+parent-relative gain.
 
 Normal responses cover IDs attempted by that docking call (`scope: batch`). An
 already-complete retry returns iteration-wide feedback (`scope: iteration`), since

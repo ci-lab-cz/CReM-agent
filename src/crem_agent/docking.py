@@ -370,6 +370,8 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
                     "allocation": allocation.__dict__, "successful": 0, "failed": 0,
                     "pending_transient": 0, "already_complete": True,
                     "progress": repo.docking_progress(iteration),
+                    "invocation": {"selected": 0, "newly_completed_successful": 0,
+                                   "newly_completed_failed": 0, "still_pending": 0},
                 }
             allocation = allocate_docking_cpus(ncpu, len(mol_ids), backend)
             conn.execute(
@@ -399,5 +401,10 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
                     (allocation.ncpu_per_complex, allocation.dock_in_parallel, iteration),
                 )
                 repo._reconcile_iteration_docking_counts(conn, iteration)
+    progress = repo.docking_progress(iteration, mol_ids)
     return {"allocation": allocation.__dict__, "successful": successes, "failed": failures,
-            "pending_transient": transient, "progress": repo.docking_progress(iteration, mol_ids)}
+            "pending_transient": transient, "progress": progress,
+            "invocation": {"selected": len(mol_ids),
+                           "newly_completed_successful": progress["successful_scored_evaluations"],
+                           "newly_completed_failed": progress["counts"]["failed"],
+                           "still_pending": progress["counts"]["pending"]}}

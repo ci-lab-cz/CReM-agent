@@ -629,75 +629,60 @@ class RunRepository:
 
     def docking_progress(self, iteration: int, mol_ids: list[str] | None = None) -> dict:
         """Derive bounded batch feedback from one consistent authoritative read."""
+        from .progress import SCORE_TOLERANCE, endpoint_evidence, finite_score, gain_class
         with connect(self.path, readonly=True) as conn:
             conn.execute("BEGIN")
             direction = conn.execute("SELECT docking_score_direction FROM run_metadata WHERE id=1").fetchone()[0]
             before = conn.execute("SELECT best_score_before FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
             rows = conn.execute(
-                """SELECT m.id,m.docking_status,m.docking_score,p.docking_score AS parent_score,
-                          a.transformation_path_json,a.primary_parent_mol_id
+                """SELECT m.id,m.docking_status,m.docking_score,
+                          CASE WHEN p.docking_status='SUCCESS' THEN p.docking_score END AS parent_score,
+                          a.transformation_path_json,a.primary_parent_mol_id,a.source_mol_ids_json
                    FROM mols m LEFT JOIN agent_actions a ON a.final_mol_id=m.id
-                   LEFT JOIN mols p ON p.id=m.parent_id WHERE m.iteration=? ORDER BY m.id""",
+                   LEFT JOIN mols p ON p.id=COALESCE(a.primary_parent_mol_id,m.parent_id) WHERE m.iteration=? ORDER BY m.id""",
                 (iteration,),
             ).fetchall()
             successful = conn.execute(
-                "SELECT id,docking_score,parent_id FROM mols WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL"
+                "SELECT id,docking_score,parent_id,iteration FROM mols WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL"
             ).fetchall()
+        successful = [row for row in successful if finite_score(row[1])]
         scores = {row[0]: row[1] for row in successful}
         best = max if direction == "maximize" else min
-        generated = [row[1] for row in successful if row[2] is not None]
-        seeds = [row[1] for row in successful if row[2] is None]
-        baseline = before[0] if before is not None else None
+        generated = [row[1] for row in successful if row[3] > 0]
+        seeds = [row[1] for row in successful if row[3] == 0]
+        baseline = before[0] if before is not None and finite_score(before[0]) else None
         selected = None if mol_ids is None else set(mol_ids)
         counts = dict(improved=0, unchanged=0, worsened=0, failed=0, pending=0,
                       not_docked=0, uncomparable=0, beat_iteration_best=0)
         candidates = []
 
-        def gain(score, reference):
-            return None if score is None or reference is None else (
-                optimization_score(score, direction) - optimization_score(reference, direction)
-            )
-
-        total = 0
+        total = invalid_success = completed_successful = 0
         for row in rows:
             if selected is not None and row["id"] not in selected:
                 continue
             total += 1
-            score = row["docking_score"] if row["docking_status"] == "SUCCESS" else None
-            parent_gain = gain(score, row["parent_score"])
-            incumbent_gain = gain(score, baseline)
-            link_sources = None
-            if row["transformation_path_json"] is not None:
-                path = json.loads(row["transformation_path_json"])
-                linked = [step for step in path if step["operation"] == "link"]
-                if linked:
-                    source_ids = {row["primary_parent_mol_id"]}
-                    source_ids.update(step.get("second_source_id") for step in linked)
-                    if None not in source_ids and all(source in scores for source in source_ids):
-                        link_sources = best(scores[source] for source in source_ids)
+            evidence = endpoint_evidence(dict(row), scores, baseline, direction)
+            parent_gain = evidence['gain_over_parent']
             if row["docking_status"] == "SUCCESS":
-                category = ("uncomparable" if parent_gain is None else
-                            "improved" if parent_gain > 0 else "worsened" if parent_gain < 0 else "unchanged")
+                invalid_success += int(not finite_score(row["docking_score"]))
+                completed_successful += int(finite_score(row["docking_score"]))
+                category = gain_class(parent_gain)
                 counts[category] += 1
-                counts["beat_iteration_best"] += int(incumbent_gain is not None and incumbent_gain > 0)
+                counts["beat_iteration_best"] += int(evidence['beat_best_before_iteration'] is True)
             else:
                 category = {"FAILED": "failed", "PENDING": "pending", "NOT_DOCKED": "not_docked"}[row["docking_status"]]
                 counts[category] += 1
             if len(candidates) < 20:
-                candidates.append({
-                    "mol_id": row["id"], "status": row["docking_status"], "raw_docking_score": score,
-                    "gain_over_parent": parent_gain,
-                    "beat_best_before_iteration": None if incumbent_gain is None else incumbent_gain > 0,
-                    "gain_over_best_before_iteration": incumbent_gain,
-                    "best_link_source_raw_score": link_sources,
-                    "gain_over_better_link_source": gain(score, link_sources),
-                })
+                candidates.append(evidence)
         return {
             "scope": "iteration" if selected is None else "batch", "iteration": iteration,
-            "score_direction": direction, "positive_gain_means": "improvement",
+            "score_direction": direction, "positive_gain_means": "improvement", "tie_tolerance": SCORE_TOLERANCE,
+            "population": "seeds" if iteration == 0 else "generated",
             "iteration_best_raw_score_before": baseline,
             "best_generated_raw_docking_score": best(generated) if generated else None,
             "best_seed_raw_docking_score": best(seeds) if seeds else None,
+            "best_overall_raw_docking_score": best([*generated, *seeds]) if generated or seeds else None,
+            "successful_scored_evaluations": completed_successful, "invalid_success_records": invalid_success,
             "counts": counts, "counts_relative_to": "primary_parent",
             "total_candidates": total, "candidates": candidates, "candidates_truncated": total > len(candidates),
         }
