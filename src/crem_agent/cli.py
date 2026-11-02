@@ -240,6 +240,10 @@ def build_parser() -> argparse.ArgumentParser:
                           type=int, default=0)
     isolated.add_argument("--rollover-provider-requests", type=int, default=0)
     isolated.add_argument("--claude-tools", default="Bash,Read,Write")
+    export = sub.add_parser("export-transformations", help="read-only transformation and lineage export")
+    export.add_argument("--db", type=Path, required=True)
+    export.add_argument("--run-id", required=True, help="explicit run identifier for stable export keys")
+    export.add_argument("--output", type=Path, required=True, help="new JSON or JSON.gz file; never overwritten")
     call = sub.add_parser("call")
     target = call.add_mutually_exclusive_group(required=True)
     target.add_argument("--run", help="production run ID resolved by the isolated service")
@@ -334,6 +338,14 @@ def main(argv: list[str] | None = None) -> int:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
             result = _initialize(config, config.seed_poses or config.input_seed_smiles)
+        elif args.command == "export-transformations":
+            from .transformation_export import export_transformations
+            try:
+                result = export_transformations(args.db, args.output, args.run_id)
+            except sqlite3.Error as exc:
+                raise translate_database_error(exc) from exc
+            except OSError as exc:
+                raise translate_filesystem_error(exc) from exc
         elif args.command == "run":
             if args.db is not None and not args.local_dev:
                 raise CLIError(
