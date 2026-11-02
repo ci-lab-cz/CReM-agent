@@ -19,6 +19,7 @@ from typing import Callable, Iterable, Protocol
 from rdkit import Chem
 
 from .errors import AgentToolError, ConfigurationError, DockingBackendError, StateError
+from .util import utcnow
 from .repository import RunRepository
 from .schema import connect
 
@@ -348,6 +349,9 @@ class EasyDockAdapter:
 
 def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, adapter: DockingAdapter) -> dict:
     repo.require_active_run()
+    from .seed_policy import reconcile_seed_attempts
+    with connect(repo.path) as conn:
+        reconcile_seed_attempts(conn)
     if iteration == 0:
         mol_ids = [row["id"] for row in repo.pending(iteration)]
     else:
@@ -381,6 +385,14 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
             )
     allocation = allocate_docking_cpus(ncpu, len(mol_ids), backend)
     successes = failures = transient = 0
+    seed_attempts = []
+    with connect(repo.path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for mol_id in mol_ids:
+            if conn.execute("SELECT 1 FROM agent_seed_introductions WHERE mol_id=?",(mol_id,)).fetchone():
+                conn.execute("UPDATE agent_seed_evaluation_attempts SET ended_at=?,outcome='INTERRUPTED' WHERE mol_id=? AND ended_at IS NULL",(utcnow(),mol_id))
+                cursor = conn.execute("INSERT INTO agent_seed_evaluation_attempts(mol_id,started_at) VALUES (?,?)",(mol_id,utcnow()))
+                seed_attempts.append(cursor.lastrowid)
     try:
         for mol_id, result, error, retryable in adapter.dock(repo.path, mol_ids, allocation):
             repo.set_docking_result(mol_id, result, error, retryable)
@@ -391,6 +403,12 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
             else:
                 successes += 1
     finally:
+        if seed_attempts:
+            with connect(repo.path) as conn:
+                for attempt_id in seed_attempts:
+                    conn.execute("""UPDATE agent_seed_evaluation_attempts SET ended_at=?,
+                        outcome=(SELECT docking_status FROM mols WHERE mols.id=agent_seed_evaluation_attempts.mol_id)
+                        WHERE attempt_id=? AND ended_at IS NULL""",(utcnow(),attempt_id))
         if isinstance(adapter, EasyDockAdapter) and adapter.selected_allocation is not None:
             allocation = adapter.selected_allocation
         if iteration != 0:

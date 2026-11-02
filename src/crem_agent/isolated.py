@@ -908,9 +908,12 @@ def _report_service_progress(phase: str, run_id: str, tool: str, params: dict,
         f"best_score={_format_progress_value(status['best_raw_docking_score'])}",
         f"direction={status['score_direction']}",
         f"remaining={status['remaining_budget']}/{status['maximum_budget']}",
-        f"seeds={status['seed_molecules']}/{status['required_seeds']}",
+        f"seeds={status['seed_molecules']}/{status['seed_allowance'] if status.get('reseeding_enabled') else status['required_seeds']}",
         f"docked_seeds={status['successfully_docked_seeds']}/{status['seed_molecules']}",
     ]
+    if status.get('reseeding_enabled'):
+        fields.extend([f"initial_seeds={status['initial_seeds']}",
+                       f"introduced_seeds={status['introduced_seeds']}"])
     _emit_progress(
         " ".join(fields), progress_path=progress_path, provider=provider,
         session_state=session_state,

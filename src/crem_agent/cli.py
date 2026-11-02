@@ -113,7 +113,10 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--agent-provider", choices=("codex", "claude"), default="codex")
     init.add_argument("--agent-model")
     init.add_argument("--seed", type=int)
-    init.add_argument("--n-seeds", type=int, default=10)
+    init_seed_policy = init.add_mutually_exclusive_group()
+    init_seed_policy.add_argument("--n-seeds", type=int, default=10)
+    init_seed_policy.add_argument("--seed-allowance", type=int, help="enable optional reseeding with this lifetime allowance")
+    init.add_argument("--initial-seed-target", type=int, default=5, help="recommended initial count in optional mode")
     init.add_argument("--max-successful-dockings", type=int, default=1000)
     init.add_argument("--max-dock-batch", type=int, default=20)
     init.add_argument("--store-shortlist", type=int, default=50)
@@ -196,7 +199,10 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--model", required=True)
     isolated.add_argument("--effort", choices=("minimal", "low", "medium", "high", "xhigh", "max"))
     isolated.add_argument("--seed", type=int)
-    isolated.add_argument("--n-seeds", type=int, default=10)
+    isolated_seed_policy = isolated.add_mutually_exclusive_group()
+    isolated_seed_policy.add_argument("--n-seeds", type=int, default=10)
+    isolated_seed_policy.add_argument("--seed-allowance", type=int, help="enable optional reseeding with this lifetime allowance")
+    isolated.add_argument("--initial-seed-target", type=int, default=5, help="recommended initial count in optional mode")
     isolated.add_argument("--max-successful-dockings", type=int, default=1000)
     isolated.add_argument("--max-dock-batch", type=int, default=20)
     isolated.add_argument("--store-shortlist", type=int, default=50)
@@ -240,6 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
                           type=int, default=0)
     isolated.add_argument("--rollover-provider-requests", type=int, default=0)
     isolated.add_argument("--claude-tools", default="Bash,Read,Write")
+    migration = sub.add_parser("migrate-run-schema", help="explicit offline schema upgrade; stop the run first")
+    migration.add_argument("--db", type=Path, required=True)
     export = sub.add_parser("export-transformations", help="read-only transformation and lineage export")
     export.add_argument("--db", type=Path, required=True)
     export.add_argument("--run-id", required=True, help="explicit run identifier for stable export keys")
@@ -338,6 +346,19 @@ def main(argv: list[str] | None = None) -> int:
                 kwargs.pop("ncpu")
             config = RunConfig(output_db=output, docking_backend=backend, **kwargs)
             result = _initialize(config, config.seed_poses or config.input_seed_smiles)
+        elif args.command == "migrate-run-schema":
+            from .schema import migrate, schema_version, SCHEMA_VERSION
+            from .util import utcnow
+            try:
+                old_version = schema_version(args.db)
+                if old_version not in (22, SCHEMA_VERSION):
+                    raise CLIError("InvalidArguments", "only schema 22 or current runs can be migrated")
+                migrate(args.db, utcnow())
+                result = {"schema_version": SCHEMA_VERSION, "previous_version": old_version}
+            except sqlite3.Error as exc:
+                raise translate_database_error(exc) from exc
+            except OSError as exc:
+                raise translate_filesystem_error(exc) from exc
         elif args.command == "export-transformations":
             from .transformation_export import export_transformations
             try:
@@ -376,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
             run_kwargs = {
                 name: getattr(args, name)
                 for name in (
-                    "crem_db", "crem_set", "crem_parameters", "docking_score_direction", "docking_config",
+                    "seed_allowance", "initial_seed_target", "crem_db", "crem_set", "crem_parameters", "docking_score_direction", "docking_config",
                     "receptor", "protonation", "seed", "n_seeds", "max_successful_dockings",
                     "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",

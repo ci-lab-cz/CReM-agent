@@ -34,6 +34,7 @@ from .errors import (AgentSessionAuthenticationError, ChemistryError,
 from .provider_usage import summarize_provider_events
 from .repository import RunRepository, optimization_score
 from .schema import SCHEMA_VERSION, connect, migrate, schema_version
+from .seed_policy import reconcile_seed_attempts, seed_status
 from .util import (acquire_initialization_lock, canonical_json,
                    dependency_provenance, dependency_versions,
                    environment_inventory, file_sha256, finalize_sqlite,
@@ -579,9 +580,10 @@ def _validate_initialized_run(db_path: Path, expected_input_seeds: int | None = 
             raise ConfigurationError("initialized run has an invalid docking protocol manifest")
         metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
         seed_count = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
-        if seed_count > metadata["n_seeds"] or (expected_input_seeds is not None and seed_count != expected_input_seeds):
+        if seed_count > (json.loads(metadata["config_json"]).get("seed_allowance") or metadata["n_seeds"]) or (expected_input_seeds is not None and seed_count != expected_input_seeds):
             raise ConfigurationError("initialized run has an inconsistent input seed count")
         checked_tables = (
+            "run_seed_state", "agent_seed_introductions", "agent_seed_evaluation_attempts",
             "agent_hypotheses", "agent_actions", "agent_rejections",
             "agent_candidate_shortlist", "agent_state_snapshots",
             "agent_environment_snapshots", "agent_analyses",
@@ -743,11 +745,14 @@ class AgentService:
                 "session_rollover_every": expected.session_rollover_every,
                 "crem_parameters": expected.crem_parameters,
                 "n_seeds": expected.n_seeds,
+                "seed_allowance": expected.seed_allowance, "initial_seed_target": expected.initial_seed_target,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
             for key, expected_value in comparisons.items():
-                if key == "crem_parameters":
+                if key in {"seed_allowance", "initial_seed_target"}:
+                    actual = stored_config.get(key, None if key == "seed_allowance" else 5)
+                elif key == "crem_parameters":
                     actual = stored_config.get(key, {})
                 elif key.startswith("compatible_query_"):
                     actual = stored_config.get(key)
@@ -1048,6 +1053,7 @@ class AgentService:
             return fallback
 
     def _build_iteration_handoff(self, conn, iteration: int, state: dict, after: int) -> str:
+        from .seed_policy import seed_status
         metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
         direction = "ASC" if metadata["docking_score_direction"] == "minimize" else "DESC"
         best = [dict(row) for row in conn.execute(
@@ -1118,6 +1124,7 @@ class AgentService:
                 state.get("important_evidence", []), "important_evidence"
             ),
             "best_molecules": best,
+            "seed_status": seed_status(conn),
             "active_hypotheses": active_hypotheses,
             "recent_hypothesis_conclusions": concluded,
             "recent_iteration_conclusions": conclusions,
@@ -1145,6 +1152,7 @@ class AgentService:
         and the in-flight intent come from the retiring session, which is the one place
         that knowledge exists.
         """
+        from .seed_policy import seed_status
         metadata = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
         row = conn.execute(
             "SELECT * FROM agent_iterations WHERE iteration_id=?", (iteration,)
@@ -1159,7 +1167,7 @@ class AgentService:
         molecules = [dict(item) for item in conn.execute(
             """SELECT id AS mol_id,smi AS canonical_smiles,docking_status,docking_score,
                       parent_id
-               FROM mols WHERE iteration=? AND parent_id IS NOT NULL ORDER BY id""",
+               FROM mols WHERE iteration=? ORDER BY id""",
             (iteration,),
         )]
         tokens = [dict(item) for item in conn.execute(
@@ -1191,6 +1199,7 @@ class AgentService:
             "in_flight": _bounded_state_section(state.get("in_flight", {}), "in_flight"),
             "hypotheses": hypotheses,
             "iteration_molecules": molecules,
+            "seed_status": seed_status(conn),
             "candidate_tokens": tokens,
             "shortlist": shortlist,
             "diversity_status": self._top_status(conn),
@@ -1944,6 +1953,10 @@ class AgentService:
                 "rollover_id", "completed_iteration", "provider", "model",
                 "retired_session_id", "handoff_sha256", "created_at",
             )} if rollover is not None else None)
+            seed_policy = seed_status(conn)
+            budget = self.repo.budget_status(conn)
+            known_molecules = conn.execute('SELECT COUNT(*) FROM mols').fetchone()[0]
+            top_status = self._top_status(conn)
         return {
             "seeds": seeds,
             "crem_constraints": {
@@ -1952,17 +1965,16 @@ class AgentService:
                 "seed_radius": self.metadata["radius_min"],
                 "fixed_parameters": json.loads(self.metadata["config_json"]).get("crem_parameters", {}),
             },
-            "required_seeds": int(run_state["n_seeds"]),
-            "missing_seeds": max(int(run_state["n_seeds"]) - int(seeds), 0),
-            "successfully_docked_seeds": docked_seeds, "budget": self.repo.budget_status(),
+            **seed_policy,
+            "successfully_docked_seeds": docked_seeds, "budget": budget,
             "agent_provider": self.metadata["agent_provider"],
             "agent_model": self.metadata["agent_model"],
             "latest_iteration": iteration_state,
             "generation_metrics": generation_metrics,
             "latest_state_snapshot": snapshot_summary,
             "current_handoff": handoff_summary,
-            "known_molecules": len(self.repo.known_smiles()), "docking_failures": failures,
-            "top_status": self.top_status(), "stopped": run_state["final_stop_reason"] is not None,
+            "known_molecules": known_molecules, "docking_failures": failures,
+            "top_status": top_status, "stopped": run_state["final_stop_reason"] is not None,
             "run_status": "STOPPED" if run_state["final_stop_reason"] is not None else "ACTIVE",
             "stop_reason": run_state["final_stop_reason"],
             "best_raw_docking_score": best_raw_score,
@@ -1976,6 +1988,7 @@ class AgentService:
     def progress_status(self) -> dict:
         """Return a compact, read-only status for launcher progress reporting."""
         with connect(self.db_path, readonly=True) as conn:
+            conn.execute('BEGIN')
             metadata = conn.execute(
                 """SELECT max_successful_dockings,docking_score_direction,final_stop_reason,n_seeds
                    FROM run_metadata WHERE id=1"""
@@ -2006,9 +2019,10 @@ class AgentService:
                 f"""SELECT {score_aggregate}(docking_score) FROM mols
                     WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL"""
             ).fetchone()[0]
+            seed_policy = seed_status(conn)
         successful = int(molecules[4] or 0)
         maximum = int(metadata["max_successful_dockings"])
-        return {
+        result = {
             "iteration": int(iteration["iteration_id"]) if iteration else None,
             "iteration_status": iteration["status"] if iteration else "SEEDING",
             **generation_metrics,
@@ -2019,7 +2033,7 @@ class AgentService:
             "not_docked_candidates": int(molecules[6] or 0),
             "seed_molecules": int(molecules[0] or 0),
             "required_seeds": int(metadata["n_seeds"]),
-            "missing_seeds": max(int(metadata["n_seeds"]) - int(molecules[0] or 0), 0),
+            "missing_seeds": max(int(metadata["n_seeds"])-int(molecules[0] or 0),0),
             "successfully_docked_seeds": int(molecules[1] or 0),
             "best_raw_docking_score": best,
             "score_direction": metadata["docking_score_direction"],
@@ -2027,6 +2041,10 @@ class AgentService:
             "maximum_budget": maximum,
             "stopped": metadata["final_stop_reason"] is not None,
         }
+
+        if seed_policy['reseeding_enabled']:
+            result.update(seed_policy)
+        return result
 
     @staticmethod
     def _generation_metrics(conn) -> dict[str, int]:
@@ -2138,10 +2156,10 @@ class AgentService:
             raise ConfigurationError("seed_poses input contains no valid seed poses")
         if search_by_id is not None and paired_ids != set(search_by_id):
             raise ConfigurationError("input_seed_smiles IDs must match the SDF molecule IDs exactly")
-        if len(unique) > self.metadata["n_seeds"]:
+        if len(unique) > self.seed_status()["seed_allowance"]:
             raise ConfigurationError("input contains more valid unique seeds than n_seeds")
         current = self._seed_count()
-        if current + len(unique) > self.metadata["n_seeds"]:
+        if current + len(unique) > self.seed_status()["seed_allowance"]:
             raise ConfigurationError("input seeds would exceed the fixed seed count")
         input_sha256 = file_sha256(path)
         return self.repo.insert_seed_batch([
@@ -2161,9 +2179,17 @@ class AgentService:
     def select_crem_seeds(self, selections: list[dict]) -> list[str]:
         self.require_active_run()
         current = self._seed_count()
-        remaining = self.metadata["n_seeds"] - current
-        if len(selections) != remaining:
+        status = self.seed_status()
+        remaining = status["remaining_seed_allowance"]
+        if status["reseeding_enabled"]:
+            if not selections or len(selections) > remaining:
+                raise ConfigurationError(f"select between 1 and {remaining} initial seeds")
+        elif len(selections) != remaining:
             raise ConfigurationError(f"exactly {remaining} autonomous CReM seed selections are required")
+        prepared = self._prepare_crem_seeds(selections)
+        return self.repo.insert_seed_batch(prepared, expected_existing_count=current)
+
+    def _prepare_crem_seeds(self, selections):
         prepared = []
         for selection in selections:
             try:
@@ -2190,7 +2216,8 @@ class AgentService:
                 )
             selected = self._sample_stereoisomer(fragment["capped_smiles"])
             smi, props = validate_final(selected, self._limits())
-            metrics = dict(selection.get("metrics", {}))
+            metrics = {**selection.get("metrics", {}), "membership_row_id": membership_row_id,
+                       "seed_radius": self.metadata["radius_min"]}
             prepared.append({
                 "smiles": smi, "props": props, "provenance": "AGENT_CREM_SELECTION",
                 "rationale": rationale.strip(), "metrics": metrics,
@@ -2198,7 +2225,36 @@ class AgentService:
                 "source_fragment_smiles": fragment["core_smi"],
                 "fragment_set": self.metadata["crem_set"],
             })
-        return self.repo.insert_seed_batch(prepared, expected_existing_count=current)
+        return prepared
+
+    def seed_status(self):
+        from .seed_policy import seed_status
+        with connect(self.db_path, readonly=True) as conn:
+            return seed_status(conn)
+
+    def finalize_initial_seeds(self):
+        from .seed_policy import finalize_initial_seeds
+        return finalize_initial_seeds(self.repo)
+
+    def introduce_seed(self, *, iteration: int, event_key: str, fragment_id: int,
+                       membership_row_id: int, rationale: str):
+        from .seed_policy import existing_introduction, insert_introduction
+        if not isinstance(event_key, str) or not event_key.strip() or len(event_key) > 200:
+            raise ConfigurationError("seed event_key must contain 1-200 characters")
+        if isinstance(iteration, bool) or not isinstance(iteration, int) or iteration < 1:
+            raise ConfigurationError("introduction iteration must be a positive integer")
+        request = canonical_json(dict(iteration=iteration,fragment_id=fragment_id,
+            membership_row_id=membership_row_id,rationale=rationale))
+        with connect(self.db_path, readonly=True) as conn:
+            existing = existing_introduction(conn,event_key,request)
+        if existing:
+            return existing
+        self.require_active_run()
+        if not self.seed_status()["reseeding_enabled"]:
+            raise StateError("optional reseeding is disabled")
+        prepared = self._prepare_crem_seeds([dict(fragment_id=fragment_id,
+            membership_row_id=membership_row_id,rationale=rationale)])
+        return insert_introduction(self.repo,iteration,event_key,request,prepared[0])
 
     def _sample_stereoisomer(self, smiles: str) -> str:
         partial = canonical_smiles(smiles)
@@ -2260,8 +2316,11 @@ class AgentService:
             raise SessionRolloverRequiredError(
                 "a fresh provider session must be registered before starting the next iteration"
             )
-        if self._seed_count() != self.metadata["n_seeds"]:
-            raise StateError(f"all {self.metadata['n_seeds']} seeds must be selected once before optimization iterations")
+        status = self.seed_status()
+        if not status["initial_selection_finalized"]:
+            if not status["reseeding_enabled"]:
+                raise StateError(f"all {self.metadata['n_seeds']} seeds must be selected once before optimization iterations")
+            raise StateError("initial seed selection requires finalize_initial_seeds")
         with connect(self.db_path, readonly=True) as conn:
             pending = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='PENDING'").fetchone()[0]
             successful = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
@@ -2624,8 +2683,8 @@ class AgentService:
 
     def dock_seeds(self, fake: bool = False, failures: set[str] | None = None) -> dict:
         self.require_active_run()
-        if self._seed_count() != self.metadata["n_seeds"]:
-            raise StateError("all seeds must be selected before initial docking")
+        if not self.seed_status()["initial_selection_finalized"]:
+            raise StateError("complete initial selection before docking; optional mode requires finalize_initial_seeds")
         if not self.repo.pending(0):
             allocation = allocate_docking_cpus(self.ncpu, 0, self.metadata["docking_backend"])
             return {"allocation": allocation.__dict__, "successful": 0, "failed": 0,
@@ -3297,6 +3356,7 @@ class AgentService:
                 (iteration,),
             ).fetchone() is not None:
                 raise StateError("cannot finish an iteration while docking rows are PENDING")
+            reconcile_seed_attempts(conn)
             top = self._top_status(conn)
             self.repo._reconcile_iteration_docking_counts(conn, iteration)
             self.repo._reconcile_iteration_rejection_counts(conn, iteration)
@@ -3435,6 +3495,7 @@ class AgentService:
                    WHERE docking_status='PENDING'""",
                 (f"run stopped ({reason}) before this molecule was docked",),
             )
+            reconcile_seed_attempts(conn)
             conn.execute(
                 """UPDATE agent_actions SET docking_outcome='NOT_DOCKED'
                    WHERE docking_outcome IS NULL AND final_mol_id IN
@@ -3474,6 +3535,7 @@ class AgentService:
         top = self.top_status()
         best = self.repo.best_molecules(1, generated_only=True)
         with connect(self.db_path, readonly=True) as conn:
+            conn.execute('BEGIN')
             seed_count = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL").fetchone()[0]
             seed_success = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NULL AND docking_status='SUCCESS'").fetchone()[0]
             submitted = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL").fetchone()[0]
@@ -3495,7 +3557,8 @@ class AgentService:
                 "failed_candidate_dockings": int(failed),
                 "not_docked_candidates": int(not_docked),
             })
-        return {
+            policy = seed_status(conn)
+        result = {
             "seed_molecules": seed_count, "successfully_docked_seeds": seed_success,
             "generated_molecules_submitted": submitted, "generated_docking_failures": failed,
             "generated_molecules_not_docked": not_docked,
@@ -3505,6 +3568,10 @@ class AgentService:
             "best_optimization_score": best[0]["optimization_score"] if best else None,
             "top_status": top, "total_iterations": iterations, "aborted_iterations": aborted,
         }
+
+        if policy['reseeding_enabled']:
+            result.update(policy)
+        return result
 
     def _limits(self):
         from .config import PropertyLimits
