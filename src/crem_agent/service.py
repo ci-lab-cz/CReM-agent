@@ -479,6 +479,9 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
         config.crem_db, config.crem_set, config.radius_min, config.radius_max,
         config.compatible_query_timeout_seconds, config.compatible_query_memory_mb,
         fixed_parameters=config.crem_parameters,
+        seed_query_timeout_seconds=config.seed_query_timeout_seconds,
+        seed_query_memory_mb=config.seed_query_memory_mb,
+        seed_query_max_rows=config.seed_query_max_rows, seed_query_max_offset=config.seed_query_max_offset,
     )
     migrate(config.output_db, utcnow())
     _initialization_stage("after_migration")
@@ -704,6 +707,10 @@ class AgentService:
             stored_config.get("compatible_query_timeout_seconds", 360.0),
             stored_config.get("compatible_query_memory_mb", 8192),
             fixed_parameters=stored_config.get("crem_parameters", {}),
+            seed_query_timeout_seconds=stored_config.get("seed_query_timeout_seconds", 30.0),
+            seed_query_memory_mb=stored_config.get("seed_query_memory_mb", 8192),
+            seed_query_max_rows=stored_config.get("seed_query_max_rows", 20000),
+            seed_query_max_offset=stored_config.get("seed_query_max_offset", 1000),
         )
 
     @property
@@ -743,12 +750,21 @@ class AgentService:
                 "session_rollover_every": expected.session_rollover_every,
                 "crem_parameters": expected.crem_parameters,
                 "n_seeds": expected.n_seeds,
+                "seed_query_timeout_seconds": expected.seed_query_timeout_seconds,
+                "seed_query_memory_mb": expected.seed_query_memory_mb,
+                "seed_query_max_rows": expected.seed_query_max_rows,
+                "seed_query_max_offset": expected.seed_query_max_offset,
             }
             stored_config = json.loads(service.metadata["config_json"])
             mismatches = {}
             for key, expected_value in comparisons.items():
                 if key == "crem_parameters":
                     actual = stored_config.get(key, {})
+                elif key.startswith("seed_query_"):
+                    from .seed_queries import DEFAULT_TIMEOUT, DEFAULT_MEMORY_MB, DEFAULT_MAX_ROWS, DEFAULT_MAX_OFFSET
+                    defaults = dict(seed_query_timeout_seconds=DEFAULT_TIMEOUT, seed_query_memory_mb=DEFAULT_MEMORY_MB,
+                                    seed_query_max_rows=DEFAULT_MAX_ROWS, seed_query_max_offset=DEFAULT_MAX_OFFSET)
+                    actual = stored_config.get(key, defaults[key])
                 elif key.startswith("compatible_query_"):
                     actual = stored_config.get(key)
                 elif key == "session_rollover_every":

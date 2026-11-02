@@ -59,6 +59,10 @@ class RunConfig:
     max_path_steps: int | None = None
     compatible_query_timeout_seconds: float = 360.0
     compatible_query_memory_mb: int = 8192
+    seed_query_timeout_seconds: float = 30.0
+    seed_query_memory_mb: int = 8192
+    seed_query_max_rows: int = 20000
+    seed_query_max_offset: int = 1000
     session_rollover_every: int = 0
     limits: PropertyLimits = field(default_factory=PropertyLimits)
     agent_provider: str = "codex"
@@ -66,6 +70,9 @@ class RunConfig:
     seed_poses: Path | None = None
 
     def validate(self) -> None:
+        from .seed_queries import validate_limits
+        validate_limits(self.seed_query_timeout_seconds, self.seed_query_memory_mb,
+                        self.seed_query_max_rows, self.seed_query_max_offset)
         if self.seed_poses is not None:
             if self.seed_poses.suffix.lower() not in {".sdf", ".mol"} or not self.seed_poses.is_file():
                 raise ConfigurationError("seed_poses must reference an existing SDF/MOL file")

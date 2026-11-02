@@ -128,7 +128,15 @@ def _crem_products(function, *args, **kwargs):
 class CReMDatabase:
     def __init__(self, path: Path | str, fragment_set: str, radius_min: int = 3, radius_max: int = 5,
                  compatible_query_timeout_seconds: float = 360.0,
-                 compatible_query_memory_mb: int = 8192, fixed_parameters: dict | None = None):
+                 compatible_query_memory_mb: int = 8192, fixed_parameters: dict | None = None,
+                 seed_query_timeout_seconds: float = 30.0, seed_query_memory_mb: int = 8192,
+                 seed_query_max_rows: int = 20000, seed_query_max_offset: int = 1000):
+        from .seed_queries import validate_limits
+        validate_limits(seed_query_timeout_seconds, seed_query_memory_mb, seed_query_max_rows, seed_query_max_offset)
+        self.seed_query_timeout_seconds = seed_query_timeout_seconds
+        self.seed_query_memory_mb = seed_query_memory_mb
+        self.seed_query_max_rows = seed_query_max_rows
+        self.seed_query_max_offset = seed_query_max_offset
         self.path = Path(path).resolve()
         self.fragment_set = fragment_set
         self.radius_min = radius_min
@@ -175,63 +183,33 @@ class CReMDatabase:
                 "seed_radius": self.seed_radius,
                 "fixed_parameters": self.fixed_parameters,
                 "operations": list(OPERATIONS),
+                "seed_query_limits": {
+                    "timeout_seconds": self.seed_query_timeout_seconds, "memory_mb": self.seed_query_memory_mb,
+                    "max_rows": self.seed_query_max_rows, "max_offset": self.seed_query_max_offset,
+                },
                 "compatible_query_limits": {
                     "timeout_seconds": self.compatible_query_timeout_seconds,
                     "memory_mb": self.compatible_query_memory_mb,
                 }}
 
-    def seed_fragments(self, *, limit: int = 50, offset: int = 0, min_frequency: int = 1) -> list[dict]:
-        """Return valid H-capped molecules belonging to the selected set.
+    def seed_fragments(self, *, limit: int = 50, offset: int = 0, min_frequency: int = 1,
+                       filters: dict | None = None, smarts: str | None = None) -> list[dict]:
+        """Preserve ordered, canonical-deduplicated pages within explicit work bounds."""
+        from .seed_queries import run_query
+        result = run_query(self, 'browse', dict(limit=limit,offset=offset,min_frequency=min_frequency,
+                                               filters=filters,smarts=smarts))
+        return result['fragments']
 
-        `frags_h.smi` is CReM v2's supported H-replaced/capped representation; raw
-        attachment-point `frags.core_smi` is retained only as provenance.
-        """
-        if not 1 <= limit <= 500:
-            raise ConfigurationError("limit must be between 1 and 500")
-        if offset < 0:
-            raise ConfigurationError("offset must be non-negative")
-        set_col = _quote_identifier(self.fragment_set)
-        with self._connect() as conn:
-            # Seeds use the lowest allowed radius (3 by default). A global
-            # GROUP BY across this multi-billion-row table takes minutes, so page
-            # eligible rowids deterministically and deduplicate capped molecules
-            # in memory.
-            scan = max((offset + limit) * 2, 100)
-            while True:
-                by_radius = []
-                for radius in (self.seed_radius,):
-                    by_radius.append([dict(row) for row in conn.execute(
-                        f"""SELECT r.rowid AS membership_row_id,{radius} AS membership_radius,
-                                   f.core_smi_id AS fragment_id,f.core_smi,h.smi AS capped_smiles,
-                                   r.{set_col} AS frequency,f.mw,f.logp,f.rtb,f.tpsa,f.fcsp3
-                            FROM radius{radius} r JOIN frags f ON f.core_smi_id=r.core_smi_id
-                            JOIN frags_h h ON h.core_smi_h_id=f.core_smi_h_id
-                            WHERE r.{set_col}>=? ORDER BY r.rowid LIMIT ?""",
-                        (min_frequency, scan),
-                    )])
-                output = []
-                seen = set()
-                # Round-robin ordering exposes every radius from the first page and
-                # remains stable when a later page requires a deeper scan.
-                for position in range(max((len(rows) for rows in by_radius), default=0)):
-                    for rows in by_radius:
-                        if position >= len(rows):
-                            continue
-                        row = rows[position]
-                        try:
-                            smi = canonical_smiles(row["capped_smiles"])
-                            props = properties(smi)
-                        except ChemistryError:
-                            continue
-                        if smi in seen:
-                            continue
-                        seen.add(smi)
-                        output.append({**row, "capped_smiles": smi, "properties": props.to_dict()})
-                        if len(output) == offset + limit:
-                            return output[offset:offset + limit]
-                if all(len(rows) < scan for rows in by_radius):
-                    return output[offset:offset + limit]
-                scan *= 2
+    def sample_seed_fragments(self, *, sampling_seed: int = 0, limit: int = 50,
+                              min_frequency: int = 1, filters: dict | None = None,
+                              smarts: str | None = None) -> dict:
+        from .seed_queries import run_query
+        return run_query(self, 'sample', dict(sampling_seed=sampling_seed,limit=limit,
+                                             min_frequency=min_frequency,filters=filters,smarts=smarts))
+
+    def get_seed_fragment(self, fragment_id: int, membership_row_id: int) -> dict:
+        from .seed_queries import run_query
+        return run_query(self, 'lookup', dict(fragment_id=fragment_id,membership_row_id=membership_row_id))
 
     def seed_fragment(self, fragment_id: int, membership_row_id: int) -> dict:
         """Validate one exact membership in the run's seed-radius table by rowid."""

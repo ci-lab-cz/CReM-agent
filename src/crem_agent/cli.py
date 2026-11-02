@@ -123,6 +123,10 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--ncpu", type=int)
     init.add_argument("--compatible-query-timeout-seconds", type=float, default=360.0)
     init.add_argument("--compatible-query-memory-mb", type=int, default=8192)
+    init.add_argument("--seed-query-timeout-seconds", type=float, default=30.0)
+    init.add_argument("--seed-query-memory-mb", type=int, default=8192)
+    init.add_argument("--seed-query-max-rows", type=int, default=20000)
+    init.add_argument("--seed-query-max-offset", type=int, default=1000)
     init_rollover = init.add_mutually_exclusive_group()
     init_rollover.add_argument(
         "--session-rollover-every", type=int, default=0, metavar="N",
@@ -206,6 +210,10 @@ def build_parser() -> argparse.ArgumentParser:
     isolated.add_argument("--ncpu", type=int)
     isolated.add_argument("--compatible-query-timeout-seconds", type=float, default=360.0)
     isolated.add_argument("--compatible-query-memory-mb", type=int, default=8192)
+    isolated.add_argument("--seed-query-timeout-seconds", type=float, default=30.0)
+    isolated.add_argument("--seed-query-memory-mb", type=int, default=8192)
+    isolated.add_argument("--seed-query-max-rows", type=int, default=20000)
+    isolated.add_argument("--seed-query-max-offset", type=int, default=1000)
     isolated_rollover = isolated.add_mutually_exclusive_group()
     isolated_rollover.add_argument(
         "--session-rollover-every", type=int, default=0, metavar="N",
@@ -381,7 +389,8 @@ def main(argv: list[str] | None = None) -> int:
                     "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",
                     "max_ringless_fraction", "compatible_query_timeout_seconds",
-                    "compatible_query_memory_mb", "session_rollover_every", "seed_poses", "input_seed_smiles",
+                    "compatible_query_memory_mb", "seed_query_timeout_seconds", "seed_query_memory_mb",
+                    "seed_query_max_rows", "seed_query_max_offset", "session_rollover_every", "seed_poses", "input_seed_smiles",
                 )
             }
             if args.ncpu is not None:

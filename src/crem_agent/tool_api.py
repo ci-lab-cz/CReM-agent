@@ -12,7 +12,7 @@ from .util import file_sha256, resolve_run_path
 
 
 ALLOWED_TOOLS = frozenset({
-    "inspect_run_state", "resume_run", "inspect_crem_db", "query_seed_fragments",
+    "inspect_run_state", "resume_run", "inspect_crem_db", "query_seed_fragments", "sample_seed_fragments", "get_seed_fragment",
     "select_crem_seeds", "inspect_fragment", "inspect_atoms", "query_compatible_fragments",
     "apply_crem_operation", "apply_multistep_path", "get_candidate_properties",
     "filter_candidates", "deduplicate_candidates", "start_iteration",
@@ -45,7 +45,9 @@ TOOL_PARAM_SCHEMAS = {
         "inspect_run_state", "resume_run", "inspect_crem_db", "get_budget_status",
         "get_top100_status", "get_current_handoff", "get_provider_usage", "summary",
     )},
-    "query_seed_fragments": _schema(optional="limit offset min_frequency"),
+    "query_seed_fragments": _schema(optional="limit offset min_frequency filters smarts"),
+    "sample_seed_fragments": _schema(optional="limit min_frequency sampling_seed filters smarts"),
+    "get_seed_fragment": _schema("fragment_id membership_row_id"),
     "select_crem_seeds": _schema("selections"),
     "inspect_fragment": _schema("fragment_id radius"),
     "inspect_atoms": _schema("smiles"),
@@ -120,7 +122,11 @@ TOOL_PARAM_SCHEMAS = {
 TOOL_PARAM_TYPES = {
     "get_search_diagnostics": {"window_evaluations": "integer", "limit": "integer"},
     "list_ready_candidates": {"iteration": "integer", "limit": "integer", "cursor": "string_or_null"},
-    "query_seed_fragments": {"limit": "integer", "offset": "integer", "min_frequency": "integer"},
+    "query_seed_fragments": {"limit": "integer", "offset": "integer", "min_frequency": "integer",
+                             "filters":"object_or_null", "smarts":"string_or_null"},
+    "sample_seed_fragments": {"limit":"integer", "min_frequency":"integer", "sampling_seed":"integer",
+                              "filters":"object_or_null", "smarts":"string_or_null"},
+    "get_seed_fragment": {"fragment_id":"integer", "membership_row_id":"integer"},
     "select_crem_seeds": {"selections": "array"},
     "inspect_fragment": {"fragment_id": "integer", "radius": "integer"},
     "inspect_atoms": {"smiles": "string"},
@@ -431,6 +437,11 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.crem.inspect()
     if tool == "query_seed_fragments":
         return service.crem.seed_fragments(**p)
+    if tool == "sample_seed_fragments":
+        p.setdefault("sampling_seed", service.metadata["random_seed"])
+        return service.crem.sample_seed_fragments(**p)
+    if tool == "get_seed_fragment":
+        return service.crem.get_seed_fragment(**p)
     if tool == "select_crem_seeds":
         return service.select_crem_seeds(p["selections"])
     if tool == "inspect_fragment":
