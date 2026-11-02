@@ -275,7 +275,8 @@ methods/parameters, package provenance, deterministic seeds, appropriate validat
 Sparse or highly correlated data may not support a useful model.
 
 When useful, write a workspace/analysis script to filter or rank bounded seed pools or
-compatible-fragment results using custom descriptors, SMARTS, or scoring functions.
+compatible-fragment results using custom descriptors, SMARTS, or low-cost scoring
+functions that do not run docking or docking-based rescoring.
 Preserve the returned identities and compatibility context, then submit selections
 through the typed tools. These analyses are optional guidance; authoritative membership,
 CReM compatibility, property validation and docking remain decisive. Save large outputs
