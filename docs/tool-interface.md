@@ -37,6 +37,8 @@ required and optional fields plus operational notes. Unknown fields are rejected
 - **docking/results**: `dock_seeds`, `dock_pending`, `get_docking_results`,
   `list_best_molecules`, `inspect_molecule`, `inspect_pose`, `get_pose_atoms`,
   `get_budget_status`, `get_top100_status`
+- **coverage/progress**: `get_modes_status`, `get_mode_members`, `get_search_diagnostics`;
+  see [Modes definitions, bounded membership and cache](modes.md).
 - **optional analysis**: `inspect_target`, `analyze_interactions`,
   `get_interaction_details`, `record_custom_analysis`
 - **session continuity**: `record_open_iteration_checkpoint` persists a bounded

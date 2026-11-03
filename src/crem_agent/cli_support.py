@@ -28,6 +28,11 @@ def safe_message(exc: BaseException) -> str:
     return (message or type(exc).__name__)[:1000]
 
 
+def render_json(value) -> str:
+    """Exact CLI JSON rendering, including its terminating newline."""
+    return json.dumps(value, indent=2, sort_keys=True, default=str) + "\n"
+
+
 def error_envelope(category: str, exc: BaseException | str) -> dict:
     message = exc if isinstance(exc, str) else safe_message(exc)
     return {"ok": False, "error": category, "message": message}

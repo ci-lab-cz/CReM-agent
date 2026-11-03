@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .autonomous import AutonomousConfig, local_run_id, run_autonomous
 from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
-                          parse_json_object, translate_database_error,
+                          parse_json_object, render_json, translate_database_error,
                           translate_filesystem_error)
 from .config import RunConfig
 from .cli_config import parse_run_args
@@ -86,7 +86,7 @@ def _payload(value: str | None, json_file: str | None = None) -> dict:
 
 
 def _print(value) -> None:
-    print(json.dumps(value, indent=2, sort_keys=True, default=str))
+    print(render_json(value), end="")
 
 
 def _add_crem_constraints(parser) -> None:

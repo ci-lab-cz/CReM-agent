@@ -22,7 +22,7 @@ ALLOWED_TOOLS = frozenset({
     "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
     "inspect_molecule", "inspect_pose", "get_pose_atoms", "inspect_target", "analyze_interactions",
     "get_interaction_details",
-    "get_budget_status", "get_search_diagnostics", "get_top100_status", "finish_iteration", "record_agent_state",
+    "get_budget_status", "get_search_diagnostics", "get_modes_status", "get_mode_members", "get_top100_status", "finish_iteration", "record_agent_state",
     "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff", "list_ready_candidates",
     "record_open_iteration_checkpoint", "retire_provider_session",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
@@ -39,6 +39,8 @@ def _schema(required: str = "", optional: str = "") -> tuple[frozenset[str], fro
 
 
 TOOL_PARAM_SCHEMAS = {
+    "get_modes_status": _schema(),
+    "get_mode_members": _schema("representative", "limit cursor"),
     "get_search_diagnostics": _schema(optional="window_evaluations limit"),
     "list_ready_candidates": _schema("iteration", "limit cursor"),
     **{name: _schema() for name in (
@@ -120,6 +122,7 @@ TOOL_PARAM_SCHEMAS = {
 # This boundary schema rejects wrong JSON shapes before Python, SQLite, or CReM
 # implementation details can turn a recoverable bad agent action into an internal error.
 TOOL_PARAM_TYPES = {
+    "get_mode_members": {"representative": "object", "limit": "integer", "cursor": "string_or_null"},
     "get_search_diagnostics": {"window_evaluations": "integer", "limit": "integer"},
     "list_ready_candidates": {"iteration": "integer", "limit": "integer", "cursor": "string_or_null"},
     "query_seed_fragments": {"limit": "integer", "offset": "integer", "min_frequency": "integer",
@@ -284,6 +287,9 @@ def validate_tool_params(tool: str, params: dict, *, isolated: bool = False) -> 
     for name, expected in TOOL_PARAM_TYPES.get(tool, {}).items():
         if name in params and not _matches_param_type(params[name], expected):
             raise ConfigurationError(f"{tool}.{name} must be {expected.replace('_', ' ')}")
+    if tool == "get_mode_members":
+        from .modes import validate_membership_params
+        validate_membership_params(**params)
     if tool == "get_search_diagnostics":
         for name, maximum in (("window_evaluations", 200), ("limit", 10)):
             if name in params and not 1 <= params[name] <= maximum:
@@ -602,6 +608,10 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.get_interaction_details(**p)
     if tool == "get_budget_status":
         return service.repo.budget_status()
+    if tool == "get_modes_status":
+        return service.repo.modes_status()
+    if tool == "get_mode_members":
+        return service.repo.mode_members(**p)
     if tool == "get_search_diagnostics":
         return service.repo.search_diagnostics(**p)
     if tool == "get_top100_status":

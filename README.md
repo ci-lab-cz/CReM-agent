@@ -292,3 +292,6 @@ PYTHONPATH=src conda run -n crem-agent pytest
 
 The suite uses fake docking for state and budget tests, and the supplied schema-v2 DB for
 read-only CReM/set/capped-fragment integration checks.
+
+Read-only [Modes feedback](docs/modes.md) reports productive chemical coverage through
+`get_modes_status`, bounded `get_mode_members`, and compact docking progress aggregates.
