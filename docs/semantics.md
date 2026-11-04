@@ -74,6 +74,11 @@ the agent cannot relax them, and they hold identically in isolated and same-user
 - The actual score-ranked top N is evaluated directly. It is never repaired by diversity
   substitution.
 
+Modes provide read-only representative coverage using a fixed competitive score band;
+scaffold counts and configured target comparisons are descriptive, without scientific
+success requirements. See [Modes](modes.md) for exact population, grouping, identity,
+recent-window and snapshot definitions. No Mode-count target is imposed.
+
 ## Iteration statistics
 
 - `number_transformation_steps` counts chosen steps actually executed in tracked paths.

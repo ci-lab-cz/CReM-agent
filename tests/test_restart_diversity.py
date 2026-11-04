@@ -271,7 +271,8 @@ def test_top_set_excludes_seeds_and_failed(run_db, repo):
 def test_fewer_than_top_n_not_evaluable(run_db, repo):
     add_seed(repo)
     status = _service(run_db).top_status()
-    assert not status["evaluable"] and not status["overall_satisfied"]
+    assert not status["evaluable"] and status["descriptive_only"]
+    assert "overall_satisfied" not in status
     assert status["current_n"] == 0
     assert status["current_distinct_scaffolds"] == 0
     assert status["current_ringless_fraction"] == 0

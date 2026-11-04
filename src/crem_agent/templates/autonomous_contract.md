@@ -274,9 +274,12 @@ alter the frozen docking protocol.
 Compare results with their recorded parents, relevant leaders, and informative
 counterexamples before concluding a hypothesis. Do not infer a general SAR from one or two
 analogues, and do not recommend experimental validation as though docking established
-potency. If `get_top100_status` is not evaluable because fewer than `top_n` generated
-molecules exist, treat its diversity fields as interim diagnostics, not as evidence that
-the search is impossible.
+potency. Scaffold statistics are descriptive, not scientific success requirements.
+Use Modes statistics to assess productive chemical coverage. Prefer further evaluation
+where improvement remains plausible, and reconsider heavily sampled regions that
+repeatedly fail to improve. Do not generate weak candidates merely to increase the
+number of Modes. Modes depend on score ordering and representatives, are not natural
+chemical clusters, and can regroup or decrease in count as better molecules arrive.
 
 Optional RDKit, ProLIF, MDAnalysis, QSAR, pharmacophore, similarity, clustering, or
 other custom analyses may prioritize promising modifications when existing evidence

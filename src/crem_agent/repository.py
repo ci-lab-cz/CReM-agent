@@ -60,6 +60,7 @@ def validate_rejection_reason(reason: object) -> str:
 class RunRepository:
     def __init__(self, path: Path | str):
         self.path = Path(path)
+        self._modes_cache = None
 
     def metadata(self) -> dict:
         with connect(self.path, readonly=True) as conn:
@@ -664,6 +665,7 @@ class RunRepository:
             successful = conn.execute(
                 "SELECT id,docking_score,parent_id,iteration FROM mols WHERE docking_status='SUCCESS' AND docking_score IS NOT NULL"
             ).fetchall()
+            modes = self._modes_snapshot(conn).aggregate()
         successful = [row for row in successful if finite_score(row[1])]
         scores = {row[0]: row[1] for row in successful}
         best = max if direction == "maximize" else min
@@ -703,6 +705,7 @@ class RunRepository:
                 candidates.append(evidence)
         return {
             "scope": "iteration" if selected is None else "batch", "iteration": iteration,
+            "modes": modes,
             "score_direction": direction, "positive_gain_means": "improvement", "tie_tolerance": SCORE_TOLERANCE,
             "population": "seeds" if total and sum(seed_outcomes.values()) == total else "mixed" if sum(seed_outcomes.values()) else "generated",
             "seed_outcomes": seed_outcomes,
@@ -715,6 +718,26 @@ class RunRepository:
             "counts": counts, "counts_relative_to": "primary_parent",
             "total_candidates": total, "candidates": candidates, "candidates_truncated": total > len(candidates),
         }
+
+    def _modes_snapshot(self, conn):
+        from .modes import FingerprintCache, load_snapshot
+        if self._modes_cache is None:
+            self._modes_cache = FingerprintCache()
+        return load_snapshot(conn, self._modes_cache)
+
+    def modes_status(self) -> dict:
+        with connect(self.path, readonly=True) as conn:
+            conn.execute("BEGIN")
+            snapshot = self._modes_snapshot(conn)
+        return snapshot.status()
+
+    def mode_members(self, representative: dict, limit: int = 25, cursor: str | None = None) -> dict:
+        from .modes import validate_membership_params
+        validate_membership_params(representative, limit, cursor)
+        with connect(self.path, readonly=True) as conn:
+            conn.execute("BEGIN")
+            snapshot = self._modes_snapshot(conn)
+        return snapshot.membership(representative, limit, cursor)
 
     def search_diagnostics(self, window_evaluations: int = 30, limit: int = 5) -> dict:
         from .search_diagnostics import search_diagnostics

@@ -3453,9 +3453,8 @@ class AgentService:
             "current_ringless_fraction": current_fraction,
             # Backward-compatible names now expose progress instead of hiding it until top_n.
             "distinct_scaffolds": distinct, "ringless_count": ringless, "ringless_fraction": current_fraction,
-            "scaffold_requirement_satisfied": scaffold_ok,
-            "ringless_requirement_satisfied": ringless_ok,
-            "overall_satisfied": scaffold_ok and ringless_ok,
+            "descriptive_only": True,
+            "legacy_target_comparisons": {"scaffold_target_met": scaffold_ok, "ringless_target_met": ringless_ok},
             "ringless_scaffold_policy": "ringless molecules count as zero distinct Murcko scaffolds",
         }
 
