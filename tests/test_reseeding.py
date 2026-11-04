@@ -91,6 +91,10 @@ def test_seed_only_iteration_resume_budget_export_and_new_root_descendants(servi
     assert resumed.inspect_run_state()['pending_seed_introductions']==state['pending_seed_introductions']
     docking=resumed.dock_pending(iteration,fake=True)
     assert docking['progress']['seed_outcomes']['successful']==1
+    assert docking['progress']['modes']['eligible_generated_count']==0
+    seed_modes=resumed.repo.modes_status()
+    assert seed_modes['seed_count']==3 and seed_modes['valid_scored_seed_count']==3
+    assert seed_modes['recent_window']['actual_evaluations']==0
     assert resumed.repo.generated_success_count()==0
     assert resumed.seed_status()['introduced_seed_backend_invocations']==1
     diag=resumed.repo.search_diagnostics()
@@ -100,6 +104,12 @@ def test_seed_only_iteration_resume_budget_export_and_new_root_descendants(servi
     child=candidate(resumed.repo,second,'CCCC',parent=event['mol_id'])
     resumed.dock_pending(second,fake=True)
     assert resumed.repo.generated_success_count()==1
+    modes=resumed.repo.modes_status()
+    assert modes['eligible_generated_count']==1 and modes['seed_count']==3
+    assert modes['recent_window']['actual_evaluations']==1
+    assert modes['top_generated'][0]['primary_root']=={'mol_id':event['mol_id'],'stereo_id':0}
+    members=resumed.repo.mode_members(modes['top_generated'][0]['representative'])
+    assert members['total']==1 and members['members'][0]['identity']['mol_id']==child
     rows={r['identity']['mol_id']:r for r in transformation_records(resumed.db_path,'test')['molecules']}
     assert rows[event['mol_id']]['origin']=='introduced_seed'
     assert rows[event['mol_id']]['iteration']==1
