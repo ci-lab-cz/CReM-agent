@@ -58,7 +58,7 @@ def test_multistep_link_lineages_and_export_only_analysis(history,tmp_path):
     export_transformations(repo.path,output,'replica-1')
     document=json.loads(gzip.decompress(output.read_bytes()))
     rows=by_id(document)
-    assert document['format_version']==1 and document['molecule_count']==4
+    assert document['format_version']==2 and document['molecule_count']==4
     assert rows[first]['transformation_path_json']==stored_path
     assert json.loads(stored_path)==path
     assert (rows[first]['action_path_length'],rows[first]['lineage_depth'],rows[first]['cumulative_transformation_steps'])==(3,1,3)

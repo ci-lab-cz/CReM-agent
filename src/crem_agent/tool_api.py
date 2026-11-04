@@ -13,7 +13,7 @@ from .util import file_sha256, resolve_run_path
 
 ALLOWED_TOOLS = frozenset({
     "inspect_run_state", "resume_run", "inspect_crem_db", "query_seed_fragments", "sample_seed_fragments", "get_seed_fragment",
-    "select_crem_seeds", "inspect_fragment", "inspect_atoms", "query_compatible_fragments",
+    "select_crem_seeds", "finalize_initial_seeds", "introduce_seed", "inspect_fragment", "inspect_atoms", "query_compatible_fragments",
     "apply_crem_operation", "apply_multistep_path", "get_candidate_properties",
     "filter_candidates", "deduplicate_candidates", "start_iteration",
     "record_hypothesis", "conclude_hypothesis", "record_rejection", "reject_candidate_token", "record_shortlist",
@@ -49,6 +49,8 @@ TOOL_PARAM_SCHEMAS = {
     "sample_seed_fragments": _schema(optional="limit min_frequency sampling_seed filters smarts"),
     "get_seed_fragment": _schema("fragment_id membership_row_id"),
     "select_crem_seeds": _schema("selections"),
+    "finalize_initial_seeds": _schema(),
+    "introduce_seed": _schema("iteration event_key fragment_id membership_row_id rationale"),
     "inspect_fragment": _schema("fragment_id radius"),
     "inspect_atoms": _schema("smiles"),
     "query_compatible_fragments": _schema(
@@ -120,6 +122,8 @@ TOOL_PARAM_SCHEMAS = {
 # This boundary schema rejects wrong JSON shapes before Python, SQLite, or CReM
 # implementation details can turn a recoverable bad agent action into an internal error.
 TOOL_PARAM_TYPES = {
+    "introduce_seed": {"iteration":"integer","event_key":"string","fragment_id":"integer",
+                       "membership_row_id":"integer","rationale":"string"},
     "get_search_diagnostics": {"window_evaluations": "integer", "limit": "integer"},
     "list_ready_candidates": {"iteration": "integer", "limit": "integer", "cursor": "string_or_null"},
     "query_seed_fragments": {"limit": "integer", "offset": "integer", "min_frequency": "integer",
@@ -217,7 +221,7 @@ def _validate_path_steps(steps: list[dict]) -> None:
                 )
 
 _ACTIVE_RUN_REQUIRED_TOOLS = frozenset({
-    "select_crem_seeds", "apply_multistep_path", "start_iteration",
+    "select_crem_seeds", "finalize_initial_seeds", "introduce_seed", "apply_multistep_path", "start_iteration",
     "record_hypothesis", "conclude_hypothesis", "record_rejection", "reject_candidate_token",
     "record_shortlist", "record_environment_snapshot",
     "record_service_environment_snapshot", "record_analysis_environment",
@@ -444,6 +448,10 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.crem.get_seed_fragment(**p)
     if tool == "select_crem_seeds":
         return service.select_crem_seeds(p["selections"])
+    if tool == "finalize_initial_seeds":
+        return service.finalize_initial_seeds()
+    if tool == "introduce_seed":
+        return service.introduce_seed(**p)
     if tool == "inspect_fragment":
         return service.crem.inspect_fragment(**p)
     if tool == "inspect_atoms":

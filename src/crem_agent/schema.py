@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 MOLS_COLUMNS = {
     "iteration": "INTEGER NOT NULL DEFAULT 0",
@@ -503,7 +503,7 @@ def migrate(path: Path | str, now: str) -> None:
             conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             if has_versions else None
         )
-        if existing_version is not None and existing_version != SCHEMA_VERSION:
+        if existing_version is not None and existing_version not in (22, SCHEMA_VERSION):
             raise sqlite3.OperationalError(
                 f"agent schema migration is unsupported: found {existing_version}, expected {SCHEMA_VERSION}"
             )
@@ -512,6 +512,20 @@ def migrate(path: Path | str, now: str) -> None:
         conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute("BEGIN IMMEDIATE")
         _create_base(conn)
+        for statement in (
+            '''CREATE TABLE IF NOT EXISTS run_seed_state (
+                id INTEGER PRIMARY KEY CHECK(id=1), finalized_at TEXT NOT NULL,
+                initial_count INTEGER NOT NULL CHECK(initial_count>0))''',
+            '''CREATE TABLE IF NOT EXISTS agent_seed_introductions (
+                event_key TEXT PRIMARY KEY, request_json TEXT NOT NULL,
+                mol_id TEXT NOT NULL UNIQUE REFERENCES mols(id),
+                iteration_id INTEGER NOT NULL REFERENCES agent_iterations(iteration_id),
+                rationale TEXT NOT NULL, source_json TEXT NOT NULL, created_at TEXT NOT NULL)''',
+            '''CREATE TABLE IF NOT EXISTS agent_seed_evaluation_attempts (
+                attempt_id INTEGER PRIMARY KEY, mol_id TEXT NOT NULL REFERENCES mols(id),
+                started_at TEXT NOT NULL, ended_at TEXT, outcome TEXT)''',
+        ):
+            conn.execute(statement)
         # Upgrade an EasyDock/CReM-opt mols table without repurposing its columns.
         existing = _columns(conn, "mols")
         docking_status_added = "docking_status" not in existing

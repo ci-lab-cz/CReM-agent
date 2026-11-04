@@ -121,17 +121,23 @@ _TOOL_NOTES = {
         "bounded exact lookup by fragment_id and membership_row_id at the run's seed radius; "
         "returns a verified fragment and capped properties without scanning previous pages; selection still revalidates membership"
     ),
+    "finalize_initial_seeds": "optional-seeding mode only: freeze the chosen initial count before dock_seeds; idempotent",
+    "introduce_seed": (
+        "optional-seeding mode: one verified seed in a STARTED iteration before any molecule submission; "
+        "requires iteration, unique event_key, fragment_id, membership_row_id and rationale; "
+        "identical retries recover the existing molecule; dock it with dock_pending, never dock_seeds"
+    ),
     "get_search_diagnostics": (
         "live read-only progress, scaffold and primary-lineage evidence from persisted outcomes, including open/failed iterations; "
         "iteration-grouped windows are not docking-arrival chronology; window_evaluations 1-200 (default 30), limit 1-10 (default 5); "
         "bounded details, no automatic actions or local-minimum diagnosis"
     ),
     "inspect_run_state": (
-        "reports authoritative seeds, required_seeds, and missing_seeds; use missing_seeds to size the initial "
-        "select_crem_seeds request without a probing mutation"
+        "reports authoritative seed policy; fixed mode uses missing_seeds to size the initial selection; optional mode "
+        "uses recommended_initial_seeds, remaining_seed_allowance and initial_selection_finalized"
     ),
     "select_crem_seeds": (
-        "selections must contain exactly the missing seed count; each item has fragment_id, "
+        "fixed mode requires exactly missing_seeds; optional mode accepts 1..remaining_seed_allowance before finalization; each item has fragment_id, "
         "membership_row_id from its run-configured seed-radius query_seed_fragments result or verified sampling/lookup result, rationale, "
         "and optional metrics; unassigned stereochemistry is sampled automatically"
     ),

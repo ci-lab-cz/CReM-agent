@@ -95,16 +95,26 @@ class RunRepository:
             if own:
                 conn.close()
 
-    def budget_status(self) -> dict:
-        md = self.metadata()
-        success = self.generated_success_count()
+    def budget_status(self, conn=None) -> dict:
+        if conn is None:
+            with connect(self.path, readonly=True) as snapshot:
+                snapshot.execute('BEGIN')
+                return self.budget_status(snapshot)
+        md = dict(conn.execute('SELECT * FROM run_metadata WHERE id=1').fetchone())
+        success = self.generated_success_count(conn)
         remaining = max(md["max_successful_dockings"] - success, 0)
-        return {
+        result = {
             "successful_generated_dockings": success,
             "maximum": md["max_successful_dockings"],
             "remaining": remaining,
             "allowed_batch": min(md["max_dock_batch"], remaining),
         }
+        if json.loads(md['config_json']).get('seed_allowance') is not None:
+            pending = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='PENDING'").fetchone()[0]
+            result.update(budget_mode='successful_generated_outputs', reserved_generated_outputs=pending,
+                          available_generated_outputs=max(remaining-pending,0), seed_evaluations_excluded=True)
+            result['allowed_batch'] = min(md['max_dock_batch'],result['available_generated_outputs'])
+        return result
 
     def insert_seed(
         self,
@@ -151,9 +161,11 @@ class RunRepository:
             ).fetchone()[0])
             if existing_count != expected_existing_count:
                 raise StateError("seed selection changed during validation; retry the complete request")
-            configured_count = int(conn.execute(
-                "SELECT n_seeds FROM run_metadata WHERE id=1"
-            ).fetchone()[0])
+            from .seed_policy import seed_status
+            policy = seed_status(conn)
+            if policy['reseeding_enabled'] and (policy['initial_selection_finalized'] or conn.execute('SELECT 1 FROM agent_iterations').fetchone()):
+                raise StateError('initial seed selection is closed; use introduce_seed')
+            configured_count = policy['seed_allowance']
             if existing_count + len(seeds) > configured_count:
                 raise StateError("seed batch would exceed the configured seed count")
             inserted = []
@@ -315,6 +327,12 @@ class RunRepository:
             selected = conn.execute("SELECT COUNT(*) FROM mols WHERE iteration=? AND parent_id IS NOT NULL", (iteration,)).fetchone()[0]
             remaining = md["max_successful_dockings"] - self.generated_success_count(conn)
             allowed = min(md["max_dock_batch"], remaining)
+            if json.loads(md['config_json']).get('seed_allowance') is not None:
+                selected = conn.execute('SELECT COUNT(*) FROM mols WHERE iteration=?',(iteration,)).fetchone()[0]
+                reserved = conn.execute("SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='PENDING'").fetchone()[0]
+                allowed = md['max_dock_batch']
+                if remaining-reserved <= 0:
+                    raise BudgetError('generated output capacity is reserved or exhausted; finish pending evaluations')
             if selected >= allowed:
                 raise BudgetError(f"iteration docking batch limit reached ({allowed})")
             if conn.execute("SELECT 1 FROM mols WHERE smi=?", (smi,)).fetchone():
@@ -325,7 +343,8 @@ class RunRepository:
             for source in source_mol_ids:
                 if conn.execute("SELECT 1 FROM mols WHERE id=?", (source,)).fetchone() is None:
                     raise StateError(f"unknown persisted source molecule: {source}")
-            mol_id = f"{iteration:03d}-{selected + 1:06d}-00"
+            ordinal = conn.execute('SELECT COUNT(*) FROM mols WHERE iteration=? AND parent_id IS NOT NULL',(iteration,)).fetchone()[0]
+            mol_id = f"{iteration:03d}-{ordinal + 1:06d}-00"
             now = utcnow()
             conn.execute(
                 """INSERT INTO mols(id,stereo_id,smi_input,smi,iteration,parent_id,parent_original_id,mw,rtb,logp,tpsa,
@@ -635,7 +654,7 @@ class RunRepository:
             direction = conn.execute("SELECT docking_score_direction FROM run_metadata WHERE id=1").fetchone()[0]
             before = conn.execute("SELECT best_score_before FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone()
             rows = conn.execute(
-                """SELECT m.id,m.docking_status,m.docking_score,
+                """SELECT m.id,m.parent_id,m.docking_status,m.docking_score,
                           CASE WHEN p.docking_status='SUCCESS' THEN p.docking_score END AS parent_score,
                           a.transformation_path_json,a.primary_parent_mol_id,a.source_mol_ids_json
                    FROM mols m LEFT JOIN agent_actions a ON a.final_mol_id=m.id
@@ -648,8 +667,8 @@ class RunRepository:
         successful = [row for row in successful if finite_score(row[1])]
         scores = {row[0]: row[1] for row in successful}
         best = max if direction == "maximize" else min
-        generated = [row[1] for row in successful if row[3] > 0]
-        seeds = [row[1] for row in successful if row[3] == 0]
+        generated = [row[1] for row in successful if row[2] is not None]
+        seeds = [row[1] for row in successful if row[2] is None]
         baseline = before[0] if before is not None and finite_score(before[0]) else None
         selected = None if mol_ids is None else set(mol_ids)
         counts = dict(improved=0, unchanged=0, worsened=0, failed=0, pending=0,
@@ -657,12 +676,20 @@ class RunRepository:
         candidates = []
 
         total = invalid_success = completed_successful = 0
+        seed_outcomes = dict(successful=0,failed=0,pending=0,not_docked=0)
+        generated_outcomes = dict(successful=0,failed=0,pending=0,not_docked=0)
         for row in rows:
             if selected is not None and row["id"] not in selected:
                 continue
             total += 1
             evidence = endpoint_evidence(dict(row), scores, baseline, direction)
             parent_gain = evidence['gain_over_parent']
+            if row['parent_id'] is None:
+                seed_category = {'SUCCESS':'successful','FAILED':'failed','PENDING':'pending','NOT_DOCKED':'not_docked'}[row['docking_status']]
+                seed_outcomes[seed_category] += 1
+            else:
+                generated_category = {'SUCCESS':'successful','FAILED':'failed','PENDING':'pending','NOT_DOCKED':'not_docked'}[row['docking_status']]
+                generated_outcomes[generated_category] += 1
             if row["docking_status"] == "SUCCESS":
                 invalid_success += int(not finite_score(row["docking_score"]))
                 completed_successful += int(finite_score(row["docking_score"]))
@@ -677,7 +704,9 @@ class RunRepository:
         return {
             "scope": "iteration" if selected is None else "batch", "iteration": iteration,
             "score_direction": direction, "positive_gain_means": "improvement", "tie_tolerance": SCORE_TOLERANCE,
-            "population": "seeds" if iteration == 0 else "generated",
+            "population": "seeds" if total and sum(seed_outcomes.values()) == total else "mixed" if sum(seed_outcomes.values()) else "generated",
+            "seed_outcomes": seed_outcomes,
+            "generated_outcomes": generated_outcomes,
             "iteration_best_raw_score_before": baseline,
             "best_generated_raw_docking_score": best(generated) if generated else None,
             "best_seed_raw_docking_score": best(seeds) if seeds else None,
@@ -729,6 +758,8 @@ class RunRepository:
                 conn.execute("UPDATE agent_actions SET docking_outcome='SUCCESS',score_change=? WHERE final_mol_id=?", (delta, mol_id))
             if row[1] != 0:
                 self._reconcile_iteration_docking_counts(conn, row[1])
+            from .seed_policy import reconcile_seed_attempts
+            reconcile_seed_attempts(conn, mol_id)
             conn.commit()
 
     @staticmethod

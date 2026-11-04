@@ -109,9 +109,9 @@ def test_resume_rejects_old_schema_without_modifying_it(run_db):
         assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == SCHEMA_VERSION - 1
 
 
-def test_explicit_migration_of_old_agent_schema_is_unsupported(run_db):
+def test_explicit_migration_of_unsupported_agent_schema_is_rejected(run_db):
     with connect(run_db) as conn:
-        conn.execute("UPDATE schema_migrations SET version=?", (SCHEMA_VERSION - 1,))
+        conn.execute("UPDATE schema_migrations SET version=?", (SCHEMA_VERSION - 2,))
     with pytest.raises(sqlite3.OperationalError, match="migration is unsupported"):
         migrate(run_db, utcnow())
 

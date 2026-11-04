@@ -55,6 +55,8 @@ class RunConfig:
     radius_max: int = 5
     crem_parameters: dict = field(default_factory=dict)
     n_seeds: int = 10
+    seed_allowance: int | None = None
+    initial_seed_target: int = 5
     ncpu: int = field(default_factory=lambda: len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
     max_path_steps: int | None = None
     compatible_query_timeout_seconds: float = 360.0
@@ -73,6 +75,11 @@ class RunConfig:
         from .seed_queries import validate_limits
         validate_limits(self.seed_query_timeout_seconds, self.seed_query_memory_mb,
                         self.seed_query_max_rows, self.seed_query_max_offset)
+        if self.seed_allowance is not None:
+            if isinstance(self.seed_allowance, bool) or not isinstance(self.seed_allowance, int) or self.seed_allowance < 1:
+                raise ConfigurationError('seed_allowance must be a positive integer or omitted')
+            if isinstance(self.initial_seed_target, bool) or not isinstance(self.initial_seed_target, int) or not 1 <= self.initial_seed_target <= self.seed_allowance:
+                raise ConfigurationError('initial_seed_target must be between 1 and seed_allowance')
         if self.seed_poses is not None:
             if self.seed_poses.suffix.lower() not in {".sdf", ".mol"} or not self.seed_poses.is_file():
                 raise ConfigurationError("seed_poses must reference an existing SDF/MOL file")
