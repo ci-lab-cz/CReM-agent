@@ -76,3 +76,26 @@ class QueryTooBroadError(AgentToolError):
     def __init__(self, message: str, *, details: dict):
         super().__init__(message)
         self.details = details
+
+
+class DatabaseCorruptionError(AgentToolError):
+    error_code = "DATABASE_CORRUPT"
+
+    def __init__(self, *, incident_id=None, sqlite_errorname=None):
+        import uuid
+        import sqlite3
+        if not isinstance(sqlite_errorname, str) or sqlite_errorname not in vars(sqlite3):
+            sqlite_errorname = None
+        super().__init__("run database integrity failed; preserve the run for operator review; do not retry or call stop_run")
+        valid_id = isinstance(incident_id, str) and len(incident_id) == 32 and all(c in '0123456789abcdef' for c in incident_id)
+        self.details = {"incident_id": incident_id if valid_id else uuid.uuid4().hex,
+                        "retryable": False, "operator_review_required": True,
+                        "sqlite_errorname": sqlite_errorname}
+
+
+class DatabasePolicyError(ConfigurationError):
+    error_code = "DATABASE_POLICY_REQUIRED"
+
+    def __init__(self):
+        super().__init__("legacy WAL run database: stop all processes and use prepare-run-sqlite with a new backup path before resuming")
+        self.details = {"retryable": False, "operator_review_required": True}

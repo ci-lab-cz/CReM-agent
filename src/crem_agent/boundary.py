@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import uuid
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Callable
@@ -674,8 +675,8 @@ class RunStore:
         fd, temporary = tempfile.mkstemp(prefix=".snapshot-", dir=self.exports_root)
         os.close(fd)
         try:
-            uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-            with sqlite3.connect(uri, uri=True) as source, sqlite3.connect(temporary) as target:
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(temporary)) as target:
                 source.backup(target)
             final = self.exports_root / export_id
             os.replace(temporary, final)

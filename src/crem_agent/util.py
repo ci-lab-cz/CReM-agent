@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit, urlunsplit
@@ -76,7 +77,7 @@ def resolve_run_path(run_root: Path, stored_path: str | Path, *, strict: bool = 
 
 def finalize_sqlite(path: Path) -> None:
     """Checkpoint a completed SQLite file and leave no publication sidecars."""
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         busy, log_frames, checkpointed = conn.execute(
             "PRAGMA wal_checkpoint(TRUNCATE)"
         ).fetchone()
@@ -85,7 +86,7 @@ def finalize_sqlite(path: Path) -> None:
     for suffix in ("-wal", "-shm"):
         sidecar = Path(str(path) + suffix)
         if sidecar.exists():
-            sidecar.unlink()
+            raise ConfigurationError("SQLite publication sidecars remain; another connection may still be open")
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)

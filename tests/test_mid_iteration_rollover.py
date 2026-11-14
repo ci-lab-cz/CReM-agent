@@ -456,17 +456,30 @@ def test_inspection_keeps_iteration_and_handoff_on_one_read_snapshot(run_db, rep
     digest = service.get_current_handoff()["handoff_sha256"]
     select_handoff = service._current_handoff_record
 
+    import threading
+    pending = threading.Event()
+    errors = []
+    def abort():
+        try:
+            with connect(run_db) as writer:
+                writer.execute(
+                    "UPDATE agent_iterations SET status='ABORTED' WHERE iteration_id=?", (iteration,)
+                )
+                pending.set()
+        except Exception as exc:
+            errors.append(exc)
+            pending.set()
+    writer_thread = threading.Thread(target=abort)
     def abort_before_handoff_selection(reader):
-        # Commit from an independent connection after inspection read the iteration.
-        with connect(run_db) as writer:
-            writer.execute(
-                "UPDATE agent_iterations SET status='ABORTED' WHERE iteration_id=?",
-                (iteration,),
-            )
+        # Rollback mode keeps this writer's commit blocked until inspection exits.
+        writer_thread.start()
+        assert pending.wait(5)
         return select_handoff(reader)
 
     monkeypatch.setattr(service, "_current_handoff_record", abort_before_handoff_selection)
     inspected = service.inspect_run_state()
+    writer_thread.join(5)
+    assert not writer_thread.is_alive() and not errors
     assert inspected["latest_iteration"]["status"] == "STARTED"
     assert inspected["current_handoff"]["available"] is True
     assert inspected["current_handoff"]["handoff_sha256"] == digest

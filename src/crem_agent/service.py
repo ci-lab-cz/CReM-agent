@@ -12,6 +12,7 @@ import random
 import re
 import hashlib
 import shlex
+import sqlite3
 import tempfile
 import uuid
 from dataclasses import replace
@@ -487,6 +488,7 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
     _initialization_stage("after_migration")
     master_seed = config.seed if config.seed is not None else random.SystemRandom().randrange(1, 2**31)
     versions = dependency_versions(_RUN_DEPENDENCIES)
+    versions["sqlite3"] = sqlite3.sqlite_version
     dependency_metadata = {
         "versions": versions,
         "direct_urls": dependency_provenance(_RUN_DEPENDENCIES),
@@ -697,6 +699,8 @@ class AgentService:
             isinstance(runtime_ncpu, bool) or not isinstance(runtime_ncpu, int) or runtime_ncpu <= 0
         ):
             raise ConfigurationError("runtime_ncpu must be a positive integer")
+        from .sqlite_state import check_integrity
+        check_integrity(db_path)
         self.repo = RunRepository(db_path)
         self.metadata = self.repo.metadata()
         self.ncpu = self.metadata["ncpu"] if runtime_ncpu is None else runtime_ncpu
@@ -722,6 +726,8 @@ class AgentService:
 
     @classmethod
     def resume(cls, db_path: Path | str, expected: RunConfig | None = None) -> "AgentService":
+        from .sqlite_state import recover_run_journal
+        recover_run_journal(db_path)
         version = schema_version(db_path)
         if version != SCHEMA_VERSION:
             found = "unversioned" if version is None else str(version)

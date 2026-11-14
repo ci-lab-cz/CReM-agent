@@ -13,9 +13,10 @@ _EXPECTED_FILESYSTEM_ERRNOS = {
 
 
 class CLIError(Exception):
-    def __init__(self, category: str, message: str):
+    def __init__(self, category: str, message: str, *, details=None):
         super().__init__(message)
         self.category = category
+        self.details = details
 
 
 class StructuredArgumentParser(argparse.ArgumentParser):
@@ -30,10 +31,17 @@ def safe_message(exc: BaseException) -> str:
 
 def error_envelope(category: str, exc: BaseException | str) -> dict:
     message = exc if isinstance(exc, str) else safe_message(exc)
-    return {"ok": False, "error": category, "message": message}
+    result = {"ok": False, "error": category, "message": message}
+    if getattr(exc, 'details', None) is not None:
+        result['details'] = exc.details
+    return result
 
 
 def translate_database_error(exc: sqlite3.Error) -> CLIError:
+    from .sqlite_state import corruption_error
+    error = corruption_error(exc)
+    if error is not None:
+        return CLIError(error.error_code, str(error), details=error.details)
     return CLIError("DatabaseError", safe_message(exc))
 
 

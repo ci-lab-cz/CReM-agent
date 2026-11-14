@@ -1,4 +1,5 @@
 """Offline, read-only export of recorded transformation and primary-lineage evidence."""
+from contextlib import closing
 import gzip
 import json
 import math
@@ -38,7 +39,7 @@ def transformation_records(db, run_id):
     if not isinstance(run_id, str) or not run_id.strip():
         raise ConfigurationError('export run_id must be a nonempty string')
     uri = Path(db).expanduser().resolve().as_uri() + '?mode=ro'
-    with sqlite3.connect(uri, uri=True) as conn:
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
         conn.execute('BEGIN')

@@ -31,7 +31,7 @@ from .autonomous import (
 )
 from .boundary import RunStore, validate_run_id
 from .config import RunConfig, resolve_seed_inputs
-from .errors import ConfigurationError, StateError
+from .errors import ConfigurationError, DatabaseCorruptionError, DatabasePolicyError, StateError
 from .rpc import call as rpc_call
 from .server import AgentRPCServer
 from .service import AgentService
@@ -570,8 +570,8 @@ def _prepare_analysis_environment(destination: Path) -> None:
 
 def refresh_snapshot(authoritative: Path, snapshot: Path) -> None:
     snapshot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    uri = f"file:{authoritative.resolve().as_posix()}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as source, sqlite3.connect(snapshot) as target:
+    uri = authoritative.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(snapshot)) as target:
         source.backup(target)
 
 
@@ -603,7 +603,7 @@ class _PathAliases:
 
 def _external_path_aliases(db_path: Path) -> dict[str, str]:
     aliases = {}
-    with sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         for role, reference, kind in connection.execute(
             "SELECT role,resolved_reference,dependency_kind FROM run_external_dependencies"
         ):
@@ -1229,6 +1229,8 @@ def _wait_for_service(socket_path: Path, run_id: str, process: multiprocessing.P
         try:
             rpc_call(socket_path, run_id, "inspect_run_state", {})
             return
+        except (DatabaseCorruptionError, DatabasePolicyError):
+            raise
         except Exception as exc:
             last_error = exc
             time.sleep(0.05)
@@ -1309,6 +1311,10 @@ def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = Non
             if isinstance(envelope, dict) and envelope.get("ok") is True:
                 result = envelope.get("result")
             elif isinstance(envelope, dict) and envelope.get("ok") is False:
+                from .sqlite_state import database_response_error
+                database_error = database_response_error(envelope)
+                if database_error is not None:
+                    raise database_error
                 raise StateError(f"isolated agent failed: {envelope.get('error')}: {envelope.get('message')}")
             else:
                 print(serialized, end="", flush=True)
@@ -1507,6 +1513,12 @@ def _preflight_resumed_provider(config: IsolatedRunConfig, sandbox: Path,
 
 def run_isolated(config: IsolatedRunConfig) -> dict:
     config.validate()
+    # Reject known unsafe state before authentication or provider work on a retry.
+    from .sqlite_state import require_run_policy
+    early_run_dir = config.state_root.resolve(strict=False) / config.run_id
+    if early_run_dir.is_symlink():
+        raise ConfigurationError("authoritative run directory may not be a symlink")
+    require_run_policy(early_run_dir / 'run.sqlite')
     _print_lifecycle(config.run_id, "preflight")
     bwrap = _regular_executable(config.bwrap_executable, "bwrap")
     preflight_bwrap(bwrap)

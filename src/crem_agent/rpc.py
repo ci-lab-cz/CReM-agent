@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .errors import (AgentToolError, DockingBackendError,
                      ImmutableProtocolDriftError, QueryTooBroadError)
+from .sqlite_state import database_response_error
 
 
 DEFAULT_SOCKET = Path("/run/crem-agent/agent.sock")
@@ -72,6 +73,9 @@ def call(socket_path: Path | str, run_id: str, tool: str, params: dict, *,
     except OSError as exc:
         raise RPCError(f"cannot communicate with isolated service at {socket_path}: {exc}") from exc
     if response.get("ok") is not True:
+        database_error = database_response_error(response)
+        if database_error is not None:
+            raise database_error
         if response.get("error") == "QUERY_TOO_BROAD":
             raise QueryTooBroadError(
                 response.get("message", "compatible-fragment query exceeded its limits"),

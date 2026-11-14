@@ -202,8 +202,9 @@ def test_cli_actual_corrupt_database_error_is_structured(tmp_path, capsys):
     assert cli_main(_local_args(database, "summary", "{}")) == 2
 
     error = _envelope(capsys)
-    assert error["error"] == "DatabaseError"
-    assert "not a database" in error["message"]
+    assert error["error"] == "DATABASE_CORRUPT"
+    assert error['details']['retryable'] is False
+    assert 'operator review' in error['message']
 
 
 @pytest.mark.parametrize(

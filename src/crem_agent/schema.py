@@ -5,6 +5,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+from .sqlite_state import corruption_error, quarantine_database, require_run_policy
+
 SCHEMA_VERSION = 22
 
 MOLS_COLUMNS = {
@@ -25,20 +27,52 @@ MOLS_COLUMNS = {
 }
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """Keep SQLite commit/rollback semantics and close when the scope exits."""
+    def __exit__(self, *args):
+        error = corruption_error(args[1])
+        try:
+            try:
+                result = super().__exit__(*args)
+            except sqlite3.Error as exc:
+                error = corruption_error(exc)
+                if error is None:
+                    raise
+            if error is not None:
+                quarantine_database(self.database_path, error)
+                raise error from args[1]
+            return result
+        finally:
+            self.close()
+
+
 def connect(path: Path | str, readonly: bool = False) -> sqlite3.Connection:
+    require_run_policy(path)
     if readonly:
-        uri = f"file:{Path(path).resolve().as_posix()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=90)
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=90, factory=_ClosingConnection)
     else:
-        conn = sqlite3.connect(path, timeout=90)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    if readonly:
-        conn.execute("PRAGMA query_only=ON")
-    else:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
-    return conn
+        conn = sqlite3.connect(path, timeout=90, factory=_ClosingConnection)
+    conn.database_path = Path(path).resolve()
+    try:
+        conn.row_factory = sqlite3.Row
+        mode = conn.execute('PRAGMA journal_mode').fetchone()[0]
+        if mode.lower() != 'delete':
+            from .errors import DatabasePolicyError
+            raise DatabasePolicyError()
+        conn.execute("PRAGMA foreign_keys=ON")
+        if readonly:
+            conn.execute("PRAGMA query_only=ON")
+        else:
+            conn.execute("PRAGMA synchronous=EXTRA")
+        return conn
+    except BaseException as exc:
+        conn.close()
+        error = corruption_error(exc)
+        if error is not None:
+            quarantine_database(path, error)
+            raise error from exc
+        raise
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:

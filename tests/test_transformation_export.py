@@ -190,22 +190,37 @@ def test_uri_paths_and_snapshot_score_semantics(history,tmp_path):
 
 def test_concurrent_writer_cannot_mix_export_snapshots(history,monkeypatch):
     import crem_agent.transformation_export as exporter
+    import threading
+    from contextlib import closing
     history.start_iteration(); mol_id=candidate(history,1,'CCCO')
     original=sqlite3.connect
-    updated=[]
+    started, pending = [], threading.Event()
+    errors=[]
+    def write():
+        try:
+            with closing(original(history.path,timeout=5)) as writer:
+                with writer:
+                    writer.execute("UPDATE mols SET docking_score=-20 WHERE id='seed-01'")
+                    pending.set()  # rollback journaling defers commit until the reader exits
+        except Exception as exc:
+            errors.append(exc)
+            pending.set()
     def connect_with_writer(*args,**kwargs):
         conn=original(*args,**kwargs)
         def after_molecule_read(sql):
-            if 'FROM agent_actions' in sql and not updated:
-                with original(history.path) as writer:
-                    writer.execute("UPDATE mols SET docking_score=-20 WHERE id='seed-01'")
-                updated.append(True)
+            if 'FROM agent_actions' in sql and not started:
+                thread=threading.Thread(target=write)
+                started.append(thread)
+                thread.start()
+                assert pending.wait(5)
         conn.set_trace_callback(after_molecule_read)
         return conn
     monkeypatch.setattr(exporter.sqlite3,'connect',connect_with_writer)
     record=by_id(exporter.transformation_records(history.path,'r'))[mol_id]
-    assert updated and record['primary_parent']['docking_score']==-10
-    with original(history.path) as conn:
+    assert started and record['primary_parent']['docking_score']==-10
+    started[0].join(5)
+    assert not started[0].is_alive() and not errors
+    with closing(original(history.path)) as conn:
         assert conn.execute("SELECT docking_score FROM mols WHERE id='seed-01'").fetchone()[0]==-20
 
 

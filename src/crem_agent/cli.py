@@ -99,6 +99,9 @@ def _add_crem_constraints(parser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = StructuredArgumentParser(description="Deterministic CReM agent tool layer")
     sub = parser.add_subparsers(dest="command", required=True)
+    prepare = sub.add_parser("prepare-run-sqlite", help="operator-only: validate and back up an offline run, then establish rollback journaling")
+    prepare.add_argument("--db", type=Path, required=True)
+    prepare.add_argument("--backup", type=Path, required=True, help="new backup file; never overwritten")
     init = sub.add_parser("initialize_run")
     init.add_argument("--config", type=Path, help="YAML run settings; explicit CLI options take precedence")
     init.add_argument("--output", type=Path, required=True)
@@ -333,7 +336,15 @@ def _run_isolated(config: IsolatedRunConfig):
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_run_args(build_parser(), argv)
-        if args.command == "initialize_run":
+        if args.command == "prepare-run-sqlite":
+            from .sqlite_state import prepare_run_database
+            try:
+                result = prepare_run_database(args.db, args.backup)
+            except sqlite3.Error as exc:
+                raise translate_database_error(exc) from exc
+            except OSError as exc:
+                raise translate_filesystem_error(exc) from exc
+        elif args.command == "initialize_run":
             kwargs = vars(args).copy()
             kwargs.pop("command")
             kwargs.pop("config")

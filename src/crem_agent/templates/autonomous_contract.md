@@ -301,6 +301,10 @@ and keep its incident detail even at `remaining` `0`. The service records budget
 exhaustion separately as run state, so `ERROR` never hides it and `BUDGET_EXHAUSTED` never
 hides a failure.
 
+If a tool reports `DATABASE_CORRUPT` or `DATABASE_POLICY_REQUIRED`, end the provider
+turn immediately for operator review. Do not retry, repair files, or call `stop_run`:
+the database may be unsafe to write and the service preserves its existing state.
+
 If a tool reports `IMMUTABLE_PROTOCOL_DRIFT`, a frozen run input, docking protocol, or
 the deterministic source changed outside your control. Do not investigate it, retry it,
 or work around it: it is an operator-side integrity failure you are forbidden to repair.

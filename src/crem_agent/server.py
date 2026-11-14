@@ -22,8 +22,9 @@ from .cli_support import (CLIError, StructuredArgumentParser, error_envelope,
                           safe_message, translate_database_error,
                           translate_filesystem_error)
 from .config import PropertyLimits, RunConfig
-from .errors import AgentToolError, ConfigurationError, DockingBackendError
+from .errors import AgentToolError, ConfigurationError, DatabaseCorruptionError, DockingBackendError
 from .rpc import DEFAULT_SOCKET, encode_message, recv_message
+from .sqlite_state import check_quarantine, corruption_error, quarantine_database
 from .service import AgentService
 from .tool_api import (ALLOWED_TOOLS, RUNNER_MANAGED_TOOLS, dispatch_tool,
                        tool_mutates, validate_tool_params)
@@ -116,6 +117,7 @@ class AgentRPCServer:
         self.source_sha256 = source_tree_sha256(source_root)
         self._locks: dict[str, threading.RLock] = {}
         self._services: dict[str, AgentService] = {}
+        self._database_failures: dict[str, DatabaseCorruptionError] = {}
         self._registry_lock = threading.Lock()
         self._dispatch_context = threading.local()
         self._server: _ThreadingUnixServer | None = None
@@ -160,6 +162,9 @@ class AgentRPCServer:
         except FileNotFoundError as exc:
             raise ConfigurationError(f"unknown run ID: {run_id}") from exc
         with self._registry_lock:
+            if run_id in self._database_failures:
+                raise self._database_failures[run_id]
+            check_quarantine(db_path)
             lock = self._locks.setdefault(run_id, threading.RLock())
             service = self._services.get(run_id)
             if service is None:
@@ -214,6 +219,8 @@ class AgentRPCServer:
             tool not in BOUNDARY_TOOLS and tool_mutates(tool, params)
         )
         with lock:
+            if run_id in self._database_failures:
+                raise self._database_failures[run_id]
             if (self.management_token is not None and mutates
                     and tool not in RUNNER_MANAGED_TOOLS):
                 service.authorize_agent_session(
@@ -232,6 +239,10 @@ class AgentRPCServer:
                 else:
                     result = dispatch_tool(service, tool, params, isolated=True)
             except Exception as exc:
+                error = corruption_error(exc)
+                if error is not None:
+                    self._quarantine(run_id, error)
+                    raise error from exc
                 if self.after_dispatch is not None and mutates:
                     self._run_after_dispatch(run_id, tool, params)
                 if isinstance(exc, DockingBackendError):
@@ -255,6 +266,11 @@ class AgentRPCServer:
             self._notify_progress("completed", run_id, tool, params, service)
             return result, warnings
 
+    def _quarantine(self, run_id, error):
+        with self._registry_lock:
+            self._database_failures.setdefault(run_id, error)
+        quarantine_database(self.store.db_path(run_id), error)
+
     def _notify_progress(self, phase: str, run_id: str, tool: str, params: dict,
                          service: AgentService, error: Exception | None = None) -> None:
         if self.progress_callback is None:
@@ -267,7 +283,11 @@ class AgentRPCServer:
     def _run_after_dispatch(self, run_id: str, tool: str, params: dict) -> dict[str, str] | None:
         try:
             self.after_dispatch(run_id, tool, params)
-        except Exception:
+        except Exception as exc:
+            error = corruption_error(exc)
+            if error is not None:
+                self._quarantine(run_id, error)
+                raise error from exc
             _log_sanitized_exception("post-dispatch analysis snapshot refresh failed")
             return {
                 "code": "ANALYSIS_SNAPSHOT_STALE",
@@ -289,6 +309,21 @@ class AgentRPCServer:
             if warnings:
                 response["warnings"] = warnings
             return response
+        except (sqlite3.Error, DatabaseCorruptionError) as exc:
+            error = corruption_error(exc)
+            if error is None:
+                _log_sanitized_exception("unhandled SQLite RPC failure")
+                return {"ok": False, "error": "InternalServiceError", "message": "internal deterministic service error"}
+            if isinstance(request, dict):
+                run_id = request.get('run_id')
+                try:
+                    path = self.store.db_path(validate_run_id(run_id))
+                except (ConfigurationError, FileNotFoundError):
+                    pass
+                else:
+                    self._quarantine(run_id, error)
+            logging.getLogger(__name__).error("run database quarantined incident=%s sqlite=%s", error.details['incident_id'], sqlite3.sqlite_version)
+            return {"ok": False, "error": error.error_code, "message": str(error), "details": error.details}
         except AgentToolError as exc:
             message = str(exc)
             if self.response_transform is not None:
