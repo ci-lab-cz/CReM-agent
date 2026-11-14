@@ -48,15 +48,17 @@ def test_progress_separates_parent_gain_from_global_progress(repo, direction, si
     assert updated['iteration_best_raw_score_before'] == sign * 10
 
 
-def test_docking_returns_authoritative_batch_summary_and_retry(repo):
+def test_docking_omits_progress_and_preserves_invocation_accounting(repo, monkeypatch):
     add_seed(repo)
     repo.start_iteration()
     mol_id = add_candidate(repo, 1, 'CCCO')
+    monkeypatch.setattr(repo, 'docking_progress', lambda *args: pytest.fail('automatic progress was computed'))
     result = dock_pending(repo, 1, 1, 'qvina', FakeDockingAdapter())
-    assert result['progress'] == repo.docking_progress(1, [mol_id])
+    assert 'progress' not in result
+    assert result['invocation'] == dict(selected=1, newly_completed_successful=1, newly_completed_failed=0, still_pending=0)
     retry = dock_pending(repo, 1, 1, 'qvina', FakeDockingAdapter())
-    assert retry['progress']['scope'] == 'iteration'
-    assert retry['progress']['total_candidates'] == 1
+    assert 'progress' not in retry
+    assert retry['invocation'] == dict(selected=0, newly_completed_successful=0, newly_completed_failed=0, still_pending=0)
 
 
 def test_seed_summary_has_no_fabricated_parent_comparisons(repo):
@@ -84,3 +86,43 @@ def test_pending_and_truncation_are_derived_from_records(repo):
     assert len(result['candidates']) == 20
     assert result['candidates_truncated'] is True
     assert not repo.docking_progress(1, [])['candidates']
+
+
+def test_seed_docking_and_completed_seed_retry_omit_progress(repo, monkeypatch):
+    from crem_agent.service import AgentService
+    with connect(repo.path) as conn:
+        conn.execute('UPDATE run_metadata SET n_seeds=1')
+    add_seed(repo, score=None)
+    service = AgentService(repo.path)
+    monkeypatch.setattr(service.repo, 'docking_progress', lambda *args: pytest.fail('automatic progress was computed'))
+    result = service.dock_seeds(fake=True)
+    assert 'progress' not in result and result['invocation']['newly_completed_successful'] == 1
+    retry = service.dock_seeds(fake=True)
+    assert 'progress' not in retry and retry['already_complete']
+    assert retry['invocation']['selected'] == 0
+
+
+def test_manifest_does_not_advertise_automatic_progress():
+    from crem_agent.autonomous import _tool_manifest
+    note = _tool_manifest()['tools']['dock_pending']['notes']
+    assert 'progress separates' not in note
+    assert 'DockingBackendError' in note and 'incident ID' in note
+
+
+def test_invocation_accounting_keeps_failures_and_pending_retries_separate(repo, monkeypatch):
+    with connect(repo.path) as conn:
+        conn.execute('UPDATE run_metadata SET max_dock_batch=3')
+    add_seed(repo)
+    repo.start_iteration()
+    ids = [add_candidate(repo, 1, smi) for smi in ('CCCO', 'CCCCO', 'CCCCCO')]
+    monkeypatch.setattr(repo, 'docking_progress', lambda *args: pytest.fail('automatic progress was computed'))
+    first = dock_pending(repo, 1, 1, 'qvina', FakeDockingAdapter(
+        failures={ids[1]}, transient_failures={ids[2]}))
+    assert 'progress' not in first
+    assert first['invocation'] == dict(selected=3, newly_completed_successful=1,
+                                      newly_completed_failed=1, still_pending=1)
+    retry = dock_pending(repo, 1, 1, 'qvina', FakeDockingAdapter())
+    assert 'progress' not in retry
+    assert retry['invocation'] == dict(selected=1, newly_completed_successful=1,
+                                      newly_completed_failed=0, still_pending=0)
+    assert repo.generated_success_count() == 2

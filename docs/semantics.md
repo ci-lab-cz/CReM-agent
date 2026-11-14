@@ -152,29 +152,13 @@ equality requirement is imposed.
 All known SMILES, pending states, successful budget, incomplete iteration, and the latest
 immutable state snapshot are reconstructed from SQLite.
 
-### Docking-batch progress
+### Docking invocation accounting
 
-`dock_pending` and `dock_seeds` return a compact `progress` summary derived from
-one authoritative SQLite read, without additional persisted counters. Gains are
-optimization-oriented: positive means improvement for either score direction.
-Per-candidate fields report gain over the primary parent, strict improvement over
-`agent_iterations.best_score_before`, and gain over that fixed pre-iteration best.
-For link paths, the reference is the best-scoring primary parent or explicitly linked
-`second_source_id` molecule across the path. Missing references produce null gains.
-Seed and generated best raw scores are reported separately across the entire run.
-
-Counts of improved, unchanged and worsened candidates compare against the primary
-parent; failed, pending, not-docked and uncomparable counts are separate. The
-`beat_iteration_best` count is an additional, overlapping diagnostic. A large gain
-over a weak parent can therefore coexist with no improvement over the incumbent.
-Gains within the shared 1e-6 numerical tie tolerance are unchanged. Seeds have no
-parent-relative gain.
-
-Normal responses cover IDs attempted by that docking call (`scope: batch`). An
-already-complete retry returns iteration-wide feedback (`scope: iteration`), since
-no new batch was attempted. Counts cover the full scope; per-molecule details are
-limited to 20 records in molecule-ID order, with `candidates_truncated` indicating
-additional records. Detailed molecule results remain available through existing tools.
+`dock_pending` and `dock_seeds` return allocation and docking outcome counts, without
+an automatic score-progress summary. The `invocation` section reports selected IDs,
+newly completed successes/failures and still-pending molecules from the attempted IDs'
+authoritative outcomes. An already-complete retry reports zero selected and newly
+completed evaluations. Scores and search diagnostics remain available on demand.
 
 ### Live search diagnostics
 
@@ -251,6 +235,5 @@ The response is limited to 8 KiB of compact JSON (ASCII-escaped transport repres
 Aggregates and definitions take priority over detail groups; whole trailing groups are
 omitted with explicit total/returned/omitted counts. Identifiers and evidence are never
 silently shortened. The full diagnostic is requested on demand, not injected into every
-prompt. Batch feedback keeps its existing attempted-ID scope and adds an `invocation`
-section distinguishing selected IDs, newly completed successes/failures, and pending
-rows. An empty retry has zero new completions and explicitly iteration-wide progress.
+prompt. Docking invocation accounting retains its attempted-ID scope; an empty retry
+reports zero selected IDs and new completions.

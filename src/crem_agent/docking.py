@@ -369,7 +369,6 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
                 return {
                     "allocation": allocation.__dict__, "successful": 0, "failed": 0,
                     "pending_transient": 0, "already_complete": True,
-                    "progress": repo.docking_progress(iteration),
                     "invocation": {"selected": 0, "newly_completed_successful": 0,
                                    "newly_completed_failed": 0, "still_pending": 0},
                 }
@@ -401,10 +400,15 @@ def dock_pending(repo: RunRepository, iteration: int, ncpu: int, backend: str, a
                     (allocation.ncpu_per_complex, allocation.dock_in_parallel, iteration),
                 )
                 repo._reconcile_iteration_docking_counts(conn, iteration)
-    progress = repo.docking_progress(iteration, mol_ids)
+    from .progress import finite_score
+    selected = set(mol_ids)
+    with connect(repo.path, readonly=True) as conn:
+        outcomes = [row for row in conn.execute(
+            "SELECT id,docking_status,docking_score FROM mols WHERE iteration=?", (iteration,)
+        ) if row["id"] in selected]
     return {"allocation": allocation.__dict__, "successful": successes, "failed": failures,
-            "pending_transient": transient, "progress": progress,
+            "pending_transient": transient,
             "invocation": {"selected": len(mol_ids),
-                           "newly_completed_successful": progress["successful_scored_evaluations"],
-                           "newly_completed_failed": progress["counts"]["failed"],
-                           "still_pending": progress["counts"]["pending"]}}
+                           "newly_completed_successful": sum(row["docking_status"] == "SUCCESS" and finite_score(row["docking_score"]) for row in outcomes),
+                           "newly_completed_failed": sum(row["docking_status"] == "FAILED" for row in outcomes),
+                           "still_pending": sum(row["docking_status"] == "PENDING" for row in outcomes)}}

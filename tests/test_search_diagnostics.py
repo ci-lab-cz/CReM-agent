@@ -219,12 +219,13 @@ def test_invocation_scope_preserves_transient_pending_and_empty_retry(history):
     first=dock_pending(repo,1,1,'qvina',FakeDockingAdapter(transient_failures={b}))
     assert first['invocation']==dict(selected=2,newly_completed_successful=1,newly_completed_failed=0,still_pending=1)
     second=dock_pending(repo,1,1,'qvina',FakeDockingAdapter())
-    assert [r['mol_id'] for r in second['progress']['candidates']]==[b]
+    assert 'progress' not in first and 'progress' not in second
+    assert second['invocation']==dict(selected=1,newly_completed_successful=1,newly_completed_failed=0,still_pending=0)
     assert second['invocation']['selected']==1
     retry=dock_pending(repo,1,1,'qvina',FakeDockingAdapter())
-    assert retry['progress']['scope']=='iteration'
+    assert 'progress' not in retry
     assert retry['invocation']['newly_completed_successful']==0
-    assert retry['progress']['total_candidates']==2
+    assert repo.search_diagnostics()['recent_outcomes']['successful_scored']==2
 
 
 @pytest.mark.parametrize('status',['FAILED','ABORTED','DOCKING'])
