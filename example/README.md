@@ -74,3 +74,57 @@ for a fresh experiment. Progress and backend-error logs are written below
 `STATE_ROOT/<run-id>/logs/`; the disposable workspace may be removed after the
 run. Network remains available for the subscription client, but filesystem
 visibility is limited to the isolated namespace.
+
+## Disposable SQLite lifecycle stress
+
+On an allocated compute node, use the service Python environment and candidate source:
+
+```bash
+PYTHONPATH=/path/to/candidate/src python /path/to/candidate/example/sqlite_lifecycle_stress.py \
+  --root /local/scratch/NEW-sqlite-test
+PYTHONPATH=/path/to/candidate/src python /path/to/candidate/example/sqlite_lifecycle_stress.py \
+  --root /persistent/test/NEW-sqlite-test --snapshot-root /local/scratch/NEW-snapshots
+```
+
+Each root must be absent. Existing directories are refused; real run databases are never
+inputs. Retain the generated `report.json` and synthetic databases for inspection.
+The test compares the original WAL/FULL connection policy with scoped-close
+DELETE/EXTRA: 120 synthetic state transactions, 360 indexed provider-history events,
+240 reads, 20 backups and 20 passive checkpoint requests per policy (a no-op for
+rollback mode). It checks source/snapshot integrity and transactional consistency.
+Reports include runtime/source identities, errors and elapsed time. Use fresh roots
+for repetitions. Neither case opens production databases or repairs historical runs.
+
+For a two-node PBS allocation, also run:
+
+```bash
+PYTHONPATH=/path/to/candidate/src python /path/to/candidate/example/sqlite_multinode_smoke.py \
+  --root /persistent/test/NEW-two-node-test
+```
+
+Request two distinct nodes (`select=2:ncpus=1:mem=1gb`, `place=scatter`). The harness
+uses `pbsdsh` only within that allocation to verify cross-node exclusive read/write
+blocking, consistent concurrent reads, recovery after an uncommitted writer exits,
+and a subsequent committed write. Retain its report and synthetic database.
+Run these workloads on compute nodes, never on the login node. Successful synthetic
+tests do not prove the cause of historical corruption, physical power-loss safety,
+or every scheduler/storage behavior.
+
+Validation on 2026-11-14 used allocated compute nodes only, SQLite 3.53.4:
+
+| Synthetic workload (120 transactions) | WAL/FULL median | DELETE/EXTRA median |
+| --- | ---: | ---: |
+| Local XFS, three repetitions | 0.270 s | 0.372 s |
+| Ceph source, local XFS snapshots, three repetitions | 0.321 s | 1.105 s |
+
+All cases passed integrity and transaction checks (PBS job 20729). The Ceph case
+was about 244% slower; synchronization overhead must be considered when interpreting
+campaign timing. These are small synthetic workloads, not docking benchmarks.
+PBS job 20730 passed two-node checks on `pbs-mom4`/`pbs-mom5`: exclusive reads/writes
+blocked, 250 reader checks stayed consistent, an uncommitted writer exited with 17,
+normal recovery retained committed version 101, and a subsequent write committed 102.
+The original corruption was not reproduced and historical databases were not repaired.
+Reports remain in the disposable test roots `sqlite-rollback-verified-4pps1aqc` and
+`sqlite-two-node-m8ikzde6` under the cluster's test storage. Early harness attempts
+failed because PBS routes child output/status differently from ordinary subprocesses;
+the final harness uses explicit child report files and a local worker exit-status wrapper.

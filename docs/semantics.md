@@ -138,7 +138,7 @@ names are resolved once with `shutil.which()` and their absolute path, hash, and
 version are recorded; OCI images must be digest-pinned.
 
 Production initialization builds a hidden sibling run directory and publishes it with one
-atomic rename, only after metadata, inputs, protocol, optional seeds, SQLite WAL, and
+atomic rename, only after metadata, inputs, protocol, optional seeds, SQLite state, and
 provenance all validate. Same-user initialization similarly publishes a completed sibling
 SQLite database with `os.replace()`.
 
@@ -151,6 +151,44 @@ equality requirement is imposed.
 
 All known SMILES, pending states, successful budget, incomplete iteration, and the latest
 immutable state snapshot are reconstructed from SQLite.
+
+### Run SQLite durability and failure handling
+
+Private run databases use rollback `journal_mode=DELETE` and writer
+`synchronous=EXTRA`. The extra synchronization covers rollback-journal deletion.
+The immutable shared CReM fragment database has a separate, unchanged policy.
+Connections returned by `schema.connect` commit or roll back on context exit and
+then close, including exceptional exits and failed setup. Borrowed repository
+connections remain owned by their callers. Backup/export connections close before
+publication; exports retain their consistent read transaction until collected.
+
+Service startup checks database integrity, including indexes. SQLite performs normal
+hot rollback-journal recovery after interruption; journals must never be removed
+manually. Detected corruption creates a private persistent quarantine marker and
+returns non-retryable `DATABASE_CORRUPT`. Subsequent service requests and restarts
+remain blocked pending operator review. The runner preserves this error rather than
+retrying it or changing the scientific stop reason. Preserve the database, sidecars,
+quarantine marker and logs; this feature does not repair corrupted runs.
+
+Existing WAL databases fail closed with `DATABASE_POLICY_REQUIRED`. With **all**
+services, runners, monitoring and analysis connections stopped, an operator can run:
+
+```bash
+crem-agent prepare-run-sqlite --db /state/RUN/run.sqlite --backup /backups/RUN-before-policy.sqlite
+```
+
+The command checks the database role and integrity under an exclusive lock, creates
+a new verified backup without overwriting existing files, and converts the original
+to DELETE mode. It does not repair/reindex, change scientific rows, or bypass frozen
+runtime/source validation on resume. Keep the backup and follow the normal compatible
+resume procedure. Never use this command on the shared fragment database.
+
+Rollback mode avoids WAL's same-host shared-memory requirement, but still requires
+reliable filesystem locking, synchronization and atomic file operations. All clients
+must honor SQLite locking; independent replicas need separate run databases. Full
+startup integrity checks and stronger synchronization add I/O cost. These changes
+reduce known risks; they do not establish the cause of historical corruption or prove
+resilience to every storage/power failure. Validate the actual target filesystem.
 
 ### Docking invocation accounting
 
