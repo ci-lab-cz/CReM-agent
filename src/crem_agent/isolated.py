@@ -19,7 +19,7 @@ import tempfile
 import time
 import traceback
 import venv
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -1242,8 +1242,8 @@ def _wait_for_service(socket_path: Path, run_id: str, process: multiprocessing.P
     raise StateError(f"job-local deterministic service did not become ready{detail}") from last_error
 
 
-def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = None
-               ) -> tuple[int, dict | None]:
+@contextmanager
+def _private_bwrap_command(command, private_bwrap_args):
     actual_command = command
     pass_fds: tuple[int, ...] = ()
     arguments_fd = None
@@ -1263,6 +1263,9 @@ def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = Non
                 if written <= 0:
                     raise OSError("private Bubblewrap argument pipe made no progress")
                 view = view[written:]
+        except BaseException:
+            os.close(arguments_fd)
+            raise
         finally:
             os.close(write_fd)
         # Apply private options after the shared builder's --clearenv and public
@@ -1274,13 +1277,19 @@ def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = Non
         ]
         pass_fds = (arguments_fd,)
     try:
+        yield actual_command, pass_fds
+    finally:
+        if arguments_fd is not None:
+            os.close(arguments_fd)
+
+
+def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = None
+               ) -> tuple[int, dict | None]:
+    with _private_bwrap_command(command, private_bwrap_args) as (actual_command, pass_fds):
         process = subprocess.Popen(
             actual_command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             pass_fds=pass_fds,
         )
-    finally:
-        if arguments_fd is not None:
-            os.close(arguments_fd)
     envelope_lines = None
     try:
         assert process.stdout is not None
