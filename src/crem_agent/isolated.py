@@ -92,6 +92,7 @@ class IsolatedRunConfig:
     input_seeds: Path | None = None
     bwrap_executable: Path | None = None
     agent_credentials_file: Path | None = None
+    claude_oauth_token_file: Path | None = None
     max_agent_turns: int = 0
     max_stalled_turns: int = 3
     rollover_context_tokens: int = 0
@@ -99,6 +100,19 @@ class IsolatedRunConfig:
     claude_tools: str = "Bash,Read,Write"
 
     def validate(self) -> None:
+        if self.claude_oauth_token_file is not None and (
+            self.agent != 'claude' or self.agent_credentials_file is not None
+        ):
+            raise ConfigurationError('Claude token file requires --agent claude and cannot be combined with --agent-credentials-file')
+        if self.claude_oauth_token_file is not None:
+            source = self.claude_oauth_token_file.expanduser().resolve()
+            inputs = [*(self.scientific_inputs or {}).values(), self.input_seeds,
+                      self.run_config.seed_poses, self.run_config.input_seed_smiles,
+                      self.run_config.docking_config, self.run_config.receptor]
+            if isinstance(self.run_config.protonation, (str, Path)):
+                inputs.append(Path(self.run_config.protonation))
+            if any(value is not None and Path(value).expanduser().resolve() == source for value in inputs):
+                raise ConfigurationError('Claude token source cannot also be a scientific input')
         validate_run_id(self.run_id)
         self.run_config.validate()
         AutonomousConfig(
@@ -412,7 +426,8 @@ def _prepare_provider_directory(path: Path) -> None:
 
 def prepare_provider_home(agent: str, destination: Path, *,
                           credential_source_home: Path | None = None,
-                          credential_source_file: Path | None = None) -> None:
+                          credential_source_file: Path | None = None,
+                          token_auth: bool = False) -> None:
     if agent not in {"claude", "codex"}:
         raise ConfigurationError("provider home requires Claude or Codex")
     if destination.parent.is_symlink() or not destination.parent.is_dir():
@@ -431,6 +446,10 @@ def prepare_provider_home(agent: str, destination: Path, *,
     destination.mkdir(mode=0o700)
     target = _provider_credential_path(agent, destination)
     _prepare_provider_directory(target.parent)
+    if token_auth:
+        if agent != 'claude' or credential_source_file is not None:
+            raise ConfigurationError('invalid token-auth provider home')
+        return  # Token stays outside mounted homes; no host history/config/auth copy.
     source = (credential_source_file.expanduser().absolute()
               if credential_source_file is not None
               else _provider_credential_path(agent, source_home))
@@ -494,10 +513,12 @@ def _record_provider_home(run_dir: Path, config: IsolatedRunConfig,
         "model": config.model,
         "provider_home_path": str(home),
         "provider_home_created_fresh": True,
-        "provider_home_source": "fresh-with-private-auth-copy",
+        "provider_home_source": "fresh-with-external-token" if config.claude_oauth_token_file else "fresh-with-private-auth-copy",
         "provider_home_reused_from_other_run": False,
         "reusable_for_other_runs": False,
-        "auth_mode": "run-private-credential-copy",
+        "auth_mode": "claude-setup-token" if config.claude_oauth_token_file else "run-private-credential-copy",
+        "claude_oauth_token_file": (str(config.claude_oauth_token_file.expanduser().absolute())
+                                    if config.claude_oauth_token_file else None),
         "agent_credentials_file": (str(config.agent_credentials_file.expanduser().absolute())
                                    if config.agent_credentials_file is not None else None),
         "sandbox_mode": "same-user-bubblewrap",
@@ -1214,6 +1235,13 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         if config.effort:
             child.extend(("--effort", config.effort))
     command.extend(("--chdir", "/workspace/work", "--", *child))
+    if config.claude_oauth_token_file is not None:
+        source = config.claude_oauth_token_file.expanduser().resolve(strict=True)
+        for index, option in enumerate(command[:command.index('--')]):
+            if option in {'--bind', '--ro-bind'}:
+                exposed = Path(command[index+1]).resolve()
+                if source == exposed or source.is_relative_to(exposed):
+                    raise ConfigurationError('Claude token source would be visible inside the sandbox; move it outside mounted resources')
     return command
 
 
@@ -1333,12 +1361,18 @@ def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = Non
 
 
 def _run_sandbox_preflight_command(command: list[str], purpose: str, *,
-                                   timeout: float = 30, check: bool = True) -> subprocess.CompletedProcess:
+                                   timeout: float = 30, check: bool = True,
+                                   oauth_token: str | None = None) -> subprocess.CompletedProcess:
+    from .claude_auth import TOKEN_ENV, SCRUB_ENV
+    private = ['--setenv', TOKEN_ENV, oauth_token, '--setenv', SCRUB_ENV, '1'] if oauth_token else None
     try:
-        completed = subprocess.run(
-            command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=timeout, check=False,
-        )
+        with _private_bwrap_command(command, private) as (actual, descriptors):
+            completed = subprocess.run(
+                actual, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=timeout, check=False, pass_fds=descriptors,
+            )
+        if oauth_token and completed.stdout:
+            completed.stdout = completed.stdout.replace(oauth_token, 'REDACTED')
     except (OSError, subprocess.SubprocessError) as exc:
         raise ConfigurationError(f"isolated {purpose} preflight could not run") from exc
     if check and completed.returncode != 0:
@@ -1361,6 +1395,10 @@ def preflight_isolated_provider(config: IsolatedRunConfig, sandbox: Path,
                                 provider_home: Path, provider_runtime: ProviderRuntime,
                                 bwrap: Path) -> dict:
     """Exercise the production mount policy before any authoritative run exists."""
+    from .claude_auth import read_subscription_token
+    oauth_token = read_subscription_token(config.claude_oauth_token_file) if config.claude_oauth_token_file else None
+    token_options = {'oauth_token': oauth_token} if oauth_token else {}
+
     temporary = _reset_private_directory(sandbox / "preflight")
     try:
         inputs = _ensure_directory(temporary / "inputs")
@@ -1431,10 +1469,11 @@ for path in sys.argv[1:]:
                 *base, child=subscription_status_command(config.agent, provider_command)
             ),
             f"{config.agent}-authentication",
-            check=False,
+            check=False, **token_options,
         )
         try:
-            validate_subscription_status(config.agent, auth.returncode, auth.stdout or "")
+            validate_subscription_status(config.agent, auth.returncode, auth.stdout or "",
+                                         token_auth=bool(oauth_token))
         except ConfigurationError as exc:
             raise _SubscriptionPreflightError(str(exc)) from exc
         if config.agent == "claude":
@@ -1447,7 +1486,7 @@ for path in sys.argv[1:]:
                     "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
                     "--tools", "", "--model", config.model, "Reply OK.",
                 ]),
-                "claude-generation-authentication", timeout=120, check=False,
+                "claude-generation-authentication", timeout=120, check=False, **token_options,
             )
             output = probe.stdout or ""
             authentication_failure = any(marker in output.lower() for marker in (
@@ -1470,7 +1509,10 @@ for path in sys.argv[1:]:
                         "Claude subscription could not complete an authenticated request"
                     )
                 raise ConfigurationError("isolated Claude authentication probe failed")
-        return {"provider_cli_version": (version.stdout or "").strip()[:200]}
+        result = {"provider_cli_version": (version.stdout or "").strip()[:200]}
+        if oauth_token:
+            result['oauth_token_sha256'] = hashlib.sha256(oauth_token.encode()).hexdigest()
+        return result
     finally:
         if temporary.is_dir() and not temporary.is_symlink():
             _remove_private_directory(temporary)
@@ -1480,6 +1522,9 @@ def _preflight_resumed_provider(config: IsolatedRunConfig, sandbox: Path,
                                 provider_home: Path, provider_runtime: ProviderRuntime,
                                 bwrap: Path, *, prefer_source: bool = False) -> dict:
     """Validate a private copy before replacing one run's approved credential."""
+    if config.claude_oauth_token_file is not None:
+        return preflight_isolated_provider(config, sandbox, provider_home, provider_runtime, bwrap)
+
     temporary = Path(tempfile.mkdtemp(prefix=".credential-recovery-", dir=sandbox))
     try:
         recovered_from_host = False
@@ -1555,6 +1600,17 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
         # Ownership is validated before consulting persistent authentication provenance.
         _verify_provider_home(run_dir, config)
         record = json.loads(_provider_home_manifest_path(run_dir).read_text(encoding="utf-8"))
+        saved_token_source = record.get('claude_oauth_token_file')
+        token_mode = record.get('auth_mode') == 'claude-setup-token'
+        if token_mode:
+            if config.agent_credentials_file is not None:
+                raise ConfigurationError('existing token-auth run cannot switch to credential-file authentication')
+            if config.claude_oauth_token_file is None:
+                if not isinstance(saved_token_source, str) or not Path(saved_token_source).is_absolute():
+                    raise ConfigurationError('invalid persisted Claude token source')
+                config = replace(config, claude_oauth_token_file=Path(saved_token_source))
+        elif config.claude_oauth_token_file is not None:
+            raise ConfigurationError('existing credential-auth run cannot switch authentication mode; use a fresh run ID')
         if config.agent_credentials_file is not None:
             credential_source_changed = (
                 str(config.agent_credentials_file.expanduser().absolute())
@@ -1567,6 +1623,10 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
                     raise ConfigurationError("invalid persisted provider credential source")
                 config = replace(config, agent_credentials_file=Path(source))
     try:
+        if config.claude_oauth_token_file is not None:
+            from .claude_auth import read_subscription_token, require_subprocess_scrubbing
+            read_subscription_token(config.claude_oauth_token_file)
+            require_subprocess_scrubbing(provider.resolve())
         _claim_sandbox(sandbox, config.run_id, state_root)
         for name in (
             "work", "state", "analysis-env", "provider-home", "runtime",
@@ -1583,7 +1643,8 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             if provider_home.is_symlink():
                 raise ConfigurationError("provider home may not be a symlink")
             prepare_provider_home(config.agent, provider_home,
-                                  credential_source_file=config.agent_credentials_file)
+                                  credential_source_file=config.agent_credentials_file,
+                                  **({"token_auth": True} if config.claude_oauth_token_file else {}))
         provider_preflight_metadata = {}
         if fresh_run:
             provider_preflight_metadata = preflight_isolated_provider(
@@ -1594,10 +1655,13 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
                 config, sandbox, provider_home, provider_runtime, bwrap,
                 prefer_source=credential_source_changed,
             )
-            if config.agent_credentials_file is not None:
+            if config.agent_credentials_file is not None or config.claude_oauth_token_file is not None:
                 manifest = _provider_home_manifest_path(run_dir)
                 record = json.loads(manifest.read_text(encoding="utf-8"))
-                record["agent_credentials_file"] = str(config.agent_credentials_file.expanduser().absolute())
+                if config.claude_oauth_token_file is not None:
+                    record['claude_oauth_token_file'] = str(config.claude_oauth_token_file.expanduser().absolute())
+                else:
+                    record["agent_credentials_file"] = str(config.agent_credentials_file.expanduser().absolute())
                 temporary = None
                 try:
                     with tempfile.NamedTemporaryFile(mode="w", dir=manifest.parent,
@@ -1642,7 +1706,8 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             def prepare_private_run(staging: Path) -> None:
                 staged_home = staging / "provider-home"
                 prepare_provider_home(config.agent, staged_home,
-                                      credential_source_home=provider_home)
+                                      credential_source_home=provider_home,
+                                      **({"token_auth": True} if config.claude_oauth_token_file else {}))
                 _record_provider_home(staging, config, final_home,
                                       provider_preflight_metadata)
 
@@ -1726,6 +1791,12 @@ def run_isolated(config: IsolatedRunConfig) -> dict:
             provider_runtime, bwrap,
         )
         private_args = ["--setenv", "CREM_AGENT_MANAGEMENT_TOKEN", management_token]
+        if config.claude_oauth_token_file is not None:
+            from .claude_auth import read_subscription_token, TOKEN_ENV
+            oauth_token = read_subscription_token(config.claude_oauth_token_file)
+            if hashlib.sha256(oauth_token.encode()).hexdigest() != provider_preflight_metadata.get('oauth_token_sha256'):
+                raise ConfigurationError('Claude token changed after preflight; retry with a stable token file')
+            private_args.extend(['--setenv', TOKEN_ENV, oauth_token])
         exit_code, result = _run_child(command, private_bwrap_args=private_args)
         if exit_code != 0:
             raise StateError(f"isolated autonomous agent exited with status {exit_code}")

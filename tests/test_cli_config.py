@@ -194,3 +194,14 @@ def test_credentials_file_yaml_and_cli_precedence(settings, tmp_path, monkeypatc
     assert captured[-1].agent_credentials_file == tmp_path / "profile/credentials.json"
     assert main([*arguments, "--agent-credentials-file", "selected.json"]) == 0
     assert captured[-1].agent_credentials_file == Path("selected.json")
+
+
+def test_claude_token_file_yaml_resolves_relative_and_cli_overrides(settings, tmp_path, monkeypatch):
+    settings.write_text(settings.read_text()+'claude_oauth_token_file: profile/subscription.token\n')
+    captured = []
+    monkeypatch.setattr('crem_agent.cli._run_isolated',lambda config:captured.append(config) or {})
+    args = ['isolated-run','--config',str(settings),'--agent','claude']
+    assert main(args) == 0
+    assert captured[-1].claude_oauth_token_file == tmp_path/'profile/subscription.token'
+    assert main([*args,'--claude-oauth-token-file','selected.token']) == 0
+    assert captured[-1].claude_oauth_token_file == Path('selected.token')

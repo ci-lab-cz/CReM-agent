@@ -1553,3 +1553,36 @@ def test_manifest_multistep_example_is_bounded_valid_and_kept_out_of_contract(tm
         assert guidance in notes
     contract = _contract("run-1", "crem-agent call --run run-1", tmp_path)
     assert "example-path-0001" not in contract and "<second_source_mol_id>" not in contract
+
+
+def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypatch,capsys):
+    from crem_agent.claude_auth import TOKEN_ENV,SCRUB_ENV
+    token='sk-ant-oat01-'+'synthetic_'*6
+    prefix,claude,client=_environment(tmp_path)
+    claude.write_text('test runtime '+SCRUB_ENV)
+    monkeypatch.setenv(TOKEN_ENV,token)
+    monkeypatch.setattr('crem_agent.autonomous._make_process_nondumpable',lambda:None)
+    monkeypatch.setattr('crem_agent.autonomous.shutil.which',lambda name:str(client) if name=='crem-agent' else None)
+    runner=AutonomousRunner(AutonomousConfig(run_id='token-run',agent='claude',model='sonnet',
+        workspace=tmp_path/'work',analysis_prefix=prefix,claude_executable=claude))
+    assert TOKEN_ENV not in os.environ and TOKEN_ENV not in runner.environment
+    class Input(io.StringIO):
+        def close(self):pass
+    class Process:
+        stdin=Input()
+        stdout=io.StringIO(json.dumps({'type':'result','session_id':'session-token-0001',
+                                      'result':'accidental '+token,'is_error':False})+'\n')
+        def wait(self,timeout=None):return 0
+    observed=[]
+    def launch(command,**kwargs):
+        assert token not in repr(command)
+        assert kwargs['env'][TOKEN_ENV]==token and kwargs['env'][SCRUB_ENV]=='1'
+        observed.append(True)
+        return Process()
+    monkeypatch.setattr('crem_agent.autonomous.subprocess.Popen',launch)
+    archived=[]
+    monkeypatch.setattr(runner,'_archive_provider_event',lambda session,event,*a,**kw:archived.append(event))
+    runner._run_turn({'model':'sonnet'},'scientific task')
+    assert observed and token not in capsys.readouterr().out
+    assert token not in runner.event_log.read_text()+json.dumps(archived)
+    assert token not in Process.stdin.getvalue()

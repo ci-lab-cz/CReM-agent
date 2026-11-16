@@ -42,7 +42,7 @@ def test_no_llm_api_dependencies():
     assert not any(name in project for name in ("openai", "anthropic", "litellm", "langchain"))
 
 
-def test_cli_has_no_api_key_or_token_options():
+def test_cli_has_no_api_keys_or_raw_tokens_only_explicit_subscription_token_file():
     option_strings = {
         option.lower()
         for action in build_parser()._actions
@@ -57,5 +57,6 @@ def test_cli_has_no_api_key_or_token_options():
             option_strings.update(
                 option.lower() for item in subparser._actions for option in item.option_strings
             )
+    assert '--claude-oauth-token-file' in option_strings
     assert not any(any(marker in option for marker in ("token", "api-key", "apikey", "api_key", "secret"))
-                   for option in option_strings)
+                   for option in option_strings - {'--claude-oauth-token-file'})

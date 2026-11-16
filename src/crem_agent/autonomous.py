@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import ConfigurationError, StateError
+from .claude_auth import TOKEN_ENV, token_environment, validate_subscription_token
 from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
                              summarize_provider_usage, usage_value)
 from .rpc import DEFAULT_SOCKET, call as rpc_call
@@ -81,7 +82,7 @@ def subscription_status_command(agent: str, executable: str | Path) -> list[str]
     raise ConfigurationError(f"unsupported autonomous agent provider: {agent}")
 
 
-def validate_subscription_status(agent: str, returncode: int, output: str) -> None:
+def validate_subscription_status(agent: str, returncode: int, output: str, *, token_auth: bool = False) -> None:
     """Validate provider status output without disclosing authentication material."""
     if agent == "codex":
         if returncode != 0 or "Logged in using ChatGPT" not in output:
@@ -97,8 +98,9 @@ def validate_subscription_status(agent: str, returncode: int, output: str) -> No
         raise ConfigurationError("could not verify Claude subscription authentication") from exc
     if not isinstance(status, dict) or returncode != 0 or not status.get("loggedIn"):
         raise ConfigurationError("Claude CLI is not logged in")
-    if (status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty"
-            or not status.get("subscriptionType")):
+    accepted_method = 'oauth_token' if token_auth else 'claude.ai'
+    if (status.get("authMethod") != accepted_method or status.get("apiProvider") != "firstParty"
+            or (not token_auth and not status.get("subscriptionType"))):
         raise ConfigurationError(
             "Claude CLI must be logged in through a Claude.ai subscription, not API or cloud-provider auth"
         )
@@ -682,10 +684,15 @@ def _session_id_from_event(event: object) -> str | None:
 
 class AutonomousRunner:
     def __init__(self, config: AutonomousConfig):
+        self.claude_oauth_token = os.environ.pop(TOKEN_ENV, None) if config.agent == 'claude' else None
+        if self.claude_oauth_token is not None:
+            validate_subscription_token(self.claude_oauth_token)
         self.management_token = os.environ.pop(_MANAGEMENT_TOKEN_ENV, None)
         if self.management_token is not None:
             if len(self.management_token) < 32:
                 raise ConfigurationError("runner management capability is invalid")
+            _make_process_nondumpable()
+        elif self.claude_oauth_token:
             _make_process_nondumpable()
         config.validate()
         self.config = config
@@ -704,6 +711,9 @@ class AutonomousRunner:
         if executable is None or not executable.is_file():
             raise ConfigurationError(f"{config.agent.title()} CLI executable was not found")
         self.agent_executable = executable.resolve()
+        if self.claude_oauth_token:
+            from .claude_auth import require_subprocess_scrubbing
+            require_subprocess_scrubbing(self.agent_executable)
         # Compatibility for direct callers/tests of the original Codex runner.
         self.codex_executable = self.agent_executable if config.agent == "codex" else None
         client = shutil.which("crem-agent")
@@ -921,7 +931,7 @@ class AutonomousRunner:
         try:
             completed = subprocess.run(
                 subscription_status_command(self.config.agent, self.agent_executable),
-                env=self.environment,
+                env={**self.environment, **token_environment(self.claude_oauth_token)},
                 cwd=self.workspace, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, timeout=30, check=False,
             )
@@ -930,7 +940,8 @@ class AutonomousRunner:
                 f"could not verify {self.config.agent.title()} subscription authentication"
             ) from exc
         validate_subscription_status(
-            self.config.agent, completed.returncode, completed.stdout or ""
+            self.config.agent, completed.returncode, completed.stdout or "",
+            token_auth=bool(self.claude_oauth_token),
         )
 
     def _preflight_claude_subscription(self) -> None:
@@ -1058,6 +1069,7 @@ class AutonomousRunner:
         if self.management_token is not None and session_token is None:
             session_token = secrets.token_urlsafe(32)
         turn_environment = dict(self.environment)
+        turn_environment.update(token_environment(self.claude_oauth_token))
         if session_token is not None:
             turn_environment[_AGENT_SESSION_TOKEN_ENV] = session_token
         try:
@@ -1111,6 +1123,7 @@ class AutonomousRunner:
                     )
                     event_key = f"{invocation_id}:{event_sequence}"
                     safe_event = _redact_exact_secret(_sanitize_event(event), session_token)
+                    safe_event = _redact_exact_secret(safe_event, self.claude_oauth_token)
                     recorded_at = utcnow()
                     archive_session = discovered_session or state.get("session_id")
                     if archive_session is None:

@@ -1873,3 +1873,158 @@ def test_missing_search_smiles_for_sdf_fails_before_provider_auth(tmp_path, monk
         run_isolated(config)
     assert not config.workspace_root.exists() or not list(config.workspace_root.iterdir())
     assert not config.state_root.exists()
+
+
+def test_token_mode_rejects_wrong_provider_or_mixed_credential_sources(tmp_path):
+    config = _isolated_config(tmp_path)
+    with pytest.raises(ConfigurationError,match='token file requires'):
+        replace(config,claude_oauth_token_file=tmp_path/'token').validate()
+    config = _isolated_config(tmp_path,agent='claude')
+    with pytest.raises(ConfigurationError,match='cannot be combined'):
+        replace(config,claude_oauth_token_file=tmp_path/'token',agent_credentials_file=tmp_path/'auth').validate()
+
+
+def test_token_preflight_requires_generation_and_never_copies_host_state(tmp_path,monkeypatch):
+    from crem_agent.claude_auth import read_subscription_token
+    import hashlib
+    token_file = tmp_path/'token'
+    token_file.write_text('sk-ant-oat01-'+'synthetic_'*6)
+    token_file.chmod(0o600)
+    config = replace(_isolated_config(tmp_path,agent='claude'),claude_oauth_token_file=token_file)
+    sandbox = tmp_path/'scratch'
+    sandbox.mkdir(exist_ok=True)
+    home = tmp_path/'home'
+    prepare_provider_home('claude',home,token_auth=True)
+    monkeypatch.setattr('crem_agent.isolated.build_bwrap_command',lambda *args,child=None:child)
+    calls = []
+    def run(command,purpose,**kwargs):
+        calls.append((purpose,kwargs))
+        if purpose == 'claude-capabilities':output='--tools --disable-slash-commands'
+        elif purpose == 'claude-authentication':
+            output=json.dumps({'loggedIn':True,'authMethod':'oauth_token','apiProvider':'firstParty'})
+        elif purpose == 'claude-generation-authentication':
+            output=json.dumps({'is_error':False,'result':'OK'})
+        else:output='test-version'
+        return SimpleNamespace(returncode=0,stdout=output)
+    monkeypatch.setattr('crem_agent.isolated._run_sandbox_preflight_command',run)
+    result = preflight_isolated_provider(config,sandbox,home,None,Path('/bwrap'))
+    token = read_subscription_token(token_file)
+    assert result['oauth_token_sha256'] == hashlib.sha256(token.encode()).hexdigest()
+    assert [purpose for purpose,kw in calls if 'oauth_token' in kw] == ['claude-authentication','claude-generation-authentication']
+    assert all(kw['oauth_token']==token for purpose,kw in calls if 'oauth_token' in kw)
+    assert list((home/'.claude').iterdir()) == []
+    # A status report alone never authorizes initialization.
+    def failed_generation(command,purpose,**kwargs):
+        if purpose == 'claude-generation-authentication':return SimpleNamespace(returncode=1,stdout='{"is_error":true,"result":"invalid bearer token"}')
+        return run(command,purpose,**kwargs)
+    monkeypatch.setattr('crem_agent.isolated._run_sandbox_preflight_command',failed_generation)
+    with pytest.raises(ConfigurationError,match='authentication probe failed'):
+        preflight_isolated_provider(config,sandbox,home,None,Path('/bwrap'))
+
+
+def test_resume_token_mode_reuses_home_without_credential_copy(tmp_path,monkeypatch):
+    config = replace(_isolated_config(tmp_path,agent='claude'),claude_oauth_token_file=tmp_path/'token')
+    home = tmp_path/'provider-home'
+    prepare_provider_home('claude',home,token_auth=True)
+    marker = home/'history'
+    marker.write_text('this run only')
+    monkeypatch.setattr('crem_agent.isolated._copy_auth_file',lambda *a:pytest.fail('token mode copied credentials'))
+    monkeypatch.setattr('crem_agent.isolated.preflight_isolated_provider',lambda *a:{'validated':True})
+    assert _preflight_resumed_provider(config,tmp_path,home,None,Path('/bwrap')) == {'validated':True}
+    assert marker.read_text() == 'this run only'
+    run_dir = config.state_root/config.run_id
+    (run_dir/'metadata').mkdir(parents=True)
+    _record_provider_home(run_dir,config,run_dir/'provider-home',{})
+    text = (run_dir/'metadata/provider-home.json').read_text()
+    assert json.loads(text)['auth_mode']=='claude-setup-token'
+    assert json.loads(text)['claude_oauth_token_file']==str(tmp_path/'token')
+
+
+@pytest.mark.parametrize('exposed', [False,True])
+def test_token_source_never_mounted_in_provider_sandbox(tmp_path,exposed):
+    config=_isolated_config(tmp_path,agent='claude')
+    sandbox=tmp_path/'scratch'
+    for name in ('work','tmp','analysis-env','tool-bin','runtime'):
+        (sandbox/name).mkdir(parents=True,exist_ok=True)
+    home=tmp_path/'provider-home'
+    home.mkdir()
+    inputs=tmp_path/'inputs'
+    inputs.mkdir()
+    snapshot=tmp_path/'snapshot'
+    snapshot.touch()
+    socket_dir=tmp_path/'socket-dir'
+    socket_dir.mkdir()
+    token_file=(home if exposed else tmp_path)/'subscription.token'
+    token_file.write_text('sk-ant-oat01-'+'synthetic_'*6)
+    token_file.chmod(0o600)
+    config=replace(config,claude_oauth_token_file=token_file)
+    runtime=ProviderRuntime(tmp_path/'claude','/workspace/tool/provider/claude',
+                            '/workspace/tool/provider/claude','native-executable')
+    args=(config,sandbox,socket_dir/'agent.sock',snapshot,inputs,home,runtime,Path('/bwrap'))
+    if exposed:
+        with pytest.raises(ConfigurationError,match='would be visible'):
+            build_bwrap_command(*args)
+    else:
+        command=build_bwrap_command(*args)
+        assert str(token_file) not in command
+        assert token_file.read_text() not in repr(command)
+
+
+def test_resume_restores_token_source_without_switching_auth_mode(tmp_path,monkeypatch):
+    from crem_agent.claude_auth import SCRUB_ENV
+    token_file=tmp_path/'source.token'
+    token_file.write_text('sk-ant-oat01-'+'synthetic_'*6)
+    token_file.chmod(0o600)
+    config=replace(_isolated_config(tmp_path,agent='claude'),claude_oauth_token_file=token_file)
+    run_dir=config.state_root/config.run_id
+    (run_dir/'metadata').mkdir(parents=True)
+    prepare_provider_home('claude',run_dir/'provider-home',token_auth=True)
+    _record_provider_home(run_dir,config,run_dir/'provider-home',{})
+    executable=tmp_path/'claude'
+    executable.write_text(SCRUB_ENV)
+    monkeypatch.setattr('crem_agent.isolated._regular_executable',lambda *a:executable)
+    monkeypatch.setattr('crem_agent.isolated.preflight_bwrap',lambda *a:None)
+    monkeypatch.setattr('crem_agent.isolated._bwrap_provenance',lambda *a:{})
+    monkeypatch.setattr('crem_agent.isolated.discover_provider_runtime',lambda *a:None)
+    monkeypatch.setattr('crem_agent.isolated._prepare_analysis_environment',lambda *a:None)
+    seen=[]
+    def preflight(actual,*a,**kw):
+        seen.append(actual.claude_oauth_token_file)
+        raise ConfigurationError('stopped after restored token source')
+    monkeypatch.setattr('crem_agent.isolated._preflight_resumed_provider',preflight)
+    with pytest.raises(ConfigurationError,match='restored token source'):
+        run_isolated(replace(config,claude_oauth_token_file=None))
+    assert seen==[token_file]
+    with pytest.raises(ConfigurationError,match='cannot switch'):
+        run_isolated(replace(config,claude_oauth_token_file=None,agent_credentials_file=tmp_path/'auth'))
+
+
+def test_token_cannot_be_archived_as_a_scientific_input(tmp_path):
+    config=_isolated_config(tmp_path,agent='claude')
+    source=tmp_path/'private.token'
+    config=replace(config,claude_oauth_token_file=source,scientific_inputs={'target_info.txt':source})
+    with pytest.raises(ConfigurationError,match='cannot also be a scientific input'):
+        config.validate()
+
+
+def test_token_preflight_failure_leaves_no_authoritative_run(tmp_path,monkeypatch):
+    from crem_agent.claude_auth import SCRUB_ENV
+    token_file=tmp_path/'account.token'
+    token_file.write_text('sk-ant-oat01-'+'synthetic_'*6)
+    token_file.chmod(0o600)
+    config=replace(_isolated_config(tmp_path,agent='claude'),claude_oauth_token_file=token_file)
+    executable=tmp_path/'claude'
+    executable.write_text(SCRUB_ENV)
+    monkeypatch.setattr('crem_agent.isolated._regular_executable',lambda *a:executable)
+    monkeypatch.setattr('crem_agent.isolated.preflight_bwrap',lambda *a:None)
+    monkeypatch.setattr('crem_agent.isolated._bwrap_provenance',lambda *a:{})
+    monkeypatch.setattr('crem_agent.isolated.discover_provider_runtime',lambda *a:None)
+    monkeypatch.setattr('crem_agent.isolated._prepare_analysis_environment',lambda *a:None)
+    def fail(*args):raise ConfigurationError('token authentication rejected')
+    monkeypatch.setattr('crem_agent.isolated.preflight_isolated_provider',fail)
+    monkeypatch.setattr('crem_agent.isolated.RunStore',lambda *a,**kw:pytest.fail('initialized with unusable token'))
+    with pytest.raises(ConfigurationError,match='token authentication rejected'):
+        run_isolated(config)
+    assert not (config.state_root/config.run_id).exists()
+    assert not list(config.workspace_root.glob('.init-*'))
+    assert not (config.workspace_root/('crem-agent-'+config.run_id)).exists()
