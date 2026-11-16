@@ -52,6 +52,9 @@ input:
   # - target_info.txt=./inputs/target_info.txt
 
 agent: claude
+# Optional subscription token from `claude setup-token`, in a private mode-0600 file.
+# Mutually exclusive with agent_credentials_file; keep the source outside sandbox mounts.
+# claude_oauth_token_file: /private/accounts/claude1.token
 model: sonnet
 effort: low
 seed: 9

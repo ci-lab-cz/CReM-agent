@@ -10,7 +10,9 @@ The agent runs through the user's interactive Codex/Claude subscription session.
 repository does not call hosted LLM APIs, use OpenAI/Anthropic SDKs, accept API-key
 options, or require an API billing account. Subscription authentication is never stored in
 run databases; isolated execution copies only the selected client's required subscription
-state into its private sandbox home.
+state into its private sandbox home. Claude also accepts an optional protected
+`--claude-oauth-token-file` from `claude setup-token`; see
+[subscription-token setup](docs/autonomous-runner.md#optional-claude-setup-token-authentication).
 
 ## Documentation
 

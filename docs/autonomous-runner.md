@@ -458,3 +458,62 @@ the same-user agent; the generated contract classifies the DB, deterministic cod
 docking inputs/protocol, CReM DB, and protonation image as logically read-only and
 forbids mutation outside typed tools. This is an advisory experimental boundary, not
 OS enforcement.
+
+## Optional Claude setup-token authentication
+
+Claude also supports subscription OAuth tokens generated with `claude setup-token`.
+See the [official authentication documentation](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token).
+Generate the token interactively outside CReM-agent and save only the token in a
+user-owned file with mode 0600, outside the repository, run workspace, provider home,
+and all other sandbox-mounted resources. Do not put the token value in YAML, shell
+history, command arguments or committed files. Do not set `ANTHROPIC_API_KEY`.
+
+Add to an existing isolated launch:
+
+```bash
+--agent claude --claude-oauth-token-file /private/accounts/claude1.token
+```
+
+Or use YAML:
+
+```yaml
+agent: claude
+claude_oauth_token_file: /private/accounts/claude1.token
+```
+
+This option is mutually exclusive with `agent_credentials_file` and unavailable for
+Codex. Existing credential-file authentication remains the default and is unchanged.
+Token sources must be regular files, owned by the launcher user, inaccessible to other
+users, bounded to 2 KiB, and neither symlinks nor multiply linked files. Source paths
+inside any sandbox mount are rejected. Only the source path and authentication mode
+are persisted in private runner metadata; the token is not copied into the mounted
+provider home, scientific database, handoff or prompt. The source must remain available
+on restart. Replacing its contents or explicitly selecting another source file is
+validated on each launch; a change during preflight/launch is rejected. Existing runs
+cannot switch between token and credential-file modes; use a fresh run ID.
+
+The launcher passes the token through private Bubblewrap argument descriptors, never
+process argv. The runner consumes it before spawning providers, protects its process
+from sandbox inspection, and injects it only into Claude provider invocations. It sets
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` to strip provider credentials from Bash/hook child
+environments; CLI builds without this switch are rejected. The build-presence check
+is not proof of every future CLI version's runtime behavior. Event output additionally
+redacts the exact token. Provider histories, caches and workspace remain run-private;
+sharing an account token does not share those files.
+
+Preflight requires `authMethod=oauth_token`, the first-party provider, and a successful
+minimal tool-free model request before authoritative initialization. Status alone is
+insufficient: it can report logged-in even for a dummy/expired token and may omit the
+subscription type. Authentication failures do not fall back to another credential or
+API billing. A long-lived token still has account usage limits and can be revoked;
+renew it explicitly with the operator's setup-token flow. It does not grant Remote
+Control or claude.ai connector access.
+
+The repository has no account-quota endpoint checker. External campaign submitters
+must separately verify whether their quota endpoint supports setup-tokens; an unavailable
+quota result must not be interpreted as zero usage or a valid quota check.
+
+Validation uses synthetic tokens and mocked generation. A real subscription-authenticated
+Bubblewrap smoke test must still verify generation, restart, concurrent private homes,
+Bash credential scrubbing and quota-check compatibility on the deployed Claude version.
+On a cluster, perform that smoke test on allocated compute nodes, never the login node.
