@@ -707,6 +707,7 @@ class AutonomousRunner:
         if self.workspace.is_symlink() or not self.workspace.is_dir():
             raise ConfigurationError("autonomous workspace must be a real directory")
         self.state_path = self.workspace / "orchestrator.json"
+        self.session_socket = self.workspace / f".session-{secrets.token_hex(8)}.sock"
         self.event_log = self.workspace / f"{config.agent}-events.jsonl"
         configured = config.codex_executable if config.agent == "codex" else config.claude_executable
         executable = configured or (Path(found) if (found := shutil.which(config.agent)) else None)
@@ -969,7 +970,8 @@ class AutonomousRunner:
             ])
         return shlex.join([
             str(self.client_executable), "call", "--run", self.config.run_id,
-            "--socket", str(self.socket_path),
+            "--socket", str(self.session_socket if self.claude_oauth_token and self.management_token
+                            else self.socket_path),
         ])
 
     def _write_contract(self) -> str:
@@ -1069,12 +1071,22 @@ class AutonomousRunner:
 
     def _run_turn(self, state: dict, prompt: str, session_callback=None, *,
                   session_token: str | None = None) -> tuple[int, str | None, dict]:
-        command = self._command(state)
         if self.management_token is not None and session_token is None:
             session_token = secrets.token_urlsafe(32)
+        if self.claude_oauth_token and session_token is not None:
+            from .session_rpc import SessionRPC
+            with SessionRPC(self.session_socket, self.socket_path, self.config.run_id, session_token).serve() as proxy:
+                prompt = "For this invocation use this typed command prefix: " + self._call_prefix() + "\n" + prompt
+                return self._run_provider_turn(state, prompt, session_callback, session_token=session_token,
+                                               session_proxy=proxy)
+        return self._run_provider_turn(state, prompt, session_callback, session_token=session_token)
+
+    def _run_provider_turn(self, state: dict, prompt: str, session_callback=None, *,
+                           session_token=None, session_proxy=None):
+        command = self._command(state)
         turn_environment = dict(self.environment)
         turn_environment.update(token_environment(self.claude_oauth_token))
-        if session_token is not None:
+        if session_token is not None and session_proxy is None:
             turn_environment[_AGENT_SESSION_TOKEN_ENV] = session_token
         try:
             process = subprocess.Popen(
@@ -1094,6 +1106,8 @@ class AutonomousRunner:
         pending_history: list[tuple[str, object, str, int | None]] = []
         try:
             assert process.stdin is not None and process.stdout is not None
+            if session_proxy is not None:
+                session_proxy.bind_provider(process.pid)
             process.stdin.write(prompt)
             process.stdin.close()
             with self.event_log.open("a", encoding="utf-8") as log:

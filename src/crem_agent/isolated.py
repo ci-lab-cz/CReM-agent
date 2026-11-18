@@ -1369,15 +1369,27 @@ def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = Non
 
 def _run_sandbox_preflight_command(command: list[str], purpose: str, *,
                                    timeout: float = 30, check: bool = True,
-                                   oauth_token: str | None = None) -> subprocess.CompletedProcess:
+                                   oauth_token: str | None = None, session_proxy=None) -> subprocess.CompletedProcess:
     from .claude_auth import TOKEN_ENV, SCRUB_ENV
     private = ['--setenv', TOKEN_ENV, oauth_token, '--setenv', SCRUB_ENV, '1'] if oauth_token else None
     try:
         with _private_bwrap_command(command, private) as (actual, descriptors):
-            completed = subprocess.run(
-                actual, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                timeout=timeout, check=False, pass_fds=descriptors,
-            )
+            if session_proxy is None:
+                completed = subprocess.run(
+                    actual, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    timeout=timeout, check=False, pass_fds=descriptors,
+                )
+            else:
+                with subprocess.Popen(actual, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, pass_fds=descriptors) as process:
+                    try:
+                        session_proxy.bind_provider(process.pid)
+                        output, _ = process.communicate(timeout=timeout)
+                        completed = subprocess.CompletedProcess(actual, process.returncode, output)
+                    except BaseException:
+                        process.kill()
+                        process.communicate()
+                        raise
         if oauth_token and completed.stdout:
             completed.stdout = completed.stdout.replace(oauth_token, 'REDACTED')
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1402,25 +1414,56 @@ def _validate_claude_cli_capabilities(help_output: str, tool_surface: str, *, to
 
 @contextmanager
 def _preflight_tool_service(temporary: Path, run_id: str):
-    """Real typed read transport, with no scientific run or mutations available."""
+    """Exercise central capability authorization against a disposable write target."""
     from threading import Thread
-    from types import SimpleNamespace
     from .server import BOUNDARY_TOOLS
+    from .schema import migrate, connect
     from .tool_api import ALLOWED_TOOLS
 
     store = RunStore(temporary / "state")
     run_directory = store.create_run_layout(run_id)
-    with closing(sqlite3.connect(run_directory / "run.sqlite")) as connection:
-        connection.execute("CREATE TABLE preflight(value INTEGER)")
-        connection.commit()
+    db_path = run_directory / "run.sqlite"
+    migrate(db_path, utcnow())
+    capability = secrets.token_urlsafe(32)
     nonce = secrets.token_hex(16)
+    with connect(db_path) as connection:
+        connection.execute("CREATE TABLE preflight(value TEXT PRIMARY KEY)")
+        connection.execute("""INSERT INTO agent_provider_sessions
+            (session_id,provider,model,status,started_at,session_token_sha256)
+            VALUES(?, 'claude', 'preflight', 'ACTIVE', ?, ?)""",
+            (nonce, utcnow(), hashlib.sha256(capability.encode()).hexdigest()))
+
+    class ProbeService:
+        metadata = {}
+        authorize_agent_session = AgentService.authorize_agent_session
+
+        def __init__(self, path):
+            self.db_path = path
+
+        def inspect_run_state(self):
+            return {"preflight_nonce": nonce}
+
+        def require_active_run(self):
+            pass  # Only this disposable probe is active; no scientific run exists.
+
+        def start_iteration(self, observation=""):
+            if observation != nonce:
+                raise ConfigurationError("invalid preflight mutation")
+            with connect(self.db_path) as connection:
+                connection.execute("INSERT OR IGNORE INTO preflight(value) VALUES(?)", (nonce,))
+            return {"preflight_nonce": nonce, "authenticated_write": True}
+
+    def mutation_verified():
+        with connect(db_path, readonly=True) as connection:
+            return [tuple(row) for row in connection.execute("SELECT value FROM preflight")] == [(nonce,)]
+
     directory = _create_service_socket_directory()
     server = AgentRPCServer(
         directory / "agent.sock", store, bound_run_id=run_id,
         allowed_uids={os.getuid()}, socket_mode=0o600,
-        disabled_tools=(ALLOWED_TOOLS | BOUNDARY_TOOLS) - {"inspect_run_state"},
-        service_factory=lambda path: SimpleNamespace(
-            metadata={}, inspect_run_state=lambda: {"preflight_nonce": nonce}),
+        management_token=secrets.token_urlsafe(32),
+        disabled_tools=(ALLOWED_TOOLS | BOUNDARY_TOOLS) - {"inspect_run_state", "start_iteration"},
+        service_factory=ProbeService,
     )
     failures = []
     def serve():
@@ -1436,7 +1479,7 @@ def _preflight_tool_service(temporary: Path, run_id: str):
             if failures or not thread.is_alive() or time.monotonic() >= deadline:
                 raise ConfigurationError("Claude tool preflight service could not start") from (failures[0] if failures else None)
             time.sleep(0.01)
-        yield server.socket_path, nonce
+        yield server.socket_path, nonce, capability, mutation_verified
     finally:
         server.shutdown()
         thread.join(timeout=10)
@@ -1444,37 +1487,43 @@ def _preflight_tool_service(temporary: Path, run_id: str):
 
 
 def _preflight_claude_tools(config, sandbox, temporary, base, provider_command, oauth_token):
-    """Require observed Bash execution, credential scrubbing, and a typed RPC read."""
+    """Require credential scrubbing and an authenticated disposable typed mutation."""
     from .claude_auth import token_tool_permissions
-    with _preflight_tool_service(temporary, config.run_id) as (socket_path, nonce):
+    from .session_rpc import SessionRPC
+    with _preflight_tool_service(temporary, config.run_id) as (socket_path, nonce, capability, mutation_verified):
         proof = sandbox / "work" / f".claude-tool-preflight-{nonce}"
         script = temporary / "inputs" / "claude_tool_preflight.py"
         script.write_text(
             "import json, os, pathlib, subprocess\n"
             "assert 'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ, 'provider credential was not scrubbed'\n"
+            "assert 'CREM_AGENT_SESSION_TOKEN' not in os.environ, 'session capability must remain in the runner'\n"
             "result = subprocess.run(" + repr([
                 "/workspace/tool/bin/crem-agent", "call", "--run", config.run_id,
-                "--socket", "/workspace/service/agent.sock", "inspect_run_state",
+                "--socket", "/workspace/service/provider.sock", "start_iteration",
+                "--json", json.dumps({"observation": nonce}),
             ]) + ", check=True, text=True, capture_output=True, timeout=30)\n"
-            "assert json.loads(result.stdout)['result'] == " + repr({"preflight_nonce": nonce}) + "\n"
+            "assert json.loads(result.stdout)['result'] == " + repr({"preflight_nonce": nonce, "authenticated_write": True}) + "\n"
             "pathlib.Path(" + repr(f"/workspace/work/{proof.name}") + ").write_text(" + repr(nonce) + ")\n",
             encoding="utf-8",
         )
         tool_base = (base[0], base[1], socket_path, *base[3:])
         try:
-            probe = _run_sandbox_preflight_command(
-                build_bwrap_command(*tool_base, child=[
-                    provider_command, "--print", "--output-format", "json",
-                    "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                    "--disable-slash-commands", "--tools", config.claude_tools,
-                    *token_tool_permissions(config.claude_tools), "--model", config.model,
-                    "Use Bash to execute exactly: /workspace/tool/env/bin/python "
-                    "/workspace/inputs/claude_tool_preflight.py . Do not edit or replace the probe script. "
-                    "Report any failure; after successful execution reply OK.",
-                ]),
-                "claude-generation-authentication", timeout=120, check=False, oauth_token=oauth_token,
-            )
-            executed = proof.is_file() and not proof.is_symlink() and proof.read_text() == nonce
+            with SessionRPC(socket_path.parent / 'provider.sock', socket_path, config.run_id, capability).serve() as proxy:
+                probe = _run_sandbox_preflight_command(
+                    build_bwrap_command(*tool_base, child=[
+                        provider_command, "--print", "--output-format", "json",
+                        "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                        "--disable-slash-commands", "--tools", config.claude_tools,
+                        *token_tool_permissions(config.claude_tools), "--model", config.model,
+                        "Use Bash to execute exactly: /workspace/tool/env/bin/python "
+                        "/workspace/inputs/claude_tool_preflight.py . Do not edit or replace the probe script. "
+                        "Report any failure; after successful execution reply OK.",
+                    ]),
+                    "claude-generation-authentication", timeout=120, check=False,
+                    oauth_token=oauth_token, session_proxy=proxy,
+                )
+            executed = (proof.is_file() and not proof.is_symlink() and proof.read_text() == nonce
+                        and mutation_verified())
             return probe, executed
         finally:
             proof.unlink(missing_ok=True)
@@ -1619,7 +1668,7 @@ for path in sys.argv[1:]:
                 raise ConfigurationError("isolated Claude authentication probe failed")
             if oauth_token and not tool_executed:
                 raise ConfigurationError(
-                    "isolated Claude tool preflight did not verify Bash execution, credential scrubbing and typed service access")
+                    "isolated Claude tool preflight did not verify Bash execution, credential scrubbing and an authenticated typed mutation")
         result = {"provider_cli_version": (version.stdout or "").strip()[:200]}
         if oauth_token:
             result['oauth_token_sha256'] = hashlib.sha256(oauth_token.encode()).hexdigest()

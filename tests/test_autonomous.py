@@ -1556,7 +1556,8 @@ def test_manifest_multistep_example_is_bounded_valid_and_kept_out_of_contract(tm
 
 
 @pytest.mark.parametrize('denied', [False, True])
-def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypatch,capsys,denied):
+@pytest.mark.parametrize('capability', [None, 'scientific-capability-'+'x'*32])
+def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypatch,capsys,denied,capability):
     from crem_agent.claude_auth import TOKEN_ENV,SCRUB_ENV
     token='sk-ant-oat01-'+'synthetic_'*6
     prefix,claude,client=_environment(tmp_path)
@@ -1566,10 +1567,26 @@ def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypat
     monkeypatch.setattr('crem_agent.autonomous.shutil.which',lambda name:str(client) if name=='crem-agent' else None)
     runner=AutonomousRunner(AutonomousConfig(run_id='token-run',agent='claude',model='sonnet',
         workspace=tmp_path/'work',analysis_prefix=prefix,claude_executable=claude))
+    if capability:
+        runner.management_token = 'management-'+'x'*32
+    proxies = []
+    from contextlib import contextmanager
+    class Proxy:
+        def __init__(self, path, upstream, run, secret):
+            assert secret == capability and run == 'token-run'
+            assert path == runner.session_socket and upstream == runner.socket_path
+            proxies.append(self)
+        @contextmanager
+        def serve(self):
+            try: yield self
+            finally: self.closed = True
+        def bind_provider(self, pid): self.pid = pid
+    monkeypatch.setattr('crem_agent.session_rpc.SessionRPC', Proxy)
     assert TOKEN_ENV not in os.environ and TOKEN_ENV not in runner.environment
     class Input(io.StringIO):
         def close(self):pass
     class Process:
+        pid = 12345
         stdin=Input()
         stdout=io.StringIO(json.dumps({'type':'result','session_id':'session-token-0001',
                                       'result':'accidental '+token,'is_error':False,
@@ -1582,16 +1599,23 @@ def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypat
         assert command[command.index('--permission-mode')+1] == 'default'
         assert '--dangerously-skip-permissions' not in command
         assert kwargs['env'][TOKEN_ENV]==token and kwargs['env'][SCRUB_ENV]=='1'
+        assert 'CREM_AGENT_SESSION_TOKEN' not in kwargs['env']
         observed.append(True)
         return Process()
     monkeypatch.setattr('crem_agent.autonomous.subprocess.Popen',launch)
     archived=[]
     monkeypatch.setattr(runner,'_archive_provider_event',lambda session,event,*a,**kw:archived.append(event))
-    _, _, telemetry = runner._run_turn({'model':'sonnet'},'scientific task')
+    _, _, telemetry = runner._run_turn({'model':'sonnet'},'scientific task',session_token=capability)
     assert telemetry['permission_denied'] is denied
     assert observed and token not in capsys.readouterr().out
     assert token not in runner.event_log.read_text()+json.dumps(archived)
     assert token not in Process.stdin.getvalue()
+    if capability:
+        assert capability not in Process.stdin.getvalue()+runner.event_log.read_text()
+        assert str(runner.session_socket) in Process.stdin.getvalue()
+        assert proxies[0].pid == Process.pid and proxies[0].closed
+    else:
+        assert proxies == []
 
 
 @pytest.mark.parametrize('exit_code', [0, 1])

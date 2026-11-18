@@ -507,6 +507,15 @@ therefore explicitly auto-approve exactly their `--claude-tools` list using
 `Bash` is required (`--claude-tools default` is unsupported with setup-tokens).
 Bubblewrap, scrubbing and typed service authorization remain enabled.
 
+Claude also scrubs `CREM_AGENT_SESSION_TOKEN`. Token-authenticated runs therefore
+keep that capability in runner memory, rather than passing it through the provider
+environment or a credential file. The typed command prefix uses a run-local forwarding
+socket. It accepts only kernel-verified descendants of the current provider process,
+rejects management RPCs and other run IDs, and adds the capability when forwarding to
+the authoritative service. The service still checks retirement and capability rotation.
+The channel is closed after the provider invocation; the next invocation gets its own
+process binding. Resume prompts supply the current command prefix.
+
 On Linux, token scrubbing also requires Claude's inner Bash sandbox to work. Install
 `bwrap` and `socat` in `/usr/bin` or the trusted Python/tool environment used to launch
 CReM-agent (for example, add `socat` to that Conda environment). Its `bin` directory
@@ -517,9 +526,11 @@ not make it visible inside Bubblewrap. Do not disable scrubbing or either sandbo
 to bypass a missing dependency.
 
 Preflight requires `authMethod=oauth_token`, the first-party provider, and a successful
-model request that executes Bash and a typed `inspect_run_state` call against a
-temporary read-only probe service. It checks that the Bash environment has no OAuth
-token and verifies a nonce returned through the real CLI/socket transport. A textual
+model request that executes Bash and an authenticated typed mutation against a
+temporary probe service. The probe reuses the central session authorizer and writes
+only a disposable SQLite marker, verified independently by the trusted launcher.
+It checks that the Bash environment has neither the OAuth token nor the CReM capability.
+A textual
 “OK” without execution fails. This probe creates no scientific run and consumes no
 docking budget. Status alone is insufficient: it can report logged-in even for a
 dummy/expired token and may omit the subscription type.
@@ -546,7 +557,7 @@ production Python environment and installed Claude/Bubblewrap:
 ```bash
 CREM_AGENT_TEST_CLAUDE_TOKEN_FILE=/private/accounts/claude1.token \
 CREM_AGENT_TEST_CLAUDE_MODEL=sonnet PYTHONPATH=src python -m pytest -o addopts= -q \
-  tests/test_isolated.py::test_real_claude_setup_token_bash_and_typed_read
+  tests/test_isolated.py::test_real_claude_setup_token_authenticated_mutation
 ```
 
 Supply only the private token-file path, never its contents. This performs one model

@@ -1916,9 +1916,11 @@ def test_token_preflight_requires_generation_and_never_copies_host_state(tmp_pat
             # Emulate Claude's Bash subprocess, using the real CLI and Unix RPC.
             script = (sandbox/'preflight/inputs/claude_tool_preflight.py').read_text()
             script = script.replace("'/workspace/tool/bin/crem-agent'", repr(sys.executable)+", '-m', 'crem_agent.cli'")
-            script = script.replace('/workspace/service/agent.sock', str(probe_socket))
+            script = script.replace('/workspace/service/provider.sock', str(kwargs['session_proxy'].path))
             script = script.replace('/workspace/work/', str(sandbox/'work')+'/')
-            subprocess.run([sys.executable, '-c', script], check=True)
+            with subprocess.Popen([sys.executable, '-c', script]) as child:
+                kwargs['session_proxy'].bind_provider(child.pid)
+                assert child.wait(timeout=30) == 0
             output=json.dumps({'is_error':False,'result':'OK'})
         else:output='test-version'
         return SimpleNamespace(returncode=0,stdout=output)
@@ -1980,7 +1982,7 @@ def test_child_preserves_nonretryable_permission_error(monkeypatch):
 @pytest.mark.bwrap_integration
 @pytest.mark.skipif(not os.environ.get('CREM_AGENT_TEST_CLAUDE_TOKEN_FILE'),
                     reason='opt-in real subscription generation; run on an allocated compute node')
-def test_real_claude_setup_token_bash_and_typed_read(tmp_path):
+def test_real_claude_setup_token_authenticated_mutation(tmp_path):
     """No campaign or authoritative run: exercise the production token preflight."""
     from crem_agent.isolated import (_prepare_analysis_environment, _write_client,
                                      _write_runtime_identity)
