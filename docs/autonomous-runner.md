@@ -507,6 +507,15 @@ therefore explicitly auto-approve exactly their `--claude-tools` list using
 `Bash` is required (`--claude-tools default` is unsupported with setup-tokens).
 Bubblewrap, scrubbing and typed service authorization remain enabled.
 
+On Linux, token scrubbing also requires Claude's inner Bash sandbox to work. Install
+`bwrap` and `socat` in `/usr/bin` or the trusted Python/tool environment used to launch
+CReM-agent (for example, add `socat` to that Conda environment). Its `bin` directory
+is available read-only ahead of the writable analysis environment for token runs.
+Preflight checks both executables inside the outer Bubblewrap sandbox before making
+an authenticated model request. Installing a dependency elsewhere on the host does
+not make it visible inside Bubblewrap. Do not disable scrubbing or either sandbox
+to bypass a missing dependency.
+
 Preflight requires `authMethod=oauth_token`, the first-party provider, and a successful
 model request that executes Bash and a typed `inspect_run_state` call against a
 temporary read-only probe service. It checks that the Bash environment has no OAuth

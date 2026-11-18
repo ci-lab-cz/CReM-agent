@@ -1139,6 +1139,7 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
                         child: list[str] | None = None) -> list[str]:
     tool_prefix = Path(sys.prefix).resolve(strict=True)
     source_root = _source_import_root().resolve(strict=True)
+    trusted_tool_path = "/workspace/tool/env/bin:" if config.claude_oauth_token_file else ""
     command = [
         str(bwrap), "--die-with-parent", "--new-session", "--unshare-user",
         "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "crem-agent",
@@ -1189,7 +1190,8 @@ def build_bwrap_command(config: IsolatedRunConfig, sandbox: Path, socket_path: P
         "--ro-bind", str(sandbox / "tool-bin"), "/workspace/tool/bin",
         "--ro-bind", str(socket_path.parent), "/workspace/service",
         "--setenv", "HOME", "/workspace/home",
-        "--setenv", "PATH", "/workspace/tool/bin:/workspace/tool/provider:/usr/bin:/bin:/workspace/analysis-env/bin",
+        "--setenv", "PATH", "/workspace/tool/bin:/workspace/tool/provider:/usr/bin:/bin:"
+        + trusted_tool_path + "/workspace/analysis-env/bin",
         "--setenv", "PYTHONPATH", "/workspace/tool/python",
         "--setenv", "PYTHONNOUSERSITE", "1",
         "--setenv", "TMPDIR", "/tmp",
@@ -1551,6 +1553,18 @@ for path in sys.argv[1:]:
             _validate_claude_cli_capabilities(
                 help_result.stdout or "", config.claude_tools, token_auth=bool(oauth_token)
             )
+            if oauth_token:
+                _run_sandbox_preflight_command(
+                    build_bwrap_command(*base, child=[
+                        "/workspace/tool/env/bin/python", "-c",
+                        "import shutil, subprocess\n"
+                        "for name, flag in (('bwrap', '--version'), ('socat', '-V')):\n"
+                        " path = shutil.which(name, path='/usr/bin:/bin:/workspace/tool/env/bin')\n"
+                        " if not path: raise SystemExit('missing sandbox dependency: '+name)\n"
+                        " subprocess.run([path, flag], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n",
+                    ]),
+                    "claude-sandbox-dependencies (install bwrap and socat in the read-only tool environment or /usr/bin)",
+                )
         auth = _run_sandbox_preflight_command(
             build_bwrap_command(
                 *base, child=subscription_status_command(config.agent, provider_command)

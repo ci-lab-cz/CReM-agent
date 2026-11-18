@@ -1952,6 +1952,16 @@ def test_token_preflight_requires_generation_and_never_copies_host_state(tmp_pat
             preflight_isolated_provider(config,sandbox,home,None,Path('/bwrap'))
         assert not probe_socket.exists()
     assert not (sandbox/'preflight').exists()
+    calls.clear()
+    def missing_dependency(command, purpose, **kwargs):
+        if purpose.startswith('claude-sandbox-dependencies'):
+            assert "path='/usr/bin:/bin:/workspace/tool/env/bin'" in command[-1]
+            raise ConfigurationError('install bwrap and socat in the read-only tool environment')
+        return run(command, purpose, **kwargs)
+    monkeypatch.setattr('crem_agent.isolated._run_sandbox_preflight_command', missing_dependency)
+    with pytest.raises(ConfigurationError, match='socat'):
+        preflight_isolated_provider(config,sandbox,home,None,Path('/bwrap'))
+    assert all('authentication' not in purpose for purpose, _ in calls)
 
 
 def test_child_preserves_nonretryable_permission_error(monkeypatch):
@@ -2047,6 +2057,11 @@ def test_token_source_never_mounted_in_provider_sandbox(tmp_path,exposed):
         command=build_bwrap_command(*args)
         assert str(token_file) not in command
         assert token_file.read_text() not in repr(command)
+        path_index = next(index + 2 for index, item in enumerate(command[:-2])
+                          if item == '--setenv' and command[index+1] == 'PATH')
+        paths = command[path_index].split(':')
+        assert paths.index('/workspace/tool/env/bin') < paths.index('/workspace/analysis-env/bin')
+        assert ('--ro-bind', str(Path(__import__('sys').prefix).resolve()), '/workspace/tool/env') in _mount_pairs(command)
 
 
 def test_resume_restores_token_source_without_switching_auth_mode(tmp_path,monkeypatch):
