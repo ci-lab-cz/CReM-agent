@@ -6,6 +6,14 @@ class ConfigurationError(AgentToolError):
     pass
 
 
+class ProviderPermissionError(ConfigurationError):
+    error_code = "PROVIDER_PERMISSION_DENIED"
+
+    def __init__(self):
+        super().__init__("provider tool permission denied; hold the run for operator review before retrying; scientific state remains resumable")
+        self.details = {"retryable": False, "operator_review_required": True}
+
+
 class ImmutableProtocolDriftError(ConfigurationError):
     """A frozen run input, protocol, or deterministic source changed under a live run.
 

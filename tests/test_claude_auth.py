@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from crem_agent.claude_auth import (TOKEN_ENV, SCRUB_ENV, read_subscription_token,
-                                    require_subprocess_scrubbing)
+                                    require_subprocess_scrubbing, token_tool_permissions,
+                                    denied_tool_names)
 from crem_agent.autonomous import validate_subscription_status, _child_environment
 from crem_agent.errors import ConfigurationError
 from crem_agent.isolated import _run_sandbox_preflight_command, prepare_provider_home
@@ -91,3 +92,23 @@ def test_runner_rejects_non_subscription_tokens_before_launch(tmp_path,monkeypat
     with pytest.raises(ConfigurationError,match='subscription OAuth token'):
         AutonomousRunner(AutonomousConfig(run_id='test-run',agent='claude',model='sonnet'))
     assert TOKEN_ENV not in os.environ
+
+
+@pytest.mark.parametrize('tools', ['Bash,Read,Write', 'Bash,Read,Write,Edit'])
+def test_token_permissions_allow_exactly_the_explicit_surface(tools):
+    assert token_tool_permissions(tools) == ['--permission-mode', 'default', '--allowedTools', tools]
+
+
+@pytest.mark.parametrize('tools', ['default', '', 'Read,Write', 'Bash(*)', 'Bash, *', None])
+def test_token_permissions_reject_implicit_or_malformed_surfaces(tools):
+    with pytest.raises(ConfigurationError, match='explicit --claude-tools'):
+        token_tool_permissions(tools)
+
+
+def test_permission_report_ignores_inputs_and_unrelated_events():
+    report = {'type':'result', 'permission_denials':[
+        {'tool_name':'Bash', 'tool_input':{'command':'secret data'}},
+        {'tool_name':'Read'}, {'tool_name':'Bash'}, {'tool_name':'unsafe secret!'}, None]}
+    assert denied_tool_names(report) == ['Bash','Read']
+    assert denied_tool_names({**report, 'type':'assistant'}) == []
+    assert denied_tool_names({'type':'result', 'permission_denials':None}) == []

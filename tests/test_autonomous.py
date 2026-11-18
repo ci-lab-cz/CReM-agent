@@ -1555,7 +1555,8 @@ def test_manifest_multistep_example_is_bounded_valid_and_kept_out_of_contract(tm
     assert "example-path-0001" not in contract and "<second_source_mol_id>" not in contract
 
 
-def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypatch,capsys):
+@pytest.mark.parametrize('denied', [False, True])
+def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypatch,capsys,denied):
     from crem_agent.claude_auth import TOKEN_ENV,SCRUB_ENV
     token='sk-ant-oat01-'+'synthetic_'*6
     prefix,claude,client=_environment(tmp_path)
@@ -1571,18 +1572,55 @@ def test_claude_setup_token_is_consumed_scrubbed_and_redacted(tmp_path,monkeypat
     class Process:
         stdin=Input()
         stdout=io.StringIO(json.dumps({'type':'result','session_id':'session-token-0001',
-                                      'result':'accidental '+token,'is_error':False})+'\n')
+                                      'result':'accidental '+token,'is_error':False,
+                                      'permission_denials':[{'tool_name':'Bash'}] if denied else []})+'\n')
         def wait(self,timeout=None):return 0
     observed=[]
     def launch(command,**kwargs):
         assert token not in repr(command)
+        assert command[command.index('--allowedTools')+1] == 'Bash,Read,Write'
+        assert command[command.index('--permission-mode')+1] == 'default'
+        assert '--dangerously-skip-permissions' not in command
         assert kwargs['env'][TOKEN_ENV]==token and kwargs['env'][SCRUB_ENV]=='1'
         observed.append(True)
         return Process()
     monkeypatch.setattr('crem_agent.autonomous.subprocess.Popen',launch)
     archived=[]
     monkeypatch.setattr(runner,'_archive_provider_event',lambda session,event,*a,**kw:archived.append(event))
-    runner._run_turn({'model':'sonnet'},'scientific task')
+    _, _, telemetry = runner._run_turn({'model':'sonnet'},'scientific task')
+    assert telemetry['permission_denied'] is denied
     assert observed and token not in capsys.readouterr().out
     assert token not in runner.event_log.read_text()+json.dumps(archived)
     assert token not in Process.stdin.getvalue()
+
+
+@pytest.mark.parametrize('exit_code', [0, 1])
+@pytest.mark.parametrize('session_id', [None, 'claude-session-0001'])
+def test_permission_denial_is_nonretryable_and_keeps_resume_state(tmp_path, monkeypatch, exit_code, session_id):
+    from crem_agent.errors import ProviderPermissionError
+    prefix, claude, client = _environment(tmp_path)
+    monkeypatch.setattr('crem_agent.autonomous.shutil.which', lambda name: str(client))
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id='run-1', agent='claude', model='sonnet', workspace=tmp_path/'work',
+        analysis_prefix=prefix, claude_executable=claude))
+    monkeypatch.setattr(runner, '_preflight_subscription', lambda: None)
+    calls = []
+    def call(tool, params):
+        calls.append(tool)
+        assert tool == 'inspect_run_state'
+        return {**_active_state('sonnet'), 'agent_provider':'claude'}
+    monkeypatch.setattr(runner, '_tool_call', call)
+    turns = []
+    def turn(*args, **kwargs):
+        turns.append(True)
+        return exit_code, session_id, {
+            'observed_context_tokens':10, 'provider_requests':1, 'permission_denied':True}
+    monkeypatch.setattr(runner, '_run_turn', turn)
+    with pytest.raises(ProviderPermissionError) as failure:
+        runner.run()
+    assert failure.value.details == {'retryable':False, 'operator_review_required':True}
+    assert turns == [True] and calls == ['inspect_run_state']
+    state = json.loads(runner.state_path.read_text())
+    assert state['session_id'] == session_id
+    assert state['turn_count'] == 1 and state['last_exit_code'] == exit_code
+    assert 'terminal_at' not in state

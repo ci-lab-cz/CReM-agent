@@ -31,7 +31,8 @@ from .autonomous import (
 )
 from .boundary import RunStore, validate_run_id
 from .config import RunConfig, resolve_seed_inputs
-from .errors import ConfigurationError, DatabaseCorruptionError, DatabasePolicyError, StateError
+from .errors import (ConfigurationError, DatabaseCorruptionError, DatabasePolicyError,
+                     ProviderPermissionError, StateError)
 from .rpc import call as rpc_call
 from .server import AgentRPCServer
 from .service import AgentService
@@ -105,6 +106,8 @@ class IsolatedRunConfig:
         ):
             raise ConfigurationError('Claude token file requires --agent claude and cannot be combined with --agent-credentials-file')
         if self.claude_oauth_token_file is not None:
+            from .claude_auth import token_tool_permissions
+            token_tool_permissions(self.claude_tools)
             source = self.claude_oauth_token_file.expanduser().resolve()
             inputs = [*(self.scientific_inputs or {}).values(), self.input_seeds,
                       self.run_config.seed_poses, self.run_config.input_seed_smiles,
@@ -1348,6 +1351,8 @@ def _run_child(command: list[str], *, private_bwrap_args: list[str] | None = Non
             if isinstance(envelope, dict) and envelope.get("ok") is True:
                 result = envelope.get("result")
             elif isinstance(envelope, dict) and envelope.get("ok") is False:
+                if envelope.get("error") == ProviderPermissionError.error_code:
+                    raise ProviderPermissionError()
                 from .sqlite_state import database_response_error
                 database_error = database_response_error(envelope)
                 if database_error is not None:
@@ -1380,10 +1385,12 @@ def _run_sandbox_preflight_command(command: list[str], purpose: str, *,
     return completed
 
 
-def _validate_claude_cli_capabilities(help_output: str, tool_surface: str) -> None:
+def _validate_claude_cli_capabilities(help_output: str, tool_surface: str, *, token_auth: bool = False) -> None:
     required = {"--disable-slash-commands"}
     if tool_surface != "default":
         required.add("--tools")
+    if token_auth:
+        required.update({"--allowedTools", "--permission-mode"})
     missing = sorted(option for option in required if option not in help_output)
     if missing:
         raise ConfigurationError(
@@ -1391,11 +1398,91 @@ def _validate_claude_cli_capabilities(help_output: str, tool_surface: str) -> No
         )
 
 
+@contextmanager
+def _preflight_tool_service(temporary: Path, run_id: str):
+    """Real typed read transport, with no scientific run or mutations available."""
+    from threading import Thread
+    from types import SimpleNamespace
+    from .server import BOUNDARY_TOOLS
+    from .tool_api import ALLOWED_TOOLS
+
+    store = RunStore(temporary / "state")
+    run_directory = store.create_run_layout(run_id)
+    with closing(sqlite3.connect(run_directory / "run.sqlite")) as connection:
+        connection.execute("CREATE TABLE preflight(value INTEGER)")
+        connection.commit()
+    nonce = secrets.token_hex(16)
+    directory = _create_service_socket_directory()
+    server = AgentRPCServer(
+        directory / "agent.sock", store, bound_run_id=run_id,
+        allowed_uids={os.getuid()}, socket_mode=0o600,
+        disabled_tools=(ALLOWED_TOOLS | BOUNDARY_TOOLS) - {"inspect_run_state"},
+        service_factory=lambda path: SimpleNamespace(
+            metadata={}, inspect_run_state=lambda: {"preflight_nonce": nonce}),
+    )
+    failures = []
+    def serve():
+        try:
+            server.serve_forever()
+        except Exception as exc:
+            failures.append(exc)
+    thread = Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.socket_path.exists():
+            if failures or not thread.is_alive() or time.monotonic() >= deadline:
+                raise ConfigurationError("Claude tool preflight service could not start") from (failures[0] if failures else None)
+            time.sleep(0.01)
+        yield server.socket_path, nonce
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+        _remove_private_directory(directory)
+
+
+def _preflight_claude_tools(config, sandbox, temporary, base, provider_command, oauth_token):
+    """Require observed Bash execution, credential scrubbing, and a typed RPC read."""
+    from .claude_auth import token_tool_permissions
+    with _preflight_tool_service(temporary, config.run_id) as (socket_path, nonce):
+        proof = sandbox / "work" / f".claude-tool-preflight-{nonce}"
+        script = temporary / "inputs" / "claude_tool_preflight.py"
+        script.write_text(
+            "import json, os, pathlib, subprocess\n"
+            "assert 'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ, 'provider credential was not scrubbed'\n"
+            "result = subprocess.run(" + repr([
+                "/workspace/tool/bin/crem-agent", "call", "--run", config.run_id,
+                "--socket", "/workspace/service/agent.sock", "inspect_run_state",
+            ]) + ", check=True, text=True, capture_output=True, timeout=30)\n"
+            "assert json.loads(result.stdout)['result'] == " + repr({"preflight_nonce": nonce}) + "\n"
+            "pathlib.Path(" + repr(f"/workspace/work/{proof.name}") + ").write_text(" + repr(nonce) + ")\n",
+            encoding="utf-8",
+        )
+        tool_base = (base[0], base[1], socket_path, *base[3:])
+        try:
+            probe = _run_sandbox_preflight_command(
+                build_bwrap_command(*tool_base, child=[
+                    provider_command, "--print", "--output-format", "json",
+                    "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                    "--disable-slash-commands", "--tools", config.claude_tools,
+                    *token_tool_permissions(config.claude_tools), "--model", config.model,
+                    "Use Bash to execute exactly: /workspace/tool/env/bin/python "
+                    "/workspace/inputs/claude_tool_preflight.py . Do not edit or replace the probe script. "
+                    "Report any failure; after successful execution reply OK.",
+                ]),
+                "claude-generation-authentication", timeout=120, check=False, oauth_token=oauth_token,
+            )
+            executed = proof.is_file() and not proof.is_symlink() and proof.read_text() == nonce
+            return probe, executed
+        finally:
+            proof.unlink(missing_ok=True)
+
+
 def preflight_isolated_provider(config: IsolatedRunConfig, sandbox: Path,
                                 provider_home: Path, provider_runtime: ProviderRuntime,
                                 bwrap: Path) -> dict:
     """Exercise the production mount policy before any authoritative run exists."""
-    from .claude_auth import read_subscription_token
+    from .claude_auth import denied_tool_names, read_subscription_token
     oauth_token = read_subscription_token(config.claude_oauth_token_file) if config.claude_oauth_token_file else None
     token_options = {'oauth_token': oauth_token} if oauth_token else {}
 
@@ -1462,7 +1549,7 @@ for path in sys.argv[1:]:
                 "claude-capabilities",
             )
             _validate_claude_cli_capabilities(
-                help_result.stdout or "", config.claude_tools
+                help_result.stdout or "", config.claude_tools, token_auth=bool(oauth_token)
             )
         auth = _run_sandbox_preflight_command(
             build_bwrap_command(
@@ -1478,16 +1565,21 @@ for path in sys.argv[1:]:
             raise _SubscriptionPreflightError(str(exc)) from exc
         if config.agent == "claude":
             # `auth status` can report loggedIn for an expired token. A minimal
-            # tool-free request is needed to exercise Claude's OAuth refresh path.
-            probe = _run_sandbox_preflight_command(
-                build_bwrap_command(*base, child=[
-                    provider_command, "--print", "--output-format", "json",
-                    "--safe-mode", "--strict-mcp-config",
-                    "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
-                    "--tools", "", "--model", config.model, "Reply OK.",
-                ]),
-                "claude-generation-authentication", timeout=120, check=False, **token_options,
-            )
+            # model request must also exercise tool permissions in setup-token mode.
+            tool_executed = True
+            if oauth_token:
+                probe, tool_executed = _preflight_claude_tools(
+                    config, sandbox, temporary, base, provider_command, oauth_token)
+            else:
+                probe = _run_sandbox_preflight_command(
+                    build_bwrap_command(*base, child=[
+                        provider_command, "--print", "--output-format", "json",
+                        "--safe-mode", "--strict-mcp-config",
+                        "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
+                        "--tools", "", "--model", config.model, "Reply OK.",
+                    ]),
+                    "claude-generation-authentication", timeout=120, check=False,
+                )
             output = probe.stdout or ""
             authentication_failure = any(marker in output.lower() for marker in (
                 "failed to refresh oauth token", "oauth session expired",
@@ -1501,6 +1593,8 @@ for path in sys.argv[1:]:
                         "Claude subscription could not complete an authenticated request"
                     ) from exc
                 raise ConfigurationError("isolated Claude authentication probe returned malformed output") from exc
+            if oauth_token and denied_tool_names(response) and not authentication_failure:
+                raise ProviderPermissionError()
             if (probe.returncode != 0 or not isinstance(response, dict)
                     or response.get("is_error") is not False
                     or not isinstance(response.get("result"), str)):
@@ -1509,6 +1603,9 @@ for path in sys.argv[1:]:
                         "Claude subscription could not complete an authenticated request"
                     )
                 raise ConfigurationError("isolated Claude authentication probe failed")
+            if oauth_token and not tool_executed:
+                raise ConfigurationError(
+                    "isolated Claude tool preflight did not verify Bash execution, credential scrubbing and typed service access")
         result = {"provider_cli_version": (version.stdout or "").strip()[:200]}
         if oauth_token:
             result['oauth_token_sha256'] = hashlib.sha256(oauth_token.encode()).hexdigest()

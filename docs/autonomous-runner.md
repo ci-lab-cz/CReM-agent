@@ -501,10 +501,20 @@ is not proof of every future CLI version's runtime behavior. Event output additi
 redacts the exact token. Provider histories, caches and workspace remain run-private;
 sharing an account token does not share those files.
 
+Token scrubbing forces Claude's default permission mode. Token-authenticated runs
+therefore explicitly auto-approve exactly their `--claude-tools` list using
+`--allowedTools`; the default list is `Bash,Read,Write`. An explicit list including
+`Bash` is required (`--claude-tools default` is unsupported with setup-tokens).
+Bubblewrap, scrubbing and typed service authorization remain enabled.
+
 Preflight requires `authMethod=oauth_token`, the first-party provider, and a successful
-minimal tool-free model request before authoritative initialization. Status alone is
-insufficient: it can report logged-in even for a dummy/expired token and may omit the
-subscription type. Authentication failures do not fall back to another credential or
+model request that executes Bash and a typed `inspect_run_state` call against a
+temporary read-only probe service. It checks that the Bash environment has no OAuth
+token and verifies a nonce returned through the real CLI/socket transport. A textual
+“OK” without execution fails. This probe creates no scientific run and consumes no
+docking budget. Status alone is insufficient: it can report logged-in even for a
+dummy/expired token and may omit the subscription type.
+Authentication failures do not fall back to another credential or
 API billing. A long-lived token still has account usage limits and can be revoked;
 renew it explicitly with the operator's setup-token flow. It does not grant Remote
 Control or claude.ai connector access.
@@ -513,7 +523,24 @@ The repository has no account-quota endpoint checker. External campaign submitte
 must separately verify whether their quota endpoint supports setup-tokens; an unavailable
 quota result must not be interpreted as zero usage or a valid quota check.
 
-Validation uses synthetic tokens and mocked generation. A real subscription-authenticated
-Bubblewrap smoke test must still verify generation, restart, concurrent private homes,
-Bash credential scrubbing and quota-check compatibility on the deployed Claude version.
-On a cluster, perform that smoke test on allocated compute nodes, never the login node.
+Terminal Claude tool-permission denials produce `PROVIDER_PERMISSION_DENIED` with
+`retryable=false` and `operator_review_required=true`, including when Claude exits
+zero. The runner preserves its session for recovery and does not call `stop_run`.
+External campaign schedulers must hold this error for operator review rather than
+retrying it. No campaign scheduler is implemented in this repository.
+
+Synthetic-token regressions cover command construction, real Unix RPC with mocked
+Claude execution, and rejection of tool-free acknowledgements and permission denials.
+Run the opt-in real subscription test **inside an allocated compute job**, using the
+production Python environment and installed Claude/Bubblewrap:
+
+```bash
+CREM_AGENT_TEST_CLAUDE_TOKEN_FILE=/private/accounts/claude1.token \
+CREM_AGENT_TEST_CLAUDE_MODEL=sonnet PYTHONPATH=src python -m pytest -o addopts= -q \
+  tests/test_isolated.py::test_real_claude_setup_token_bash_and_typed_read
+```
+
+Supply only the private token-file path, never its contents. This performs one model
+generation and tests the production preflight without initializing a scientific run.
+Restart, concurrent private homes and external quota-check compatibility still need
+their separate real-provider validation. Never run cluster workloads on the login node.

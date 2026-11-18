@@ -42,6 +42,27 @@ def token_environment(token):
     return {TOKEN_ENV: token, SCRUB_ENV: '1'} if token else {}
 
 
+def token_tool_permissions(tools):
+    """Scrubbing forces Claude's default permission mode; approve only loaded tools."""
+    if (not isinstance(tools, str) or 'Bash' not in tools.split(',')
+            or any(not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', name)
+                   for name in tools.split(','))):
+        raise ConfigurationError('Claude setup-token authentication requires an explicit --claude-tools list including Bash; default is not supported')
+    return ['--permission-mode', 'default', '--allowedTools', tools]
+
+
+def denied_tool_names(event):
+    """Read Claude's terminal permission report, never its potentially secret inputs."""
+    if not isinstance(event, dict) or event.get('type') != 'result':
+        return []
+    denials = event.get('permission_denials')
+    if not isinstance(denials, list):
+        return []
+    return sorted({item['tool_name'] for item in denials
+                   if isinstance(item, dict) and isinstance(item.get('tool_name'), str)
+                   and re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', item['tool_name'])})
+
+
 def require_subprocess_scrubbing(executable):
     """Fail closed for CLI builds without the credential-scrubbing switch."""
     marker = SCRUB_ENV.encode()

@@ -18,8 +18,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import ConfigurationError, StateError
-from .claude_auth import TOKEN_ENV, token_environment, validate_subscription_token
+from .errors import ConfigurationError, ProviderPermissionError, StateError
+from .claude_auth import (TOKEN_ENV, denied_tool_names, token_environment,
+                          token_tool_permissions, validate_subscription_token)
 from .provider_usage import (USAGE_FIELDS as _USAGE_FIELDS,
                              summarize_provider_usage, usage_value)
 from .rpc import DEFAULT_SOCKET, call as rpc_call
@@ -687,6 +688,7 @@ class AutonomousRunner:
         self.claude_oauth_token = os.environ.pop(TOKEN_ENV, None) if config.agent == 'claude' else None
         if self.claude_oauth_token is not None:
             validate_subscription_token(self.claude_oauth_token)
+            token_tool_permissions(config.claude_tools)
         self.management_token = os.environ.pop(_MANAGEMENT_TOKEN_ENV, None)
         if self.management_token is not None:
             if len(self.management_token) < 32:
@@ -1052,10 +1054,12 @@ class AutonomousRunner:
         # actually loaded into context, unlike --allowed-tools, which only gates
         # permission for tools whose definitions the harness still sends regardless.
         tools_args = [] if claude_tools == "default" else ["--tools", claude_tools]
+        permissions = (token_tool_permissions(claude_tools) if self.claude_oauth_token
+                       else ["--dangerously-skip-permissions"])
         command = [
             str(self.agent_executable), "--print", "--output-format", "stream-json", "--verbose",
             "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-            "--dangerously-skip-permissions", "--disable-slash-commands",
+            *permissions, "--disable-slash-commands",
             "--add-dir", str(self.config.analysis_prefix.resolve()),
             *model_args, *effort_args, *tools_args,
         ]
@@ -1086,6 +1090,7 @@ class AutonomousRunner:
         peak_context = 0
         provider_requests = 0
         provider_turn_index = 0
+        permission_denied = False
         pending_history: list[tuple[str, object, str, int | None]] = []
         try:
             assert process.stdin is not None and process.stdout is not None
@@ -1101,6 +1106,8 @@ class AutonomousRunner:
                     except json.JSONDecodeError:
                         event = {"type": f"{self.config.agent}.output", "text": line.rstrip("\n")[:4000]}
                     event_type = event.get("type") if isinstance(event, dict) else None
+                    if self.config.agent == "claude" and denied_tool_names(event):
+                        permission_denied = True
                     peak_context = max(peak_context, observed_context_tokens(event))
                     # Counted independently of usage reporting: this cap is the
                     # fallback for exactly the case where usage is missing.
@@ -1158,6 +1165,7 @@ class AutonomousRunner:
             return process.wait(), discovered_session, {
                 "observed_context_tokens": peak_context,
                 "provider_requests": provider_requests,
+                "permission_denied": permission_denied,
             }
         except BaseException:
             try:
@@ -1265,7 +1273,7 @@ class AutonomousRunner:
                     + telemetry["provider_requests"]
                 )
                 if state.get("session_id") is None:
-                    if discovered is None:
+                    if discovered is None and not telemetry.get("permission_denied"):
                         raise StateError("agent did not report a persistent session ID; run cannot be resumed safely")
                     state["session_id"] = discovered
                 elif discovered is not None and discovered != state["session_id"]:
@@ -1275,6 +1283,8 @@ class AutonomousRunner:
                 state["last_exit_code"] = exit_code
                 state["updated_at"] = utcnow()
                 _atomic_json(self.state_path, state)
+                if telemetry.get("permission_denied"):
+                    raise ProviderPermissionError()
                 if exit_code != 0:
                     raise StateError(
                         f"{self.config.agent.title()} session exited with status {exit_code}; rerun the same command to resume"

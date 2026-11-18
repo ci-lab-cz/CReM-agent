@@ -1893,16 +1893,32 @@ def test_token_preflight_requires_generation_and_never_copies_host_state(tmp_pat
     config = replace(_isolated_config(tmp_path,agent='claude'),claude_oauth_token_file=token_file)
     sandbox = tmp_path/'scratch'
     sandbox.mkdir(exist_ok=True)
+    (sandbox/'work').mkdir()
     home = tmp_path/'home'
     prepare_provider_home('claude',home,token_auth=True)
-    monkeypatch.setattr('crem_agent.isolated.build_bwrap_command',lambda *args,child=None:child)
+    probe_socket = None
+    def build(*args, child=None):
+        nonlocal probe_socket
+        probe_socket = args[2]
+        return child
+    monkeypatch.setattr('crem_agent.isolated.build_bwrap_command',build)
     calls = []
     def run(command,purpose,**kwargs):
         calls.append((purpose,kwargs))
-        if purpose == 'claude-capabilities':output='--tools --disable-slash-commands'
+        if purpose == 'claude-capabilities':output='--tools --disable-slash-commands --allowedTools --permission-mode'
         elif purpose == 'claude-authentication':
             output=json.dumps({'loggedIn':True,'authMethod':'oauth_token','apiProvider':'firstParty'})
         elif purpose == 'claude-generation-authentication':
+            import subprocess
+            import sys
+            assert command[command.index('--allowedTools')+1] == config.claude_tools
+            assert '--dangerously-skip-permissions' not in command
+            # Emulate Claude's Bash subprocess, using the real CLI and Unix RPC.
+            script = (sandbox/'preflight/inputs/claude_tool_preflight.py').read_text()
+            script = script.replace("'/workspace/tool/bin/crem-agent'", repr(sys.executable)+", '-m', 'crem_agent.cli'")
+            script = script.replace('/workspace/service/agent.sock', str(probe_socket))
+            script = script.replace('/workspace/work/', str(sandbox/'work')+'/')
+            subprocess.run([sys.executable, '-c', script], check=True)
             output=json.dumps({'is_error':False,'result':'OK'})
         else:output='test-version'
         return SimpleNamespace(returncode=0,stdout=output)
@@ -1913,6 +1929,8 @@ def test_token_preflight_requires_generation_and_never_copies_host_state(tmp_pat
     assert [purpose for purpose,kw in calls if 'oauth_token' in kw] == ['claude-authentication','claude-generation-authentication']
     assert all(kw['oauth_token']==token for purpose,kw in calls if 'oauth_token' in kw)
     assert list((home/'.claude').iterdir()) == []
+    assert not probe_socket.exists()
+    assert list((sandbox/'work').iterdir()) == []
     # A status report alone never authorizes initialization.
     def failed_generation(command,purpose,**kwargs):
         if purpose == 'claude-generation-authentication':return SimpleNamespace(returncode=1,stdout='{"is_error":true,"result":"invalid bearer token"}')
@@ -1920,6 +1938,67 @@ def test_token_preflight_requires_generation_and_never_copies_host_state(tmp_pat
     monkeypatch.setattr('crem_agent.isolated._run_sandbox_preflight_command',failed_generation)
     with pytest.raises(ConfigurationError,match='authentication probe failed'):
         preflight_isolated_provider(config,sandbox,home,None,Path('/bwrap'))
+    # A friendly reply, or a terminal denial, never substitutes for tool execution.
+    from crem_agent.errors import ProviderPermissionError
+    for denied in (False, True):
+        def no_tools(command, purpose, **kwargs):
+            if purpose == 'claude-generation-authentication':
+                return SimpleNamespace(returncode=0, stdout=json.dumps({
+                    'type':'result', 'is_error':denied, 'result':'OK',
+                    'permission_denials':[{'tool_name':'Bash'}] if denied else []}))
+            return run(command, purpose, **kwargs)
+        monkeypatch.setattr('crem_agent.isolated._run_sandbox_preflight_command', no_tools)
+        with pytest.raises(ProviderPermissionError if denied else ConfigurationError):
+            preflight_isolated_provider(config,sandbox,home,None,Path('/bwrap'))
+        assert not probe_socket.exists()
+    assert not (sandbox/'preflight').exists()
+
+
+def test_child_preserves_nonretryable_permission_error(monkeypatch):
+    from crem_agent.errors import ProviderPermissionError
+    class Child:
+        stdout = io.StringIO(json.dumps({'ok':False,
+            'error':ProviderPermissionError.error_code, 'message':'unsafe provider text'}, indent=2)+'\n')
+        def wait(self): return 2
+    monkeypatch.setattr('crem_agent.isolated.subprocess.Popen', lambda *a, **kw: Child())
+    with pytest.raises(ProviderPermissionError) as failure:
+        _run_child(['/bin/true'])
+    assert failure.value.details['retryable'] is False
+    assert 'unsafe provider text' not in str(failure.value)
+
+
+@pytest.mark.bwrap_integration
+@pytest.mark.skipif(not os.environ.get('CREM_AGENT_TEST_CLAUDE_TOKEN_FILE'),
+                    reason='opt-in real subscription generation; run on an allocated compute node')
+def test_real_claude_setup_token_bash_and_typed_read(tmp_path):
+    """No campaign or authoritative run: exercise the production token preflight."""
+    from crem_agent.isolated import (_prepare_analysis_environment, _write_client,
+                                     _write_runtime_identity)
+    from crem_agent.claude_auth import read_subscription_token, require_subprocess_scrubbing
+    token_file = Path(os.environ['CREM_AGENT_TEST_CLAUDE_TOKEN_FILE'])
+    model = os.environ.get('CREM_AGENT_TEST_CLAUDE_MODEL', 'sonnet')
+    config = _isolated_config(tmp_path, agent='claude')
+    config = replace(config, claude_oauth_token_file=token_file, model=model,
+                     run_config=replace(config.run_config, agent_model=model))
+    read_subscription_token(token_file)
+    provider = Path(shutil.which('claude') or '/missing-claude').resolve(strict=True)
+    require_subprocess_scrubbing(provider)
+    bwrap = Path(shutil.which('bwrap') or '/missing-bwrap')
+    preflight_bwrap(bwrap)
+    sandbox = tmp_path/'sandbox'
+    for name in ('work', 'tmp', 'analysis-env', 'tool-bin', 'runtime'):
+        (sandbox/name).mkdir(parents=True)
+    _prepare_analysis_environment(sandbox/'analysis-env')
+    _write_client(sandbox/'tool-bin')
+    _write_runtime_identity(sandbox/'runtime')
+    home = tmp_path/'provider-home'
+    prepare_provider_home('claude', home, token_auth=True)
+    result = preflight_isolated_provider(config, sandbox, home,
+                                         discover_provider_runtime('claude', provider), bwrap)
+    assert result['provider_cli_version']
+    assert not (config.state_root/config.run_id).exists()
+    assert not (sandbox/'preflight').exists()
+    assert not list((sandbox/'work').glob('.claude-tool-preflight-*'))
 
 
 def test_resume_token_mode_reuses_home_without_credential_copy(tmp_path,monkeypatch):
