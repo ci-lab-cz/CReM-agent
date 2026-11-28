@@ -274,3 +274,21 @@ Full suite: **1,086 passed, 19 skipped, 0 failed** in 38.30 s. The same 16
 privileged OS, two opt-in Bubblewrap and one opt-in subscription tests were
 skipped. Diff check passed and the temporary fixture symlink was removed.
 The scoped lifecycle work stops here for review.
+
+## Lifecycle audit follow-up
+
+Three independent reviews found two remaining transformation-potential
+lifecycle issues. An elapsed deadline did not prevent worker startup after
+waiting for admission. Pipe-close errors and an interruption before acquiring
+the cleanup lock could bypass cleanup. Admission now rechecks the deadline
+under its lock. Pipe closure always reaches cleanup, and an interrupted first
+lock acquisition is retried before propagating the interrupt. Cleanup
+interrupts after lock acquisition still use the existing retained-worker guard.
+
+All three simulated regressions failed against `f1fa4fa` before the fix.
+The focused worker and immutable database suite passed 51 tests. The full
+local invocation `PYTHONPATH=src python -m pytest -o addopts= -q -rs tests`
+using the same test interpreter and canonical fixture as above passed
+1,089 tests with 19 opt-in skips and zero failures. The three focused tests
+also passed after strengthening the deadline regression to expire at lock
+entry. `git diff --check` passed.

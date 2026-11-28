@@ -464,3 +464,64 @@ def test_potential_workers_can_wait_for_results_concurrently(potential_process, 
             at_poll.abort()
     assert attempts.count("start") == 2
     assert not crem_adapter._UNREAPED_POTENTIAL_WORKERS
+
+
+def test_expired_potential_request_does_not_start_worker(potential_process, monkeypatch):
+    configure, attempts = potential_process
+    configure(exit_on="terminate")
+    clock = SimpleNamespace(now=0.0)
+
+    class DelayedLock:
+        def __enter__(self):
+            clock.now = 2.0
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(crem_adapter, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(crem_adapter, "_POTENTIAL_WORKER_LOCK", DelayedLock())
+    result = crem_adapter._run_potential_worker({}, deadline=1.0)
+    assert result["termination_reason"] == "timeout"
+    assert attempts == []
+
+
+def test_interrupt_before_cleanup_lock_retains_worker(potential_process, monkeypatch):
+    configure, attempts = potential_process
+    worker = configure()
+    interruption = KeyboardInterrupt("before cleanup lock")
+
+    class InterruptedLock:
+        acquisitions = 0
+
+        def __enter__(self):
+            self.acquisitions += 1
+            if self.acquisitions == 2:
+                raise interruption
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(crem_adapter, "_POTENTIAL_WORKER_LOCK", InterruptedLock())
+    with pytest.raises(KeyboardInterrupt) as caught:
+        crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)
+    assert caught.value is interruption
+    assert crem_adapter._UNREAPED_POTENTIAL_WORKERS == [worker]
+    configure(exit_on="terminate")
+    result = crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)
+    assert result["termination_reason"] == "worker_cleanup_failed"
+    assert attempts.count("start") == 1
+
+
+def test_pipe_close_error_does_not_skip_potential_cleanup(potential_process):
+    configure, attempts = potential_process
+    worker = configure(exit_on="terminate")
+    receive, _ = crem_adapter.multiprocessing.get_context("spawn").Pipe()
+
+    def fail_close():
+        raise OSError("injected receive close failure")
+
+    receive.close = fail_close
+    with pytest.raises(OSError, match="receive close failure"):
+        crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)
+    assert not worker.is_alive()
+    assert attempts == ["start", ("join", 0.05), "terminate", ("join", 2)]

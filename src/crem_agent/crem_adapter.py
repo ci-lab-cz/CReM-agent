@@ -166,6 +166,8 @@ def _run_potential_worker(request: dict, *, deadline: float) -> dict:
                     _UNREAPED_POTENTIAL_WORKERS.remove(previous)
             if _UNREAPED_POTENTIAL_WORKERS:
                 return cleanup_failure
+            if time.monotonic() >= deadline:
+                return {"kind": "limited", "termination_reason": "timeout"}
             try:
                 process.start()
             except BaseException:
@@ -190,11 +192,25 @@ def _run_potential_worker(request: dict, *, deadline: float) -> dict:
                 message["termination_reason"] = "resource_limit"
                 message["memory_limit_enforced"] = True
     finally:
-        receive.close()
-        send.close()
-        if process is not None:
-            with _POTENTIAL_WORKER_LOCK:
-                stopped = _cleanup_potential_worker(process)
+        try:
+            try:
+                receive.close()
+            finally:
+                send.close()
+        finally:
+            if process is not None:
+                entered_cleanup = False
+                try:
+                    with _POTENTIAL_WORKER_LOCK:
+                        entered_cleanup = True
+                        stopped = _cleanup_potential_worker(process)
+                except KeyboardInterrupt:
+                    if not entered_cleanup:
+                        # The helper did not take ownership. Reacquire before
+                        # propagating the interrupt so the child is accounted for.
+                        with _POTENTIAL_WORKER_LOCK:
+                            _cleanup_potential_worker(process)
+                    raise
     return message if stopped else cleanup_failure
 
 
