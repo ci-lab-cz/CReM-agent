@@ -123,6 +123,24 @@ def _stop_query_worker(process) -> bool:
     return stopped
 
 
+def _cleanup_potential_worker(process) -> bool:
+    """Finish cleanup and publish any surviving handle under the admission lock."""
+    if process.pid is None:
+        process.close()
+        return True
+    stopped = False
+    try:
+        process.join(0.05)
+        stopped = _stop_query_worker(process)
+    except OSError:
+        pass
+    finally:
+        if not stopped:
+            _UNREAPED_POTENTIAL_WORKERS.append(process)
+            LOGGER.error("transformation potential worker cleanup failed; new workers blocked until it exits")
+    return stopped
+
+
 def _run_potential_worker(request: dict, *, deadline: float) -> dict:
     """Accept a worker result only after bounded cleanup succeeds."""
     cleanup_failure = {"kind": "limited", "termination_reason": "worker_cleanup_failed"}
@@ -130,7 +148,6 @@ def _run_potential_worker(request: dict, *, deadline: float) -> dict:
     receive, send = context.Pipe(duplex=False)
     process = context.Process(target=_compatible_query_worker, args=(send, request),
                               name="crem-transformation-potential", daemon=True)
-    started = False
     stopped = True
     try:
         with _POTENTIAL_WORKER_LOCK:
@@ -149,8 +166,17 @@ def _run_potential_worker(request: dict, *, deadline: float) -> dict:
                     _UNREAPED_POTENTIAL_WORKERS.remove(previous)
             if _UNREAPED_POTENTIAL_WORKERS:
                 return cleanup_failure
-            process.start()
-            started = True
+            try:
+                process.start()
+            except BaseException:
+                # start() may raise after publishing the child. Keep admission
+                # locked until the child is stopped or its handle is retained.
+                worker, process = process, None
+                try:
+                    _cleanup_potential_worker(worker)
+                except BaseException:
+                    LOGGER.exception("transformation potential worker cleanup interrupted after startup failure")
+                raise
         send.close()
         message = {"kind": "limited", "termination_reason": "timeout"}
         if receive.poll(max(0, deadline - time.monotonic())):
@@ -166,20 +192,9 @@ def _run_potential_worker(request: dict, *, deadline: float) -> dict:
     finally:
         receive.close()
         send.close()
-        if started:
-            stopped = False
-            try:
-                process.join(0.05)
-                stopped = _stop_query_worker(process)
-            except OSError:
-                pass
-            finally:
-                if not stopped:
-                    with _POTENTIAL_WORKER_LOCK:
-                        _UNREAPED_POTENTIAL_WORKERS.append(process)
-                    LOGGER.error("transformation potential worker cleanup failed; new workers blocked until it exits")
-        else:
-            process.close()
+        if process is not None:
+            with _POTENTIAL_WORKER_LOCK:
+                stopped = _cleanup_potential_worker(process)
     return message if stopped else cleanup_failure
 
 

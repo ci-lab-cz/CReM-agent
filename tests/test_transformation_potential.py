@@ -1,5 +1,8 @@
 import json
+import multiprocessing
 import sqlite3
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -138,14 +141,21 @@ def potential_process(monkeypatch):
     """Control process exit, signals and pipe messages without OS timing races."""
     attempts = []
 
-    def configure(*, exit_on=None, answer=None, poll_error=None, cleanup_error=None):
+    def configure(*, exit_on=None, answer=None, poll_error=None, cleanup_error=None,
+                  start_error=None, fail_before_start=False):
         class Process:
             alive = False
+            pid = None
             exitcode = None
 
             def start(self):
                 attempts.append("start")
+                if fail_before_start:
+                    raise start_error
+                self.pid = 1
                 self.alive = True
+                if start_error is not None:
+                    raise start_error
 
             def is_alive(self):
                 return self.alive
@@ -280,3 +290,177 @@ def test_potential_worker_cleanup_failure_is_journaled_without_scientific_change
     assert finished["status"] == "worker_cleanup_failed"
     assert finished["occurrence_count"] is None and not finished["complete"]
     assert config.output_db.read_bytes() == before
+
+
+def test_potential_start_failure_before_child_exists(potential_process):
+    configure, attempts = potential_process
+    failure = OSError("injected pre-start failure")
+    configure(start_error=failure, fail_before_start=True)
+    with pytest.raises(OSError) as caught:
+        crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)
+    assert caught.value is failure
+    assert attempts == ["start"]
+    assert not crem_adapter._UNREAPED_POTENTIAL_WORKERS
+
+
+def test_potential_interrupt_after_real_worker_start(monkeypatch):
+    real_context = multiprocessing.get_context("spawn")
+    worker = real_context.Process(target=time.sleep, args=(30,), daemon=True)
+    real_start = type(worker).start
+    interruption = KeyboardInterrupt("injected after real start")
+    child_ids = []
+
+    def interrupt_started_process(process):
+        real_start(process)
+        assert process.is_alive()
+        child_ids.append(process.pid)
+        raise interruption
+
+    monkeypatch.setattr(type(worker), "start", interrupt_started_process)
+    monkeypatch.setattr(crem_adapter, "_UNREAPED_POTENTIAL_WORKERS", [])
+    context = SimpleNamespace(Pipe=real_context.Pipe, Process=lambda **_: worker)
+    monkeypatch.setattr(crem_adapter.multiprocessing, "get_context", lambda _: context)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)
+        assert caught.value is interruption
+        assert len(child_ids) == 1
+        assert not any(child.pid in child_ids for child in multiprocessing.active_children())
+        assert not crem_adapter._UNREAPED_POTENTIAL_WORKERS
+    finally:
+        # The pre-fix path leaks this process. Reap it even if a regression exits
+        # the test early, and tolerate a handle the fixed path already closed.
+        try:
+            if worker.is_alive():
+                worker.kill()
+            worker.join(5)
+            assert not worker.is_alive()
+            worker.close()
+        except ValueError:
+            pass
+
+
+def test_potential_interrupt_after_start_retains_worker_on_failed_cleanup(potential_process):
+    configure, attempts = potential_process
+    interruption = KeyboardInterrupt("injected after start")
+    stuck = configure(start_error=interruption)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)
+    assert caught.value is interruption
+    assert crem_adapter._UNREAPED_POTENTIAL_WORKERS == [stuck]
+    assert attempts == ["start", ("join", 0.05), "terminate", ("join", 2), "kill", ("join", 2)]
+    configure(exit_on="terminate")
+    blocked = crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)
+    assert blocked["termination_reason"] == "worker_cleanup_failed"
+    assert attempts.count("start") == 1
+    stuck.alive = False
+    assert crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)["termination_reason"] == "timeout"
+    assert attempts.count("start") == 2
+    assert not crem_adapter._UNREAPED_POTENTIAL_WORKERS
+
+
+@pytest.mark.parametrize("cleanup", ["success", "failure", "interrupt"])
+def test_potential_admission_waits_for_cleanup_publication(potential_process, monkeypatch, cleanup):
+    configure, attempts = potential_process
+    first = configure(exit_on="terminate")
+    first_context = crem_adapter.multiprocessing.get_context("spawn")
+    configure(exit_on="terminate")
+    second_context = crem_adapter.multiprocessing.get_context("spawn")
+
+    at_cleanup = threading.Event()
+    attempting_admission = threading.Event()
+    real_lock = threading.Lock()
+    real_stop = crem_adapter._stop_query_worker
+    second_acquired = []
+
+    def is_second():
+        return threading.current_thread().name.startswith("potential-second")
+
+    class ObservedLock:
+        def __enter__(self):
+            if is_second() and not second_acquired:
+                acquired = real_lock.acquire(blocking=False)
+                second_acquired.append(acquired)
+                attempting_admission.set()
+                if acquired:
+                    return
+            assert real_lock.acquire(timeout=5)
+
+        def __exit__(self, *_):
+            real_lock.release()
+
+    def stop(process):
+        if process is first:
+            at_cleanup.set()
+            assert attempting_admission.wait(5)
+            if cleanup == "interrupt":
+                raise KeyboardInterrupt("injected during cleanup")
+            if cleanup == "failure":
+                return False
+        return real_stop(process)
+
+    monkeypatch.setattr(crem_adapter, "_POTENTIAL_WORKER_LOCK", ObservedLock())
+    monkeypatch.setattr(crem_adapter, "_stop_query_worker", stop)
+    monkeypatch.setattr(crem_adapter.multiprocessing, "get_context",
+                        lambda _: second_context if is_second() else first_context)
+
+    def run():
+        return crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)["termination_reason"]
+
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="potential-first") as first_pool,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="potential-second") as second_pool):
+        first_result = first_pool.submit(run)
+        try:
+            assert at_cleanup.wait(5)
+            second_result = second_pool.submit(run)
+            expected = "timeout" if cleanup == "success" else "worker_cleanup_failed"
+            if cleanup == "interrupt":
+                with pytest.raises(KeyboardInterrupt, match="during cleanup"):
+                    first_result.result(timeout=5)
+            else:
+                assert first_result.result(timeout=5) == expected
+            assert second_result.result(timeout=5) == expected
+        finally:
+            attempting_admission.set()
+    assert second_acquired == [False]
+    assert attempts.count("start") == (2 if cleanup == "success" else 1)
+    if cleanup != "success":
+        assert crem_adapter._UNREAPED_POTENTIAL_WORKERS == [first]
+        first.alive = False
+        configure(exit_on="terminate")
+        assert run() == "timeout"
+        assert not crem_adapter._UNREAPED_POTENTIAL_WORKERS
+
+
+def test_potential_workers_can_wait_for_results_concurrently(potential_process, monkeypatch):
+    configure, attempts = potential_process
+    configure(exit_on="terminate")
+    first = crem_adapter.multiprocessing.get_context("spawn")
+    configure(exit_on="terminate")
+    second = crem_adapter.multiprocessing.get_context("spawn")
+    at_poll = threading.Barrier(2)
+
+    def context_for_request(_):
+        context = first if threading.current_thread().name.endswith("_0") else second
+        receive, _send = context.Pipe()
+
+        def wait_together(_timeout):
+            at_poll.wait(timeout=5)
+            return False
+
+        receive.poll = wait_together
+        return context
+
+    monkeypatch.setattr(crem_adapter.multiprocessing, "get_context", context_for_request)
+
+    def run():
+        return crem_adapter._run_potential_worker({}, deadline=time.monotonic() + 10)["termination_reason"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_result, second_result = pool.submit(run), pool.submit(run)
+        try:
+            assert first_result.result(timeout=5) == second_result.result(timeout=5) == "timeout"
+        finally:
+            at_poll.abort()
+    assert attempts.count("start") == 2
+    assert not crem_adapter._UNREAPED_POTENTIAL_WORKERS
