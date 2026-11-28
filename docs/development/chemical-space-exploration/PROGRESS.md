@@ -46,3 +46,111 @@ Local real-data component benchmark: 16 radius-3 grow/mutate queries on canonica
 Initial bounds are 50,000 yields, 15 s and 4096 MiB worker address space, subject to stricter run limits. The benchmark excludes operator-journal I/O and is not a comparison of optimization strategies.
 
 M2 stop point reached. M3 requires approval. Remaining work includes the full scripted local seed-to-docking and recovery workflow, full available regression suite, real-data end-to-end smoke if practical, final operator and experiment documentation, and independent integrated review. No HPC job or optimization campaign was submitted.
+
+## M3 integrated validation
+
+M2 approval authorized work through M3. Implementation commit `39290f2`
+strengthens auto-only guidance on the opportunity cost of the remaining budget,
+coverage, transformation availability, productivity, stagnation, and revisiting
+neglected families. Scheduled phase and budget policies are the same as at M2.
+
+Independent reviews covered configuration, phase persistence, recovery and
+prompts, CReM counting and diagnostic interpretation, and telemetry, RPC and
+filesystem controls. Two concrete issues were verified in the code and fixed.
+A managed RPC potential call now requires the current session capability before
+launching a worker or opening telemetry. A torn journal tail now blocks appends
+before a query can run. Journal I/O error wrapping is confined to journal
+operations so worker failures retain their own status. An older diagnostics
+issue with malformed historical action JSON was noted separately and left out
+of scope.
+
+Five parameterized scripted workflows exercised actual CReM seed membership
+selection and product generation, central typed dispatch and authorization, and
+the existing fake docking backend. Each case docked one seed outside the budget
+and four generated molecules inside it. They covered checkpointing and reopening
+during exploration and exploitation, an independent CLI process inspecting
+persisted open state, completed-iteration rollover, ready candidate recovery,
+empty retries of completed docking, and export plus separate journal collection.
+Auto exercised exploration → exploitation → exploration. Scheduled requested
+a boundary at one success but the first two-molecule batch remained exploration.
+Its realized allocation was two successes in each phase, with overshoot one.
+The journal checks cover exact query/session/molecule/iteration/phase attribution,
+pre-seed and between-iteration calls, interrupted starts, partial tails,
+unavailable files, capacity and a worker I/O failure.
+
+The pre-existing symlink fixture failure was resolved by recording the
+canonical file path in `tests/conftest.py`. Production path checking was not
+changed. An ignored `v2.db → ../v2.db` symlink was used during tests and removed
+afterward. Commands from the repository root, with local Unix socket access
+enabled for the full suite:
+
+```bash
+PYTHONPATH=src /home/sany/Workspace/Projects/articles/crem-agent/.venv-umap/bin/python \
+  -m pytest -o addopts= -q tests/test_chemical_space_workflow.py \
+  tests/test_rpc_boundary.py::test_potential_rpc_records_correlated_operator_events_without_state_changes \
+  tests/test_crem_constraints.py --tb=short
+
+PYTHONPATH=src /home/sany/Workspace/Projects/articles/crem-agent/.venv-umap/bin/python \
+  -m pytest -o addopts= -q -rs tests
+git diff --check
+```
+
+Targeted: **64 passed**, including all constraints tests. Full suite:
+**1,069 passed, zero failed, 19 skipped**, with 11 existing dependency warnings.
+The skips were 16 privileged OS integration cases, two opt-in Bubblewrap cases
+and one opt-in real subscription test. Diff check passed.
+
+### Real CReM worker validation
+
+Canonical local `../v2.db`, set `chembl33_sa25_noalerts`, all modification
+sites. The 9-heavy-atom and 29-heavy-atom inputs are the corresponding entries
+in the M2 benchmark table above. For each input and radius 3, 4 and 5, independently
+invoke `transformation_potential` with `replace_ids=None` and the following
+parameters under the M2 worker limits:
+
+- Grow: `{"min_atoms":1,"max_atoms":16,"min_freq":0}`.
+- Mutate: `{"min_size":0,"max_size":16,"min_inc":-8,"max_inc":12,"min_freq":0,"replace_cycles":"partial_exo"}`.
+
+| Heavy atoms | Operation | Radius | Status | Count | Wall seconds | Peak RSS MiB |
+|---:|---|---:|---|---:|---:|---:|
+| 9 | grow | 3 | complete | 32,668 | 2.197 | 412.5 |
+| 9 | mutate | 3 | truncated | ≥50,000 | 1.936 | 483.3 |
+| 9 | grow | 4 | complete | 16,843 | 0.525 | 312.0 |
+| 9 | mutate | 4 | complete | 28,612 | 0.654 | 379.9 |
+| 9 | grow | 5 | complete | 5,621 | 0.389 | 190.8 |
+| 9 | mutate | 5 | complete | 25,997 | 0.619 | 366.7 |
+| 29 | grow | 3 | complete | 3,966 | 0.442 | 148.8 |
+| 29 | mutate | 3 | truncated | ≥50,000 | 1.060 | 490.2 |
+| 29 | grow | 4 | complete | 158 | 0.414 | 110.7 |
+| 29 | mutate | 4 | truncated | ≥50,000 | 1.547 | 496.5 |
+| 29 | grow | 5 | complete | 71 | 0.382 | 108.1 |
+| 29 | mutate | 5 | complete | 22,736 | 1.080 | 293.9 |
+
+Run the benchmark loop from a Python file guarded by `if __name__ == "__main__"`
+using the test interpreter above with `PYTHONPATH=src`. A tightened 0.01-second
+deadline produced `timeout`, null count, and 0.063 s including cleanup. Running
+broad 29-atom radius-3 mutation at a 1024 MiB address-space limit produced
+`resource_limit`, null count and 0.634 s elapsed. An injected unexpected error
+inside the spawned worker yielded `worker_error` and a null count in 0.279 s.
+No workers remained after each call. Database identity stayed the same and no
+SQLite sidecars appeared. Component tests verified fixed parameters, no product
+assembly, and read-only operation. Integrated tests also verified no query
+consumed a docking evaluation.
+
+### Local real-provider attempt
+
+A private disposable checkout/configuration was created at
+`/tmp/crem-m3-real.TD8rkm` for one LTA4H seed and one generated docking
+with Claude Sonnet low, QVina, auto strategy and potential enabled.
+The standard local command was
+`PYTHONPATH=./src python -m crem_agent.cli isolated-run --config ./config.yml`
+with a 12-minute wall cap, repeated with the native Conda interpreter.
+The first attempt reported filesystem isolation preflight failure. The native
+Conda retry and diagnostic retry reported that Bubblewrap was denied while
+setting up the user ID map. Each exited 2 before provider execution or run
+initialization. No real LLM or real docking result was obtained. No isolation
+restriction was relaxed.
+
+M3 stopped for final review. No HPC job or full campaign ran. The local host's
+isolation prerequisite remains for a live end-to-end validation. Scientific
+efficacy remains unestablished.

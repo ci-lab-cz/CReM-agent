@@ -836,3 +836,15 @@ The potential toggle is independent of phase mode. V1 counts pinned grow/mutate 
 Record every executed potential query in compact bounded operator telemetry, with query ID returned or otherwise exposed, run/session, open iteration/phase when applicable, input identity/SMILES, operation/radius, effective parameters/site scope, database/set identity, result or failure, bounds, elapsed time and timestamp. Report retention or recording gaps explicitly. Keep backend observations distinct from agent interpretation. Store no replacements, redundant transcripts or scientific-state writes for this telemetry.
 
 Use Morgan bits (radius 3, 2048, no chirality). Novelty is a retrospective snapshot metric against eligible seeds and earlier generation groups, with deterministic bounded references and explicit coverage. Subset estimates are upper bounds. Missing comparators yield null.
+
+## M2 approval and M3 scope
+
+M2 implementation `633ec34` and validation `51140a8` were approved. M3
+covers local integrated verification, targeted review fixes, soft adaptive
+guidance, and operator/experiment documentation. Validate all five
+strategy/tool combinations and preserve original behavior and scientific
+autonomy. Exercise wider bounded real-database queries, the operator-journal
+lifecycle and authorization, both kinds of rollover, restart and budget
+attribution. Attempt a small real-provider smoke when local prerequisites allow.
+Report scientific efficacy as unestablished. Stop after M3. No HPC jobs or full
+optimization campaigns are in scope.

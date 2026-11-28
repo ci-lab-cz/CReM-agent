@@ -96,3 +96,15 @@ Example grow request: `{"operation":"grow","radius":3,"molecule_id":"seed-01","r
 Start an auto iteration with `{"phase_decision":{"phase":"EXPLORATION","reason":"Compare promising seed lineages","evidence":[{"query_id":"example-id"}]}}`. The scheduled mode computes the phase and accepts a reason without a phase. The authoritative run state exposes the latest recorded decision, active phase and scheduled recommendation where applicable, realized allocation, and crossing/overshoot.
 
 Operator coverage is read from the JSONL journal. Join completed results by query ID and flag unmatched starts or a malformed trailing line as incomplete coverage. A full or unavailable journal prevents further queries with an explicit error. Session attribution is present where the supplied capability matches the current authoritative session; calls without verifiable attribution retain null. The last iteration ID can be reported between iterations while active phase and iteration remain null. Journal flushes protect against normal process interruption; durability across sudden storage or host loss has not been validated.
+
+## M3 integration decisions
+
+The managed RPC now requires the active provider's capability for the
+resource-consuming potential tool while keeping its scientific read-only
+classification. Standalone operator calls and unmanaged local RPC retain
+their existing path. Journal startup refuses a partial trailing record and
+preserves interrupted complete starts for coverage analysis. The public
+[experiment and collection guide](../../chemical-space-exploration.md)
+documents the five arms, requested and realized allocation, and recovery of
+journal coverage. Final results and the local provider prerequisite are in
+[Progress](PROGRESS.md).
