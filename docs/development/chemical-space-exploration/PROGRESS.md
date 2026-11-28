@@ -215,3 +215,62 @@ integration cases, two opt-in Bubblewrap cases and one opt-in subscription case.
 The fixture symlink was removed after testing. Diff check passed. Abrupt host
 and storage failures were not exercised. No provider, deployment or HPC work
 was performed. M3.1 stops here for review.
+
+## Final worker lifecycle hardening
+
+Implementation commit `279f019`. Both findings were confirmed on `1eed29f`.
+An injected post-start `KeyboardInterrupt` was masked by `Process.close()`
+raising `ValueError`. The real child was still alive and absent from the guard.
+The test harness then killed and reaped it. In the event-controlled admission
+test, a second request started a worker before the first request registered
+its simulated failed cleanup.
+
+In `src/crem_agent/crem_adapter.py`, startup cleanup checks public
+`Process.pid` for an accessible launched handle. On an exception from
+`start()`, cleanup runs under the admission lock and propagates the original
+exception. Bounded cleanup and retained-handle publication share the admission
+lock in normal and interrupted cleanup. Computation and result waiting run
+outside the lock. This covers the startup case where a process handle is
+available. It does not attempt recovery from interruption before multiprocessing
+exposes a child handle.
+
+`tests/test_transformation_potential.py` covers genuine pre-start failure,
+injected interruption after a real spawn, simulated failed startup cleanup,
+admission during successful, failed and interrupted cleanup, reaping and
+resumed admission, and concurrent result waits. The real-child test checks
+that the process was reaped and has a cleanup fallback if assertions fail.
+The failed-kill and concurrent admission conditions use simulated processes
+and synchronized threads. Test-created children were reaped and threads joined.
+The independent reviewer reproduced both old failures and reviewed startup
+ownership, exception preservation, lock scope and test synchronization.
+The review's 13 selected tests passed and no remaining in-scope issue was found.
+
+Exact local validation commands from the repository root, with Unix socket
+binding enabled and the ignored `v2.db` symlink to the canonical fixture:
+
+```bash
+PYTHONPATH=src /home/sany/Workspace/Projects/articles/crem-agent/.venv-umap/bin/python \
+  -m pytest -o addopts= -q -rs tests/test_transformation_potential.py tests/test_rpc_boundary.py \
+  tests/test_session_rpc.py tests/test_chemical_space_workflow.py tests/test_crem_immutable.py
+
+PYTHONPATH=src /home/sany/Workspace/Projects/articles/crem-agent/.venv-umap/bin/python \
+  -m pytest -o addopts= -q -rs tests
+git diff --check
+```
+
+To verify the regressions, the updated test file was copied to a temporary
+archive of `1eed29f`, then this command ran from that archive:
+
+```bash
+PYTHONPATH=src /home/sany/Workspace/Projects/articles/crem-agent/.venv-umap/bin/python \
+  -m pytest -o addopts= -q --tb=short \
+  tests/test_transformation_potential.py::test_potential_interrupt_after_real_worker_start \
+  'tests/test_transformation_potential.py::test_potential_admission_waits_for_cleanup_publication[failure]'
+```
+
+Both selected regressions failed on the baseline as expected and passed with
+the fix. Targeted validation: **109 passed, 0 skipped, 0 failed** in 16.48 s.
+Full suite: **1,086 passed, 19 skipped, 0 failed** in 38.30 s. The same 16
+privileged OS, two opt-in Bubblewrap and one opt-in subscription tests were
+skipped. Diff check passed and the temporary fixture symlink was removed.
+The scoped lifecycle work stops here for review.
