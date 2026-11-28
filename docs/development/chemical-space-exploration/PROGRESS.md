@@ -7,6 +7,6 @@
 - Completed five independent read-only reviews: architecture/state, CReM, scientific diagnostics, agent instructions/tools, and testing/security. The lead checked the iteration transaction, tool dispatcher and manifest, prompt templates, source pinning, and existing regression coverage. The CReM review checked the installed package source and commit provenance.
 - Saved the full specification and consolidated plan alongside this record. Repository changes in M1 are limited to these three files. Existing untracked files were preserved.
 - Validation performed: source and test inventory review. No runtime tests, benchmarks, model sessions, or HPC jobs ran in Phase 1.
-- Pending: M1 approval, including the phase-attribution, novelty, fingerprint and telemetry proposals in the plan. Query cap and parity benchmarks await implementation and local fixtures. M2 and M3 have not begun.
+- M1 approved. Clarifications recorded in the specification and plan. M2 component implementation authorized. M3 awaits separate approval.
 
 After each approved milestone, record the relevant commits, completed work, exact test commands and outcomes, deviations, and open decisions here.

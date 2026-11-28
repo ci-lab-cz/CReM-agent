@@ -1,6 +1,6 @@
 # Adaptive chemical-space exploration implementation plan
 
-M1 review proposal. The implementation branch starts at `35f981f4694b16255f9c274bf1077dde80feb58e` on master. See [Specification](SPECIFICATION.md) for requirements and [Progress](PROGRESS.md) for validation evidence and decisions. Implementation and validation are local.
+M1 approved with the clarifications below. The implementation branch starts at `35f981f4694b16255f9c274bf1077dde80feb58e` on master. See [Specification](SPECIFICATION.md) for requirements and [Progress](PROGRESS.md) for validation evidence and decisions. Implementation and validation are local.
 
 ## Repository findings and reuse
 
@@ -34,7 +34,7 @@ Count one **replacement occurrence** per item yielded by the unsampled public it
 
 Return identity, heavy atoms, operation, radius, effective parameters and site scope, observed count or null, complete flag, status and counting definition. Use a service-side occurrence cap with a one-item lookahead, so exactly-at-cap exhaustion can be complete. When an extra item is observed report a lower bound and truncated status. Timeout or memory loss returns null unless a reliable observed lower bound is available. Distinguish exact zero from unavailable. Close the iterator and kill/reap the worker on timeout or disconnect as appropriate. The iterator internally materializes context lists, row IDs and fetches, so a yield cap alone cannot bound memory. Use existing spawn, timeout and address-space limits plus existing request/output bounds. The service holds a per-run lock during the read, so measure lock-hold wall time and choose a dedicated bounded deadline within the existing worker limits. Test terminal pipe drain and cleanup on interruption. Choose the initial occurrence cap via fixture and local measurements before finalizing. No persistent cache initially.
 
-Store compact evidence used by the agent as part of an authorized phase decision or the existing structured scientific state, with conditions, count status and limits. Keep the scientific read tool read-only. Seed-selection metrics can carry bounded evidence used before the first iteration, including verified membership row when needed. Existing provider and operator telemetry can supplement samples; comprehensive machine-readable per-query telemetry would need a separate explicitly bounded operator-log design.
+Store compact evidence used by the agent as part of an authorized phase decision or the existing structured scientific state, with conditions, count status and limits. Keep the scientific read tool read-only. Seed-selection metrics can carry bounded evidence used before the first iteration, including verified membership row when needed. Existing provider and operator telemetry can supplement samples; all backend query observations are recorded in the dedicated operator journal specified below.
 
 ## Instructions, diagnostics and scientific evaluation
 
@@ -66,9 +66,33 @@ Use independent worktrees after approval where edits can converge cleanly. Lead 
 - Integration/security: actual typed calls, centralized capability enforcement on phase writes, unauthorized/retired/sibling/management cases, local checkpoint/rollover/restart, seed membership enforcement, no write surface from the count worker. Exercise token-mode forwarder and existing isolated dispatcher, without changing provider behavior. Verify source hashes, sealed CReM reads and SQLite integrity.
 - M3 local workflow: scripted equivalent of the agent chooses and docks seeds, records exploration, reads counts, generates/docks, transitions to exploitation, resumes and finishes budget using the fixture docking backend. Run applicable CReM, tool, state, diagnostics, provider, SQLite, isolation and full regression suites and `git diff --check`; document skips. Where usable, run a bounded real-data smoke using the canonical DB without copying or modifying it. Some existing fixtures expect repo-local `v2.db`; use an explicit fixture path or verified disposable test checkout if needed. Benchmark end-to-end count wall time and peak memory for fragments and larger molecules, including cold worker startup, capped and complete results and comparable compatibility-count cases. Fixture/real-data smoke does not establish strategy efficacy.
 
-## Decisions for M1 review
+## M1 implementation decisions
 
-1. Approve one decision per iteration and scheduled decimal floor, with crossing work attributed to the iteration's producing phase.
-2. Approve growth/mutation occurrence counts, V1's omission of unique-site and changed-atom counts, and the bounded generation-group novelty approximation.
-3. Confirm whether storing the relevant potential results in structured scientific evidence satisfies telemetry, or whether all calls need separately bounded operator logging.
-4. Approve original guidance plus potential enabled as an ablation arm, and the proposed fingerprint parameters. Final count cap and viable real-data smoke inputs will be established locally after approval.
+Store operator-only JSONL next to the authoritative run database, at `run.sqlite.transformation-potential.jsonl` in the normal isolated layout. Join started and finished events by query ID. A started event without a finish identifies incomplete coverage after interruption or a recording failure. Reserve two 16 KiB records before querying and refuse new queries explicitly when the file reaches its 64 MiB cap. File creation and append require a private regular file under trusted state storage. The agent receives query ID and result via the typed response. Annotate server-observed session and active iteration from authoritative state, leaving them null where unavailable. Analyze the JSONL separately from agent rationale. The matching run database supplies immutable DB identity. Preserve original-mode shapes when disabled.
+
+Foundation owns configuration, phase SQL, and persistence. Lead integrates CLI/service/dispatcher/server. CReM owns the worker, diagnostics owns snapshot/metrics, and prompts owns provider-neutral templates and manifest. Exact authoritative phase and query interfaces below coordinate these edits.
+
+- Strategy object keys: mode, exploration_fraction, transformation_potential.
+- Phase input: phase_decision with phase, reason, evidence. Inspection exposes search_strategy and search_phase. Decision fields include phase, previous_phase, changed, reason, evidence, and the iteration's frozen counters.
+- Query input: operation, radius, molecule_id or smiles, optional parameters and replace_ids. Worker accepts resolved exact SMILES; service resolves IDs and attaches telemetry and run context.
+- Stop at M2 after component implementation and targeted tests. Full workflow validation and final integration signoff are M3.
+
+## M2 interfaces available for review
+
+Auto exploration experiment:
+
+```yaml
+max_successful_dockings: 1000
+n_seeds: 10
+search_strategy:
+  mode: auto
+  transformation_potential: true
+```
+
+For a scheduled split, set `mode: scheduled` and `exploration_fraction: 0.8`. For the potential-only ablation, set `mode: original` and enable `transformation_potential`. Omit the block for the historical baseline.
+
+Example grow request: `{"operation":"grow","radius":3,"molecule_id":"seed-01","replace_ids":[0]}`. Use a radius and atom ID allowed in the actual run. During seed browsing, supply `smiles` in place of `molecule_id`. The result includes `query_id`, `occurrence_count`, `complete`, `truncated`, `status`, and effective limits and conditions. Initial ceilings are 50,000 occurrences, 15 seconds per worker invocation, and 4096 MiB address space, reduced by existing run query settings where applicable. Address space includes mappings and differs from RSS.
+
+Start an auto iteration with `{"phase_decision":{"phase":"EXPLORATION","reason":"Compare promising seed lineages","evidence":[{"query_id":"example-id"}]}}`. The scheduled mode computes the phase and accepts a reason without a phase. The authoritative run state exposes the latest recorded decision, active phase and scheduled recommendation where applicable, realized allocation, and crossing/overshoot.
+
+Operator coverage is read from the JSONL journal. Join completed results by query ID and flag unmatched starts or a malformed trailing line as incomplete coverage. A full or unavailable journal prevents further queries with an explicit error. Session attribution is present where the supplied capability matches the current authoritative session; calls without verifiable attribution retain null. The last iteration ID can be reported between iterations while active phase and iteration remain null. Journal flushes protect against normal process interruption; durability across sudden storage or host loss has not been validated.

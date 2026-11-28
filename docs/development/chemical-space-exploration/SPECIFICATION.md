@@ -824,3 +824,15 @@ Keep these three documents together in this directory:
 - `PROGRESS.md` records completed work, test evidence, deviations and open issues across sessions.
 
 Current authorization covers Phase 1 only. Stop after the architecture review and plan, and obtain approval before implementing functionality.
+
+## M1 approval and clarifications
+
+M1 is approved. Implement components and run targeted local validation through M2, then stop for review. M3 requires separate approval.
+
+Approved: one phase decision per iteration, atomic frozen budget and phase state, agent-controlled auto phases in both directions, scheduled decimal floor with all crossing work attributed to its producing iteration, and soft guidance. Report requested split, realized allocation, and overshoot. Read-only evidence gathering is available before and after a decision, including during seeding and between iterations.
+
+The potential toggle is independent of phase mode. V1 counts pinned grow/mutate replacement occurrences and omits unreliable unique-site or changed-atom counts. Compare counts under matching effective parameters, radius, set, site scope, and counting conditions. A truncated count is an observed lower bound, and equal truncation is not equality. Keep selection scientific and agent-controlled. No persistent cache or size-normalized scoring in V1. Choose resource limits with local measurement.
+
+Record every executed potential query in compact bounded operator telemetry, with query ID returned or otherwise exposed, run/session, open iteration/phase when applicable, input identity/SMILES, operation/radius, effective parameters/site scope, database/set identity, result or failure, bounds, elapsed time and timestamp. Report retention or recording gaps explicitly. Keep backend observations distinct from agent interpretation. Store no replacements, redundant transcripts or scientific-state writes for this telemetry.
+
+Use Morgan bits (radius 3, 2048, no chirality). Novelty is a retrospective snapshot metric against eligible seeds and earlier generation groups, with deterministic bounded references and explicit coverage. Subset estimates are upper bounds. Missing comparators yield null.
