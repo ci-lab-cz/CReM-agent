@@ -528,6 +528,19 @@ def _allow_aborted_iterations(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def create_search_phase_table(conn: sqlite3.Connection) -> None:
+    """Initialize the optional phase ledger alongside new experimental metadata."""
+    conn.execute(
+        """CREATE TABLE agent_iteration_phase_decisions (
+            iteration_id INTEGER PRIMARY KEY REFERENCES agent_iterations(iteration_id),
+            phase TEXT NOT NULL CHECK (phase IN ('EXPLORATION','EXPLOITATION')),
+            previous_phase TEXT CHECK (previous_phase IN ('EXPLORATION','EXPLOITATION')),
+            reason TEXT NOT NULL,
+            evidence_json TEXT NOT NULL
+        )"""
+    )
+
+
 def migrate(path: Path | str, now: str) -> None:
     with connect(path) as conn:
         has_versions = conn.execute(

@@ -38,6 +38,73 @@ def close(repo, iteration, status='COMPLETE'):
         conn.execute('UPDATE agent_iterations SET status=? WHERE iteration_id=?',(status,iteration))
 
 
+def test_experimental_structure_and_phase_snapshot(history, monkeypatch):
+    from crem_agent import search_diagnostics
+
+    repo = history
+    add_seed(repo, mol_id='seed-02', smiles='CCN', score=-8)
+    repo.start_iteration()
+    parent = candidate(repo, 1, 'Cc1ccccc1', -11)
+    close(repo, 1)
+    repo.start_iteration()
+    child = candidate(repo, 2, 'CCc1ccccc1', -12, parent)
+    peer = candidate(repo, 2, 'c1ccncc1', -10)
+    candidate(repo, 2, 'CCCCO')
+    with connect(repo.path) as conn:
+        conn.execute('UPDATE run_metadata SET config_json=?', (json.dumps({'search_strategy': {'mode': 'auto'}}),))
+        conn.execute('''CREATE TABLE agent_iteration_phase_decisions
+            (iteration_id INTEGER PRIMARY KEY, phase TEXT)''')
+        conn.execute("INSERT INTO agent_iteration_phase_decisions VALUES (1,'EXPLORATION'), (2,'EXPLOITATION')")
+        conn.execute('UPDATE agent_actions SET source_mol_ids_json=?,transformation_path_json=? WHERE final_mol_id=?',
+                     (json.dumps([parent, 'seed-02']), json.dumps([
+                         {'operation': 'grow'}, {'operation': 'link', 'second_source_id': 'seed-02'},
+                     ]), child))
+    with connect(repo.path, readonly=True) as conn:
+        before = list(conn.iterdump())
+    monkeypatch.setattr(search_diagnostics, 'NOVELTY_REFERENCE_LIMIT', 1)
+    result = repo.search_diagnostics(window_evaluations=1, limit=5)
+    chemical = result['chemical_space']
+    assert chemical['phase_scope'].startswith('all recorded outcomes by producing iteration')
+    assert chemical['phases']['EXPLORATION']['outcomes']['successful_scored'] == 1
+    exploitation = chemical['phases']['EXPLOITATION']
+    assert exploitation['outcomes']['successful_scored'] == 2
+    assert exploitation['outcomes']['pending'] == 1
+    assert exploitation['beating_frozen_incumbent'] == 1
+    assert exploitation['mean_gain_over_frozen_incumbent'] == 0
+    assert exploitation['distinct_scaffolds'] == 2
+    assert exploitation['scaffolds_first_seen_in_phase'] == 1
+    assert exploitation['largest_known_primary_root_share_of_evaluations'] == 1
+    groups = {r['mol_id']: r for r in chemical['structural_comparisons']['groups']}
+    assert set(groups) == {peer, child}
+    detail = groups[child]
+    assert detail['primary_parent_id'] == parent
+    assert detail['recorded_secondary_source_ids'] == ['seed-02']
+    assert detail['heavy_atom_count_change'] == 1
+    assert detail['scaffold_changed'] is False
+    assert detail['changed_atom_count'] is None
+    assert 0 < detail['primary_parent_tanimoto'] < 1
+    assert detail['novelty'] == {'value': 1 - detail['primary_parent_tanimoto'],
+                                 'eligible_references': 3, 'selected_references': 1,
+                                 'compared_references': 1, 'upper_bound': True}
+    assert 'chemical_space' in result and len(json.dumps(result).encode()) < 8192
+    with connect(repo.path, readonly=True) as conn:
+        assert list(conn.iterdump()) == before
+
+
+def test_structural_diagnostics_deal_with_missing_reference_and_conflicting_parent():
+    from crem_agent.search_diagnostics import _structural_details
+
+    row = {'id': 'm', 'parent_id': 'seed', 'primary_parent_mol_id': 'other', 'action_id': 1,
+           'smi': 'CCO', 'iteration': 1, 'scaffold': '', 'source_mol_ids_json': '["seed", "other"]'}
+    same_group_peer = {'id': 'peer', 'smi': 'CCN', 'iteration': 1}
+    detail, = _structural_details([row], [row, same_group_peer], {'seed': {'smi': 'CC'}}, 1)
+    assert detail['comparison_status'] == 'conflicting_primary_parent'
+    assert detail['heavy_atom_count_change'] is None
+    assert detail['primary_parent_tanimoto'] is None
+    assert detail['novelty'] == {'value': None, 'eligible_references': 0, 'selected_references': 0,
+                                 'compared_references': 0, 'upper_bound': None}
+
+
 @pytest.mark.parametrize('direction,sign',[('minimize',-1),('maximize',1)])
 def test_live_progress_frozen_baselines_and_iteration_grouped_plateau(history,direction,sign):
     repo=history

@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 from rdkit import Chem
@@ -18,6 +19,14 @@ from .crem_sqlite import crem, connect_immutable, get_db_info, validate_sealed_d
 OPERATIONS = ("mutate", "grow", "link", "make_cycle")
 LOGGER = logging.getLogger(__name__)
 _QUERY_MEMORY_EXIT = 86
+_POTENTIAL_MAX_OCCURRENCES = 50_000
+_POTENTIAL_MAX_SECONDS = 15.0
+_POTENTIAL_MAX_MEMORY_MB = 4096
+_POTENTIAL_COUNT_SEMANTICS = (
+    "One unsampled CReM iterator yield per compatible replacement row in an enumerated "
+    "source context, excluding equal source and replacement cores. Repeated contexts may "
+    "count the same row again. Not a count of unique sites or final molecules."
+)
 _QUERY_REFINEMENTS = [
     "increase parameters.min_freq",
     "tighten fragment size/property parameters",
@@ -51,6 +60,18 @@ def _compatible_query_worker(connection, request: dict) -> None:
             compatible_query_memory_mb=request["memory_mb"],
             fixed_parameters=request.get("fixed_parameters", {}),
         )
+        if "potential" in request:
+            if not memory_limit_enforced:
+                connection.send({"kind": "limited", "termination_reason": "resource_limit_unavailable",
+                                 "memory_limit_enforced": False})
+                return
+            result = database._count_transformation_potential(**request["potential"])
+            import resource
+            result["worker_peak_rss_mib"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                                                  / (1024 ** (2 if os.uname().sysname == "Darwin" else 1)), 3)
+            connection.send({"kind": "result", "result": result,
+                             "memory_limit_enforced": memory_limit_enforced})
+            return
         last_reported = -1
         last_report_time = 0.0
 
@@ -72,6 +93,11 @@ def _compatible_query_worker(connection, request: dict) -> None:
             connection.send({"kind": "limited", "termination_reason": "memory_limit"})
         except Exception:
             os._exit(_QUERY_MEMORY_EXIT)
+    except sqlite3.Error as exc:
+        if "potential" in request and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_NOMEM:
+            connection.send({"kind": "limited", "termination_reason": "memory_limit"})
+        else:
+            connection.send({"kind": "internal_error", "error": type(exc).__name__})
     except AgentToolError as exc:
         connection.send({"kind": "tool_error", "error": type(exc).__name__, "message": str(exc)})
     except Exception as exc:
@@ -92,6 +118,39 @@ def _stop_query_worker(process) -> bool:
     if stopped:
         process.close()
     return stopped
+
+
+def _run_potential_worker(request: dict, *, deadline: float) -> dict:
+    """Wait for a single bounded result; always reap the disposable worker."""
+    context = multiprocessing.get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    process = context.Process(target=_compatible_query_worker, args=(send, request),
+                              name="crem-transformation-potential", daemon=True)
+    started = False
+    try:
+        process.start()
+        started = True
+        send.close()
+        if receive.poll(max(0, deadline - time.monotonic())):
+            try:
+                message = receive.recv()
+            except EOFError:
+                process.join(0.1)
+                reason = "resource_limit" if process.exitcode == _QUERY_MEMORY_EXIT else "worker_error"
+                return {"kind": "limited", "termination_reason": reason}
+            if message.get("termination_reason") == "memory_limit":
+                message["termination_reason"] = "resource_limit"
+                message["memory_limit_enforced"] = True
+            return message
+        return {"kind": "limited", "termination_reason": "timeout"}
+    finally:
+        receive.close()
+        send.close()
+        if started:
+            process.join(0.05)
+            _stop_query_worker(process)
+        else:
+            process.close()
 
 
 def _query_log(**values) -> None:
@@ -269,6 +328,120 @@ class CReMDatabase:
         return {"input_smiles": smiles, "canonical_smiles": canonical_smiles(mol),
                 "atom_id_basis": "parsed input_smiles; reuse that exact SMILES with these atom IDs",
                 "atoms": atoms, "bonds": bonds}
+
+    def transformation_potential(self, operation: str, smiles: str, radius: int, *,
+                                 replace_ids: list[int] | None = None,
+                                 parameters: dict | None = None) -> dict:
+        """Count bounded, unsampled replacement occurrences without assembling molecules."""
+        if operation not in ("grow", "mutate"):
+            raise ConfigurationError("transformation potential supports grow and mutate only")
+        self._validate_radius(radius)
+        if not isinstance(smiles, str) or not smiles.strip() or len(smiles) > 2048:
+            raise ConfigurationError("transformation potential requires 1–2048 characters of SMILES")
+        if replace_ids is not None and (
+            not isinstance(replace_ids, list) or not 1 <= len(replace_ids) <= 128
+            or any(type(atom_id) is not int or atom_id < 0 for atom_id in replace_ids)
+            or len(set(replace_ids)) != len(replace_ids)
+        ):
+            raise ConfigurationError("replace_ids must contain 1–128 distinct non-negative integers")
+        effective = self._potential_parameters(operation, parameters)
+        limits = {
+            "max_occurrences": _POTENTIAL_MAX_OCCURRENCES,
+            "timeout_seconds": min(self.compatible_query_timeout_seconds, _POTENTIAL_MAX_SECONDS),
+            "memory_mb": min(self.compatible_query_memory_mb, _POTENTIAL_MAX_MEMORY_MB),
+        }
+        request = {
+            "path": str(self.path), "fragment_set": self.fragment_set,
+            "radius_min": self.radius_min, "radius_max": self.radius_max,
+            "memory_mb": limits["memory_mb"], "timeout_seconds": limits["timeout_seconds"],
+            "potential": {"operation": operation, "smiles": smiles, "radius": radius,
+                          "replace_ids": replace_ids, "effective": effective,
+                          "cap": limits["max_occurrences"]},
+        }
+        started = time.monotonic()
+        message = _run_potential_worker(request, deadline=started + limits["timeout_seconds"])
+        if message["kind"] == "tool_error":
+            error = {"ConfigurationError": ConfigurationError,
+                     "ChemistryError": ChemistryError}.get(message["error"], AgentToolError)
+            raise error(message["message"])
+        if message["kind"] == "result":
+            result = message["result"]
+        else:
+            result = {"occurrence_count": None, "heavy_atoms": None, "complete": False,
+                      "truncated": False, "status": message.get("termination_reason", "worker_error")}
+        return {**result, "operation": operation, "radius": radius, "geometry_filter_applied": False,
+                "input_smiles": smiles, "fragment_set": self.fragment_set,
+                "effective_parameters": effective,
+                "site_scope": {"replace_ids": replace_ids, "atom_id_basis":
+                               "parsed input with appended hydrogens for grow; parsed input for mutate"},
+                "count_semantics": _POTENTIAL_COUNT_SEMANTICS,
+                "limits": {**limits, "memory_limit_enforced": message.get("memory_limit_enforced")},
+                "elapsed_seconds": round(time.monotonic() - started, 6)}
+
+    def _potential_parameters(self, operation: str, parameters: dict | None) -> dict:
+        effective = self._effective_parameters(operation, parameters)
+        defaults = {"min_freq": 0, "symmetry_fixes": False}
+        if operation == "grow":
+            defaults.update(min_atoms=1, max_atoms=2, min_rel_size=0, max_rel_size=1,
+                            replace_cycles="no")
+            # grow_mol forwards these kwargs to mutate_mol.
+            shared = {name: effective[name] for name in ("min_rel_size", "max_rel_size", "replace_cycles")
+                      if name in effective}
+            validate_parameters({"mutate": shared}, check_defaults=True, allow_choices=False)
+        else:
+            defaults.update(min_size=0, max_size=10, min_rel_size=0, max_rel_size=1,
+                            min_inc=-2, max_inc=2, replace_cycles="partial_exo",
+                            discard_ring_geometry=True)
+        reserved = {"return_frag_smi_only", "dist"}
+        if operation == "grow":
+            reserved.update({"min_size", "max_size", "min_inc", "max_inc", "discard_ring_geometry"})
+        properties = {name for names in self.info["properties"].values() for name in names}
+        if len(effective) > 32 or len(json.dumps(effective).encode()) > 2048:
+            raise ConfigurationError("transformation potential parameters exceed supported bounds")
+        for name in effective:
+            if name in reserved or (name not in defaults and name not in properties):
+                raise ConfigurationError(f"unsupported transformation potential parameter: {name}")
+        return {**defaults, **effective}
+
+    def _count_transformation_potential(self, *, operation, smiles, radius, replace_ids,
+                                        effective, cap):
+        mol = mol_from_smiles(smiles)
+        heavy_atoms = mol.GetNumHeavyAtoms()
+        if not 1 <= heavy_atoms <= 128:
+            raise ChemistryError("transformation potential requires 1–128 heavy atoms")
+        arguments = dict(effective)
+        if operation == "grow":
+            mol = Chem.AddHs(mol)
+            arguments.update(min_size=0, max_size=0,
+                             min_inc=arguments.pop("min_atoms"), max_inc=arguments.pop("max_atoms"))
+        # CReM applies this when assembling a final ring, which a count never does.
+        arguments.pop("discard_ring_geometry", None)
+        for name, value in arguments.items():
+            if isinstance(value, dict) and set(value) == {"range"}:
+                arguments[name] = tuple(value["range"])
+        protected = None
+        if replace_ids is not None:
+            if max(replace_ids) >= mol.GetNumAtoms():
+                raise ConfigurationError("replace_ids contains an atom outside the CReM input")
+            selected = set(replace_ids)
+            for atom_id in replace_ids:
+                site = mol.GetAtomWithIdx(atom_id)
+                if operation == "mutate" or site.GetAtomicNum() != 1:
+                    selected.update(atom.GetIdx() for atom in site.GetNeighbors()
+                                    if atom.GetAtomicNum() == 1)
+            protected = [atom.GetIdx() for atom in mol.GetAtoms() if atom.GetIdx() not in selected
+                         and (operation == "mutate" or atom.GetAtomicNum() == 1)]
+        iterator = _crem_products(crem.get_replacements, mol, str(self.path), radius,
+                                  protected_ids_1=protected, set_names=self.fragment_set, **arguments)
+        count = 0
+        with closing(iterator):
+            for count, _ in enumerate(iterator, start=1):
+                if count > cap:
+                    break
+        complete = count <= cap
+        return {"occurrence_count": min(count, cap), "complete": complete,
+                "truncated": not complete, "status": "complete" if complete else "truncated",
+                "heavy_atoms": heavy_atoms}
 
     def compatible_fragments(
         self,

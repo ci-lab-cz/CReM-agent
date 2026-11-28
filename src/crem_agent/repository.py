@@ -13,6 +13,8 @@ from .errors import (
     InvalidArgumentsError, StateError,
 )
 from .schema import connect
+from .search_strategy import (PHASES, normalize_search_strategy, scheduled_boundary,
+                              scheduled_phase, validate_phase_decision)
 from .util import canonical_json, utcnow
 
 
@@ -47,6 +49,9 @@ _ACTION_SUMMARY_COLUMNS = """
     action_id, iteration_id, hypothesis_id, primary_parent_mol_id, source_mol_ids_json,
     operation_summary, final_candidate_smiles, expected_effect, docking_outcome, score_change
 """
+
+
+_GENERATED_SUCCESS = "parent_id IS NOT NULL AND docking_status='SUCCESS' AND docking_score IS NOT NULL"
 
 
 def validate_rejection_reason(reason: object) -> str:
@@ -89,7 +94,7 @@ class RunRepository:
         conn = conn or connect(self.path, readonly=True)
         try:
             return int(conn.execute(
-                "SELECT COUNT(*) FROM mols WHERE parent_id IS NOT NULL AND docking_status='SUCCESS' AND docking_score IS NOT NULL"
+                f"SELECT COUNT(*) FROM mols WHERE {_GENERATED_SUCCESS}"
             ).fetchone()[0])
         finally:
             if own:
@@ -193,7 +198,100 @@ class RunRepository:
             conn.commit()
             return inserted
 
-    def start_iteration(self, observation: str | None = None) -> dict:
+    def iteration_phase_decision(self, iteration_id: int, conn: sqlite3.Connection | None = None) -> dict | None:
+        if conn is None:
+            with connect(self.path, readonly=True) as reader:
+                reader.execute("BEGIN")
+                return self.iteration_phase_decision(iteration_id, reader)
+        metadata = conn.execute("SELECT config_json FROM run_metadata WHERE id=1").fetchone()
+        strategy = normalize_search_strategy(json.loads(metadata[0]).get("search_strategy"))
+        if strategy["mode"] == "original":
+            return None
+        return self._iteration_phase_decision(conn, iteration_id)
+
+    @staticmethod
+    def _iteration_phase_decision(conn: sqlite3.Connection, iteration_id: int) -> dict | None:
+        row = conn.execute(
+            """SELECT i.iteration_id, i.start_time, i.success_count_before, i.remaining_budget,
+                      d.phase, d.previous_phase, d.reason, d.evidence_json
+               FROM agent_iterations i LEFT JOIN agent_iteration_phase_decisions d USING (iteration_id)
+               WHERE i.iteration_id=?""",
+            (iteration_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["phase"] is None:
+            raise StateError("tracked optimization iteration is missing its phase decision")
+        decision = dict(row)
+        decision["changed"] = decision["previous_phase"] not in (None, decision["phase"])
+        decision["evidence"] = json.loads(decision.pop("evidence_json"))
+        return decision
+
+    def search_phase_status(self, conn: sqlite3.Connection | None = None) -> dict | None:
+        if conn is None:
+            with connect(self.path, readonly=True) as reader:
+                reader.execute("BEGIN")
+                return self.search_phase_status(reader)
+        metadata = conn.execute(
+            "SELECT config_json,max_successful_dockings,final_stop_reason FROM run_metadata WHERE id=1"
+        ).fetchone()
+        strategy = normalize_search_strategy(json.loads(metadata["config_json"]).get("search_strategy"))
+        if strategy["mode"] == "original":
+            return None
+        maximum = metadata["max_successful_dockings"]
+        boundary = scheduled_boundary(strategy, maximum)
+        successful = self.generated_success_count(conn)
+        remaining = max(maximum - successful, 0)
+        latest_id = open_id = boundary_reached_id = crossing_id = None
+        realized = dict.fromkeys(PHASES, 0)
+        for row in conn.execute(
+            f"""WITH outcomes AS (
+                    SELECT iteration, COUNT(*) AS successful FROM mols
+                    WHERE {_GENERATED_SUCCESS} GROUP BY iteration
+                )
+                SELECT i.iteration_id,i.status,i.success_count_before,d.phase,
+                       COALESCE(o.successful, 0) AS successful
+                FROM agent_iterations i
+                LEFT JOIN agent_iteration_phase_decisions d USING(iteration_id)
+                LEFT JOIN outcomes o ON o.iteration=i.iteration_id
+                ORDER BY i.iteration_id"""
+        ):
+            latest_id = row["iteration_id"]
+            if row["phase"] is None:
+                raise StateError("tracked optimization iteration is missing its phase decision")
+            if row["status"] not in ("COMPLETE", "FAILED", "ABORTED"):
+                open_id = latest_id
+            realized[row["phase"]] += row["successful"]
+            if boundary is not None and row["phase"] == "EXPLORATION":
+                before = row["success_count_before"]
+                after = before + row["successful"]
+                if before < boundary <= after and boundary_reached_id is None:
+                    boundary_reached_id = latest_id
+                if before < boundary < after and crossing_id is None:
+                    crossing_id = latest_id
+        latest = self._iteration_phase_decision(conn, latest_id) if latest_id is not None else None
+        active = latest if open_id == latest_id else None
+        if open_id is not None and open_id != latest_id:
+            active = self._iteration_phase_decision(conn, open_id)
+        return {
+            "active_iteration_id": open_id,
+            "active_phase": active["phase"] if active else None,
+            "active_decision": active,
+            "latest_decision": latest,
+            "recommended_next_phase": scheduled_phase(boundary, successful)
+            if boundary is not None and remaining and metadata["final_stop_reason"] is None else None,
+            "successful_generated_dockings": successful,
+            "remaining_budget": remaining,
+            "requested_exploration_fraction": strategy.get("exploration_fraction"),
+            "scheduled_boundary": boundary,
+            "realized_successful_dockings": realized,
+            "unattributed_successful_dockings": successful - sum(realized.values()),
+            "boundary_reached_iteration_id": boundary_reached_id,
+            "boundary_crossing_iteration_id": crossing_id,
+            "exploration_overshoot": max(realized["EXPLORATION"] - boundary, 0) if boundary is not None else None,
+        }
+
+    def start_iteration(self, observation: str | None = None, phase_decision: dict | None = None) -> dict:
         with connect(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._require_active_run(conn)
@@ -202,14 +300,38 @@ class RunRepository:
             md = dict(conn.execute("SELECT * FROM run_metadata WHERE id=1").fetchone())
             count = self.generated_success_count(conn)
             iteration = int(conn.execute("SELECT COALESCE(MAX(iteration_id),0)+1 FROM agent_iterations").fetchone()[0])
+            strategy = normalize_search_strategy(json.loads(md["config_json"]).get("search_strategy"))
+            decision = None
+            if strategy["mode"] != "original":
+                decision = validate_phase_decision(phase_decision)
+                boundary = scheduled_boundary(strategy, md["max_successful_dockings"])
+                if boundary is not None:
+                    phase = scheduled_phase(boundary, count)
+                    if decision["phase"] is not None and decision["phase"] != phase:
+                        raise InvalidArgumentsError("phase_decision.phase conflicts with the scheduled phase")
+                    decision["phase"] = phase
+                elif decision["phase"] is None:
+                    raise InvalidArgumentsError("auto mode requires phase_decision.phase")
+                previous = self._iteration_phase_decision(conn, iteration - 1)
+            elif phase_decision is not None:
+                raise InvalidArgumentsError("phase_decision applies only to auto or scheduled mode")
             best = self._best_raw_docking_score(conn, md["docking_score_direction"])
             conn.execute(
                 """INSERT INTO agent_iterations(iteration_id,status,start_time,success_count_before,remaining_budget,
                    best_score_before,observation_summary) VALUES (?,'STARTED',?,?,?,?,?)""",
                 (iteration, utcnow(), count, max(md["max_successful_dockings"] - count, 0), best, observation),
             )
+            result = dict(conn.execute("SELECT * FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone())
+            if decision is not None:
+                conn.execute(
+                    """INSERT INTO agent_iteration_phase_decisions
+                       (iteration_id,phase,previous_phase,reason,evidence_json) VALUES (?,?,?,?,?)""",
+                    (iteration, decision["phase"], previous["phase"] if previous else None,
+                     decision["reason"], canonical_json(decision["evidence"])),
+                )
+                result["phase_decision"] = self._iteration_phase_decision(conn, iteration)
             conn.commit()
-            return dict(conn.execute("SELECT * FROM agent_iterations WHERE iteration_id=?", (iteration,)).fetchone())
+            return result
 
     @staticmethod
     def _require_open_iteration(conn: sqlite3.Connection, iteration: int) -> str:

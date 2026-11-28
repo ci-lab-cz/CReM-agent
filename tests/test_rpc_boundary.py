@@ -874,3 +874,39 @@ def test_docking_backend_error_survives_unix_socket_round_trip(tmp_path, run_db,
 def stat_is_socket(path: Path) -> bool:
     import stat
     return path.exists() and stat.S_ISSOCK(path.stat().st_mode)
+
+
+def test_potential_rpc_records_correlated_operator_events_without_state_changes(tmp_path, run_db, monkeypatch):
+    from crem_agent import potential_telemetry
+    from crem_agent.crem_adapter import CReMDatabase
+
+    store = _store_with_run(tmp_path, run_db)
+    db = store.db_path("test-run")
+    with connect(db) as conn:
+        conn.execute("UPDATE run_metadata SET config_json=?", (json.dumps({
+            "search_strategy": {"mode": "original", "transformation_potential": True},
+        }),))
+    server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+    launched = []
+
+    def count(self, operation, smiles, radius, **kwargs):
+        launched.append((operation, smiles, radius))
+        return {"status": "truncated", "complete": False, "occurrence_count": 10,
+                "effective_parameters": {"min_atoms": 1}, "elapsed_seconds": 0.1}
+
+    monkeypatch.setattr(CReMDatabase, "transformation_potential", count)
+    request = {"run_id": "test-run", "tool": "get_transformation_potential",
+               "params": {"operation": "grow", "smiles": "CCO", "radius": 3}}
+    before = db.read_bytes()
+    result = server.dispatch(request)
+    journal = db.with_name(db.name + ".transformation-potential.jsonl")
+    records = [json.loads(row) for row in journal.read_text().splitlines()]
+    assert [r["event"] for r in records] == ["started", "finished"]
+    assert all(r["query_id"] == result["query_id"] for r in records)
+    assert records[0]["run_id"] == "test-run"
+    assert records[0]["iteration_id"] is records[0]["phase"] is records[0]["session_id"] is None
+    assert records[1]["occurrence_count"] == 10
+    assert db.read_bytes() == before
+    monkeypatch.setattr(potential_telemetry, "MAX_JOURNAL_BYTES", 1)
+    assert "capacity reached" in server.request_response(request)["message"]
+    assert len(launched) == 1

@@ -804,7 +804,8 @@ def test_oversized_provider_event_is_rejected_and_child_group_stopped(tmp_path, 
     assert signals == [(123456, signal.SIGTERM), (123456, signal.SIGKILL)]
 
 
-def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase_tracked", [False, True])
+def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, monkeypatch, phase_tracked):
     prefix, codex, client = _environment(tmp_path)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -813,8 +814,11 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
         "run_id": "run-1", "model": "gpt-test", "session_id": session_id,
         "turn_count": 1, "created_at": "now",
     }))
-    monkeypatch.setattr("crem_agent.autonomous.rpc_call",
-                        lambda *_args, **_kwargs: _active_state())
+    initial = _active_state()
+    if phase_tracked:
+        initial["search_strategy"] = {"mode": "auto", "transformation_potential": False}
+        initial["search_phase"] = {"active_phase": "EXPLORATION"}
+    monkeypatch.setattr("crem_agent.autonomous.rpc_call", lambda *_args, **_kwargs: initial)
     monkeypatch.setattr("crem_agent.autonomous.shutil.which",
                         lambda name: str(client) if name == "crem-agent" else None)
     runner = AutonomousRunner(AutonomousConfig(
@@ -833,7 +837,13 @@ def test_runner_reuses_session_and_fails_resumably_after_no_progress(tmp_path, m
     assert "resume" in runner._command(json.loads((workspace / "orchestrator.json").read_text()))
     with pytest.raises(StateError, match="without changing authoritative run state"):
         runner.run()
-    assert prompts == [_render_template(_load_template("resume_prompt"), {})]
+    baseline = _render_template(_load_template("resume_prompt"), {})
+    if phase_tracked:
+        assert prompts[0].startswith(baseline)
+        assert "Continue the recorded phase" in prompts[0]
+        assert "phase_decision" in prompts[0]
+    else:
+        assert prompts == [baseline]
     assert json.loads((workspace / "orchestrator.json").read_text())["turn_count"] == 2
 
 
@@ -1648,3 +1658,56 @@ def test_permission_denial_is_nonretryable_and_keeps_resume_state(tmp_path, monk
     assert state['session_id'] == session_id
     assert state['turn_count'] == 1 and state['last_exit_code'] == exit_code
     assert 'terminal_at' not in state
+
+
+def test_experimental_manifest_preserves_original_and_independent_ablation():
+    from crem_agent.autonomous import _tool_manifest
+
+    original = _tool_manifest()["tools"]
+    potential = _tool_manifest(search_strategy={"mode": "original", "transformation_potential": True})["tools"]
+    tracked = _tool_manifest(search_strategy={"mode": "auto", "transformation_potential": False})["tools"]
+    assert "get_transformation_potential" not in original
+    assert "phase_decision" not in original["start_iteration"]["optional"]
+    assert "get_transformation_potential" in potential
+    assert potential["start_iteration"] == original["start_iteration"]
+    assert "get_transformation_potential" not in tracked
+    assert "phase_decision" in tracked["start_iteration"]["optional"]
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_experimental_contract_and_tool_manifest_share_effective_strategy(tmp_path, monkeypatch, agent):
+    prefix, executable, client = _environment(tmp_path)
+    monkeypatch.setattr("crem_agent.autonomous.shutil.which",
+                        lambda name: str(client) if name == "crem-agent" else None)
+    runner = AutonomousRunner(AutonomousConfig(
+        run_id="run-1", model="test", workspace=tmp_path / "workspace",
+        analysis_prefix=prefix, agent=agent,
+        codex_executable=executable, claude_executable=executable,
+    ))
+    baseline = runner._write_contract()
+    baseline_manifest = (runner.workspace / "tool-manifest.json").read_bytes()
+
+    for mode, enabled in (("original", False), ("original", True), ("auto", False),
+                          ("auto", True), ("scheduled", True)):
+        strategy = {"mode": mode, "transformation_potential": enabled}
+        if mode == "scheduled":
+            strategy["exploration_fraction"] = 0.8
+        contract = runner._write_contract(strategy)
+        manifest = json.loads((runner.workspace / "tool-manifest.json").read_bytes())
+        assert contract.startswith(baseline)
+        assert (runner.workspace / "AGENT_CONTRACT.md").read_text() == contract
+        assert "{{" not in contract
+        assert ("## Experimental chemical-space search" in contract) == (mode != "original")
+        assert ("get_transformation_potential" in contract) == enabled
+        assert ("get_transformation_potential" in manifest["tools"]) == enabled
+        assert ("phase_decision" in manifest["tools"]["start_iteration"]["optional"]) == (mode != "original")
+        if mode == "original" and not enabled:
+            assert contract == baseline
+            assert (runner.workspace / "tool-manifest.json").read_bytes() == baseline_manifest
+        if mode == "auto":
+            assert "switch in either direction" in contract
+        if mode == "scheduled":
+            assert "derives the phase from successful generated dockings" in contract
+        if enabled:
+            assert "lower bound" in contract
+            assert "exactly one of molecule_id or smiles" in manifest["tools"]["get_transformation_potential"]["notes"]

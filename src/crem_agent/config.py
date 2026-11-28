@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .errors import ConfigurationError
 from .crem_parameters import validate_parameters, validate_radii
+from .search_strategy import normalize_search_strategy
 
 
 def validate_seed_inputs(input_seeds: Path | None, input_seed_smiles: Path | str | None) -> None:
@@ -68,8 +69,14 @@ class RunConfig:
     agent_provider: str = "codex"
     input_seed_smiles: Path | None = None
     seed_poses: Path | None = None
+    search_strategy: dict | None = None
+
+    @property
+    def effective_search_strategy(self) -> dict:
+        return normalize_search_strategy(self.search_strategy)
 
     def validate(self) -> None:
+        normalize_search_strategy(self.search_strategy)
         from .seed_queries import validate_limits
         validate_limits(self.seed_query_timeout_seconds, self.seed_query_memory_mb,
                         self.seed_query_max_rows, self.seed_query_max_offset)
@@ -114,6 +121,10 @@ class RunConfig:
 
     def serializable(self) -> dict:
         value = asdict(self)
+        if self.search_strategy is None:
+            value.pop("search_strategy")
+        else:
+            value["search_strategy"] = self.effective_search_strategy
         for key in ("output_db", "crem_db", "docking_config", "receptor", "input_seed_smiles", "seed_poses"):
             value[key] = str(value[key]) if value[key] is not None else None
         return value

@@ -92,6 +92,8 @@ def _print(value) -> None:
 def _add_crem_constraints(parser) -> None:
     parser.add_argument("--crem-radius", type=int, choices=range(1, 6),
                         help="fix the CReM radius for this run (default: agent chooses 3..5)")
+    parser.add_argument("--search-strategy", type=parse_json_object, metavar="JSON",
+                        help="experimental search strategy settings")
     parser.add_argument("--crem-parameters", type=parse_json_object, default={}, metavar="JSON",
                         help='run constraints per operation; scalars fix values, lists allow choices, e.g. {"grow":{"min_atoms":[1,2]}}')
 
@@ -397,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
             run_kwargs = {
                 name: getattr(args, name)
                 for name in (
-                    "crem_db", "crem_set", "crem_parameters", "docking_score_direction", "docking_config",
+                    "crem_db", "crem_set", "crem_parameters", "search_strategy", "docking_score_direction", "docking_config",
                     "receptor", "protonation", "seed", "n_seeds", "max_successful_dockings",
                     "max_dock_batch", "store_shortlist", "top_n",
                     "min_top_scaffolds",

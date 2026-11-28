@@ -236,6 +236,9 @@ class AgentRPCServer:
                     result = self.store.import_artifact(service, params)
                 elif tool == "export_readonly_snapshot":
                     result = self.store.export_snapshot(run_id)
+                elif tool == "get_transformation_potential":
+                    result = service.get_transformation_potential(
+                        **params, run_id=run_id, session_token=supplied_session_token)
                 else:
                     result = dispatch_tool(service, tool, params, isolated=True)
             except Exception as exc:

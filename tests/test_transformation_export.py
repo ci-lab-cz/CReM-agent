@@ -41,6 +41,29 @@ def by_id(document):
     return {r['identity']['mol_id']:r for r in document['molecules']}
 
 
+def test_experimental_export_keeps_phase_decisions_and_producing_iteration(history):
+    history.start_iteration()
+    child = candidate(history, 1, 'CCCO', score=-11)
+    ordinary = transformation_records(history.path, 'replica')
+    assert 'search_phase' not in by_id(ordinary)[child]
+    assert 'search_phase_decisions' not in ordinary
+    strategy = {'mode': 'scheduled', 'exploration_fraction': .5, 'transformation_potential': True}
+    with connect(history.path) as conn:
+        conn.execute('UPDATE run_metadata SET config_json=?', (json.dumps({'search_strategy': strategy}),))
+        conn.execute('''CREATE TABLE agent_iteration_phase_decisions
+            (iteration_id INTEGER PRIMARY KEY, phase TEXT, previous_phase TEXT, reason TEXT, evidence_json TEXT)''')
+        conn.execute('INSERT INTO agent_iteration_phase_decisions VALUES (?,?,?,?,?)',
+                     (1, 'EXPLORATION', None, 'seed diversity', '[{"query_id":"q1"}]'))
+    document = transformation_records(history.path, 'replica')
+    assert document['run_metadata']['search_strategy'] == strategy
+    assert by_id(document)[child]['search_phase'] == 'EXPLORATION'
+    assert by_id(document)['seed-01']['search_phase'] is None
+    decision, = document['search_phase_decisions']
+    assert decision['success_count_before'] == 0
+    assert decision['remaining_budget'] == 100
+    assert decision['evidence'] == [{'query_id': 'q1'}]
+
+
 def test_multistep_link_lineages_and_export_only_analysis(history,tmp_path):
     repo=history; repo.start_iteration()
     path=[dict(operation='grow',radius=3,parameters={'min_atoms':1},replace_ids=[0]),

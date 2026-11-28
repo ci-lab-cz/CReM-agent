@@ -386,12 +386,31 @@ def _child_environment(analysis_prefix: Path) -> dict[str, str]:
 _ALIAS_TOOLS = frozenset({"record_agent_state"})
 
 
-def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False) -> dict:
+def _tool_manifest(*, filesystem_isolated: bool = False, local_dev: bool = False,
+                   search_strategy: dict | None = None) -> dict:
+    strategy = search_strategy or {}
     tools = {}
     for name in sorted(ALLOWED_TOOLS - RUNNER_MANAGED_TOOLS - _ALIAS_TOOLS):
+        if name == "get_transformation_potential" and not strategy.get("transformation_potential"):
+            continue
         required, optional = TOOL_PARAM_SCHEMAS[name]
+        if name == "start_iteration" and strategy.get("mode", "original") == "original":
+            optional = optional - {"phase_decision"}
         tools[name] = {"required": sorted(required), "optional": sorted(optional),
                        "notes": _TOOL_NOTES.get(name, "read-only inspection or direct typed operation")}
+    if strategy.get("mode", "original") != "original":
+        phase_rule = ("provide phase as EXPLORATION or EXPLOITATION"
+                      if strategy["mode"] == "auto" else "omit phase so the service can derive it")
+        tools["start_iteration"]["notes"] = (
+            "At each new iteration, supply phase_decision with a nonblank reason and optional "
+            f"evidence array of objects; {phase_rule}. Resume an open iteration as recorded."
+        )
+    if "get_transformation_potential" in tools:
+        tools["get_transformation_potential"]["notes"] = (
+            "Provide exactly one of molecule_id or smiles; optional replace_ids restricts sites. "
+            "Counts compatible grow/mutate replacement occurrences without assembling final molecules. "
+            "Truncated counts are lower bounds. Compare matching settings and scope."
+        )
     tools["apply_multistep_path"]["example"] = {
         "iteration": 1,
         "event_key": "example-path-0001",
@@ -447,6 +466,8 @@ _TEMPLATES = {
     "rollover_prompt": "rollover_prompt.md",
     "checkpoint_prompt": "checkpoint_prompt.md",
     "resume_prompt": "resume_prompt.md",
+    "chemical_space_strategy": "chemical_space_strategy.md",
+    "transformation_potential": "transformation_potential.md",
 }
 _CONTRACT_PLACEHOLDERS = frozenset({
     "RUN_ID", "CALL_PREFIX", "ANALYSIS_PREFIX", "AGENT_NAME",
@@ -974,7 +995,9 @@ class AutonomousRunner:
                             else self.socket_path),
         ])
 
-    def _write_contract(self) -> str:
+    def _write_contract(self, search_strategy: dict | None = None) -> str:
+        strategy = search_strategy or {}
+        mode = strategy.get("mode", "original")
         prefix = self._call_prefix()
         execution_boundary = ""
         analysis_inputs = ""
@@ -993,12 +1016,31 @@ class AutonomousRunner:
             execution_boundary=execution_boundary,
             analysis_inputs=analysis_inputs,
         )
+        if mode != "original":
+            rule = (
+                "Supply phase as EXPLORATION or EXPLOITATION. Generally begin with exploration. "
+                "You can switch in either direction as the evidence warrants."
+                if mode == "auto" else
+                "The service derives the phase from successful generated dockings. "
+                "Keep crossing batches in their producing iteration."
+            )
+            contract += "\n" + _render_template(_load_template("chemical_space_strategy"), {"PHASE_RULE": rule})
+        if strategy.get("transformation_potential"):
+            guidance = (
+                "In exploration, weigh availability substantially for plausible seeds and parents, "
+                "including weaker absolute scorers. In exploitation, use it for useful local options. "
+                "Keep selection chemical and target-driven."
+                if mode != "original" else ""
+            )
+            contract += "\n" + _render_template(
+                _load_template("transformation_potential"), {"POTENTIAL_GUIDANCE": guidance})
         (self.workspace / "AGENT_CONTRACT.md").write_text(contract)
         _atomic_json(
             self.workspace / "tool-manifest.json",
             _tool_manifest(
                 filesystem_isolated=os.environ.get("CREM_AGENT_FILESYSTEM_ISOLATED") == "1",
                 local_dev=self.db_path is not None,
+                search_strategy=strategy,
             ),
         )
         return contract
@@ -1238,13 +1280,27 @@ class AutonomousRunner:
             state["model"] = recorded_model
             if self._synchronize_provider_session(state, initial, recorded_model):
                 _atomic_json(self.state_path, state)
-            contract = self._write_contract()
+            search_strategy = initial.get("search_strategy")
+            contract = self._write_contract(search_strategy) if search_strategy else self._write_contract()
             rollover_prompt = _render_template(_load_template("rollover_prompt"), {
                 "CALL_PREFIX": self._call_prefix(),
                 "MANIFEST_PATH": str(self.workspace / "tool-manifest.json"),
             })
             checkpoint_prompt = _render_template(_load_template("checkpoint_prompt"), {})
             resume_prompt = _render_template(_load_template("resume_prompt"), {})
+            if search_strategy and search_strategy["mode"] != "original":
+                phase_recovery = (
+                    "\nInspect search_phase before new work. Continue the recorded phase of any "
+                    "open iteration. For the next iteration, consult the experimental strategy "
+                    "section of AGENT_CONTRACT.md and record phase_decision at start.\n"
+                )
+                resume_prompt += phase_recovery
+                rollover_prompt += phase_recovery
+            if search_strategy and search_strategy["transformation_potential"]:
+                rollover_prompt += (
+                    "\nTransformation availability guidance and query limits are in "
+                    "AGENT_CONTRACT.md and the relevant tool-manifest entry.\n"
+                )
             current_state = initial
             previous_fingerprint = canonical_json(initial)
             stalled_turns = 0

@@ -499,6 +499,9 @@ def _initialize_staged_run(config: RunConfig, input_seeds: Path | None,
     tool_source_hash = _tool_source_hash()
     with connect(config.output_db) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if config.effective_search_strategy["mode"] != "original":
+            from .schema import create_search_phase_table
+            create_search_phase_table(conn)
         conn.execute(
             """INSERT INTO run_metadata(id,run_start,tool_git_commit,tool_source_sha256,crem_git_commit,crem_version,crem_db_path,
                crem_db_identity_json,crem_db_schema,crem_set,receptor_sha256,docking_config_sha256,docking_backend,
@@ -718,6 +721,11 @@ class AgentService:
         )
 
     @property
+    def search_strategy(self) -> dict:
+        from .search_strategy import normalize_search_strategy
+        return normalize_search_strategy(json.loads(self.metadata["config_json"]).get("search_strategy"))
+
+    @property
     def db_path(self) -> Path:
         return self.repo.path
 
@@ -762,6 +770,8 @@ class AgentService:
                 "seed_query_max_offset": expected.seed_query_max_offset,
             }
             stored_config = json.loads(service.metadata["config_json"])
+            if expected.search_strategy is not None and expected.effective_search_strategy != service.search_strategy:
+                raise ConfigurationError("restart search_strategy differs from the initialized run")
             mismatches = {}
             for key, expected_value in comparisons.items():
                 if key == "crem_parameters":
@@ -1155,6 +1165,11 @@ class AgentService:
                 ),
             },
         }
+        if self.search_strategy["mode"] != "original":
+            decision = self.repo.iteration_phase_decision(iteration, conn)
+            handoff["phase_decision"] = {
+                key: decision[key] for key in ("iteration_id", "phase", "changed", "success_count_before")
+            }
         serialized = canonical_json(_bounded_handoff_value(handoff))
         if len(serialized.encode()) > _HANDOFF_MAX_BYTES:
             raise StateError("deterministic iteration handoff exceeds the 64 KiB ceiling")
@@ -1222,6 +1237,11 @@ class AgentService:
                 "remaining": max(int(metadata["max_successful_dockings"]) - after, 0),
             },
         }
+        if self.search_strategy["mode"] != "original":
+            decision = self.repo.iteration_phase_decision(iteration, conn)
+            checkpoint["phase_decision"] = {
+                key: decision[key] for key in ("iteration_id", "phase", "changed", "success_count_before")
+            }
         serialized = canonical_json(_bounded_handoff_value(checkpoint))
         if len(serialized.encode()) > _HANDOFF_MAX_BYTES:
             raise StateError("open-iteration checkpoint exceeds the 64 KiB ceiling")
@@ -1966,7 +1986,13 @@ class AgentService:
                 "rollover_id", "completed_iteration", "provider", "model",
                 "retired_session_id", "handoff_sha256", "created_at",
             )} if rollover is not None else None)
+            strategy = self.search_strategy
+            search_state = {}
+            if strategy["mode"] != "original" or strategy["transformation_potential"]:
+                search_state["search_strategy"] = strategy
+                search_state["search_phase"] = self.repo.search_phase_status(conn)
         return {
+            **search_state,
             "seeds": seeds,
             "crem_constraints": {
                 "selected_set": self.metadata["crem_set"],
@@ -2265,7 +2291,68 @@ class AgentService:
             current = expected_product
         return replayed
 
-    def start_iteration(self, observation: str | None = None) -> dict:
+    def get_transformation_potential(self, operation, radius, *, molecule_id=None, smiles=None,
+                                     parameters=None, replace_ids=None, run_id=None, session_token=None):
+        from .errors import InvalidArgumentsError
+        from .potential_telemetry import potential_query_journal
+        from time import monotonic
+
+        if not self.search_strategy["transformation_potential"]:
+            raise ConfigurationError("transformation potential is disabled for this run")
+        if (molecule_id is None) == (smiles is None):
+            raise InvalidArgumentsError("provide exactly one of molecule_id and smiles")
+        with connect(self.db_path, readonly=True) as conn:
+            conn.execute("BEGIN")
+            if molecule_id is not None:
+                row = conn.execute("SELECT smi FROM mols WHERE id=?", (molecule_id,)).fetchone()
+                if row is None:
+                    raise InvalidArgumentsError("unknown molecule_id")
+                smiles = row[0]
+            latest = conn.execute(
+                "SELECT iteration_id,status FROM agent_iterations ORDER BY iteration_id DESC LIMIT 1"
+            ).fetchone()
+            active_iteration = (latest[0] if latest is not None and
+                                latest[1] not in ("COMPLETE", "FAILED", "ABORTED") else None)
+            decision = None
+            if active_iteration is not None and self.search_strategy["mode"] != "original":
+                decision = self.repo.iteration_phase_decision(active_iteration, conn)
+            session = conn.execute("""SELECT session_id,session_token_sha256
+                FROM agent_provider_sessions WHERE status='ACTIVE'""").fetchone()
+        observed_session = None
+        if session is not None and isinstance(session_token, str) and session[1] and hmac.compare_digest(
+            session[1], hashlib.sha256(session_token.encode()).hexdigest()
+        ):
+            observed_session = session[0]
+        try:
+            valid_smiles = isinstance(smiles, str) and bool(smiles.strip()) and len(smiles.encode()) <= 2048
+        except UnicodeEncodeError:
+            valid_smiles = False
+        if not valid_smiles:
+            raise InvalidArgumentsError("expected a nonempty UTF-8 SMILES of at most 2048 bytes")
+        query_id = uuid.uuid4().hex
+        context = {
+            "query_id": query_id, "run_id": run_id, "session_id": observed_session,
+            "iteration_id": active_iteration, "latest_iteration_id": latest[0] if latest else None,
+            "phase": decision["phase"] if decision else None,
+            "operation": operation, "radius": radius, "molecule_id": molecule_id, "smiles": smiles,
+            "parameters": parameters, "replace_ids": replace_ids, "fragment_set": self.metadata["crem_set"],
+        }
+        with potential_query_journal(self.db_path, context) as record:
+            started = monotonic()
+            try:
+                result = self.crem.transformation_potential(
+                    operation, smiles, radius, parameters=parameters, replace_ids=replace_ids,
+                )
+            except Exception as exc:
+                record({"status": getattr(exc, "error_code", type(exc).__name__),
+                        "occurrence_count": None, "complete": False, "elapsed_seconds": monotonic() - started})
+                if isinstance(exc, (InvalidArgumentsError, ConfigurationError, ChemistryError)):
+                    exc.details = {**getattr(exc, "details", {}), "query_id": query_id}
+                raise
+            record(result)
+        return {"query_id": query_id, "molecule_id": molecule_id, "smiles": smiles, **result}
+
+    def start_iteration(self, observation: str | None = None, phase_decision: dict | None = None) -> dict:
         self.require_active_run()
         with connect(self.db_path, readonly=True) as conn:
             rollover = conn.execute(
@@ -2291,7 +2378,7 @@ class AgentService:
             raise StateError("seed docking must finish before optimization iteration 1")
         if not successful:
             raise StateError("at least one seed must dock successfully before optimization")
-        return self.repo.start_iteration(observation)
+        return self.repo.start_iteration(observation, phase_decision=phase_decision)
 
     def _generation_context(self, iteration: int | None, scope: str | None,
                             *, allow_posthoc: bool) -> tuple[int | None, str]:

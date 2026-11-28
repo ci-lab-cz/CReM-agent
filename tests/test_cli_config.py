@@ -205,3 +205,32 @@ def test_claude_token_file_yaml_resolves_relative_and_cli_overrides(settings, tm
     assert captured[-1].claude_oauth_token_file == tmp_path/'profile/subscription.token'
     assert main([*args,'--claude-oauth-token-file','selected.token']) == 0
     assert captured[-1].claude_oauth_token_file == Path('selected.token')
+
+
+def test_search_strategy_config_round_trip_and_inherited_resume(tmp_path):
+    from dataclasses import replace
+    from crem_agent.config import RunConfig
+    from crem_agent.errors import ConfigurationError
+    from crem_agent.service import AgentService, initialize_run
+
+    config = tmp_path / "strategy.yml"
+    config.write_text("search_strategy: {mode: scheduled, exploration_fraction: 0.8, transformation_potential: true}\n")
+    args = parse_run_args(build_parser(), ["isolated-run", "--config", str(config),
+                                          "--run", "test-run", "--workspace-root", str(tmp_path),
+                                          "--crem-db", "v2.db", "--model", "test-model"])
+    expected = RunConfig(output_db=tmp_path / "run.sqlite", crem_db=Path("v2.db").resolve(),
+                         search_strategy=args.search_strategy, n_seeds=1)
+    initialize_run(expected)
+    resumed = AgentService.resume(expected.output_db, expected=replace(expected, search_strategy=None))
+    state = resumed.inspect_run_state()
+    assert state["search_strategy"] == args.search_strategy
+    assert state["search_phase"]["active_phase"] is None
+    with pytest.raises(ConfigurationError, match="restart search_strategy differs"):
+        AgentService.resume(expected.output_db, expected=replace(expected, search_strategy={"mode": "original"}))
+    from conftest import add_seed
+
+    add_seed(resumed.repo)
+    iteration = resumed.start_iteration(phase_decision={"reason": "Compare distinct seed lineages"})
+    assert iteration["phase_decision"]["phase"] == "EXPLORATION"
+    restarted = AgentService.resume(expected.output_db, expected=expected)
+    assert restarted.inspect_run_state()["search_phase"]["active_decision"] == iteration["phase_decision"]

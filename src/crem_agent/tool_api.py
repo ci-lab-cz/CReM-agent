@@ -22,7 +22,7 @@ ALLOWED_TOOLS = frozenset({
     "dock_seeds", "get_docking_results", "list_successful_molecules", "list_best_molecules",
     "inspect_molecule", "inspect_pose", "get_pose_atoms", "inspect_target", "analyze_interactions",
     "get_interaction_details",
-    "get_budget_status", "get_search_diagnostics", "get_top100_status", "finish_iteration", "record_agent_state",
+    "get_budget_status", "get_search_diagnostics", "get_transformation_potential", "get_top100_status", "finish_iteration", "record_agent_state",
     "register_provider_session", "archive_provider_event", "get_provider_usage", "get_current_handoff", "list_ready_candidates",
     "record_open_iteration_checkpoint", "retire_provider_session",
     "list_provider_sessions", "search_session_history", "get_session_history_page",
@@ -64,7 +64,9 @@ TOOL_PARAM_SCHEMAS = {
     "get_candidate_properties": _schema("smiles"),
     "filter_candidates": _schema("smiles", "iteration rejection_contexts"),
     "deduplicate_candidates": _schema("smiles", "iteration rejection_contexts"),
-    "start_iteration": _schema(optional="observation"),
+    "get_transformation_potential": _schema(
+        "operation radius", "molecule_id smiles parameters replace_ids"),
+    "start_iteration": _schema(optional="observation phase_decision"),
     "record_hypothesis": _schema("iteration hypothesis expected references"),
     "conclude_hypothesis": _schema("hypothesis_id status conclusion"),
     "record_rejection": _schema(
@@ -136,7 +138,9 @@ TOOL_PARAM_TYPES = {
     "get_candidate_properties": {"smiles": "string"},
     "filter_candidates": {"smiles": "string_array", "iteration": "integer_or_null", "rejection_contexts": "object_array"},
     "deduplicate_candidates": {"smiles": "string_array", "iteration": "integer_or_null", "rejection_contexts": "object_array"},
-    "start_iteration": {"observation": "string_or_null"},
+    "get_transformation_potential": {"operation": "string", "radius": "integer",
+        "molecule_id": "string", "smiles": "string", "parameters": "object", "replace_ids": "integer_array"},
+    "start_iteration": {"observation": "string_or_null", "phase_decision": "object"},
     "record_hypothesis": {"iteration": "integer", "hypothesis": "string", "expected": "string", "references": "object_or_array"},
     "conclude_hypothesis": {"hypothesis_id": "integer", "status": "string", "conclusion": "string"},
     "record_rejection": {"iteration": "integer", "reason": "string", "details": "object", "smiles": "string_or_null", "hypothesis_id": "integer_or_null", "candidate_token": "string_or_null", "event_key": "string_or_null", "path": "object_array_or_null"},
@@ -602,6 +606,8 @@ def dispatch_tool(service: AgentService, tool: str, params: dict, *, isolated: b
         return service.get_interaction_details(**p)
     if tool == "get_budget_status":
         return service.repo.budget_status()
+    if tool == "get_transformation_potential":
+        return service.get_transformation_potential(**p)
     if tool == "get_search_diagnostics":
         return service.repo.search_diagnostics(**p)
     if tool == "get_top100_status":

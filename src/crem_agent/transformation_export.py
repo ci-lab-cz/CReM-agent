@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 
 from .errors import ConfigurationError
+from .search_strategy import normalize_search_strategy
 from .util import utcnow
 
 
@@ -45,11 +46,24 @@ def transformation_records(db, run_id):
         conn.execute('BEGIN')
         # Establish the snapshot before recording its observation time.
         metadata_row = conn.execute('''SELECT run_start,run_end,docking_score_direction,
-            tool_git_commit,crem_git_commit,crem_version,crem_set,random_seed
+            tool_git_commit,crem_git_commit,crem_version,crem_set,random_seed,config_json
             FROM run_metadata WHERE id=1''').fetchone()
         if metadata_row is None:
             raise ConfigurationError('transformation export requires initialized run metadata')
         metadata = dict(metadata_row)
+        strategy = normalize_search_strategy(json.loads(metadata.pop('config_json')).get('search_strategy'))
+        tracked = strategy['mode'] != 'original'
+        if tracked or strategy['transformation_potential']:
+            metadata['search_strategy'] = strategy
+        decisions = {}
+        if tracked:
+            for row in conn.execute('''SELECT d.iteration_id,d.phase,d.previous_phase,d.reason,d.evidence_json,
+                    i.success_count_before,i.remaining_budget,i.best_score_before,i.status
+                FROM agent_iteration_phase_decisions d JOIN agent_iterations i USING (iteration_id)
+                ORDER BY d.iteration_id'''):
+                decision = dict(row)
+                decision['evidence'] = json.loads(decision.pop('evidence_json'))
+                decisions[decision['iteration_id']] = decision
         observed_at = utcnow()
         schema_version = conn.execute('PRAGMA user_version').fetchone()[0]
         molecules = [dict(r) for r in conn.execute('''SELECT id,stereo_id,smi,iteration,
@@ -132,6 +146,8 @@ def transformation_records(db, run_id):
                   'sources_complete': source_status == 'complete' and path_status == 'complete' and not any(
                       e in errors for e in ('unresolved_source', 'link_source_reference_unavailable')),
                   'provenance_errors': sorted(set(errors))}
+        if tracked:
+            record['search_phase'] = decisions.get(row['iteration'], {}).get('phase')
         records.append(record)
         parents.append(parent)
 
@@ -191,7 +207,8 @@ def transformation_records(db, run_id):
             'snapshot_observed_at': observed_at, 'database_schema_version': schema_version,
             'run_metadata': metadata,
             'score_semantics': 'recorded at export snapshot, not necessarily at action start',
-            'molecule_count': len(records), 'molecules': records}
+            'molecule_count': len(records), 'molecules': records,
+            **({'search_phase_decisions': list(decisions.values())} if tracked else {})}
 
 
 def export_transformations(db, output, run_id):

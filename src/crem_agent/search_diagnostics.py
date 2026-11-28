@@ -1,14 +1,72 @@
 """Live read-only diagnostics, grouped by generation iteration, not arrival time."""
 import json
+from bisect import bisect_left
 from collections import Counter, defaultdict
+from functools import lru_cache
 
-from .errors import ConfigurationError, StateError
+from .chemistry import mol_from_smiles
+from .errors import ChemistryError, ConfigurationError, StateError
 from .progress import SCORE_TOLERANCE, endpoint_evidence, finite_score, gain_class, score_gain
 from .schema import connect
+from .search_strategy import PHASES, normalize_search_strategy
 from .util import utcnow
 
 MAX_RESPONSE_BYTES = 8192
 TERMINAL_ITERATIONS = {'COMPLETE', 'FAILED', 'ABORTED'}
+NOVELTY_REFERENCE_LIMIT = 256
+FINGERPRINT_PARAMETERS = {'radius': 3, 'fpSize': 2048, 'includeChirality': False}
+
+
+def _structural_details(recent, eligible, by_id, limit):
+    from rdkit import DataStructs
+    from rdkit.Chem import rdFingerprintGenerator
+
+    generator = rdFingerprintGenerator.GetMorganGenerator(**FINGERPRINT_PARAMETERS)
+
+    @lru_cache(maxsize=2 * NOVELTY_REFERENCE_LIMIT)
+    def structure(smiles):
+        try:
+            molecule = mol_from_smiles(smiles)
+        except ChemistryError:
+            return None
+        return molecule.GetNumHeavyAtoms(), generator.GetFingerprint(molecule)
+
+    # Both lists are ordered by generation iteration then ID in the snapshot.
+    generations = [r['iteration'] for r in eligible]
+    details = []
+    for row in reversed(recent[-limit:]):
+        child = structure(row['smi'])
+        parent_id = row['parent_id']
+        parent_row = by_id.get(parent_id)
+        comparison = 'complete'
+        if parent_row is None:
+            comparison = 'missing_primary_parent'
+        elif row['action_id'] is not None and row['primary_parent_mol_id'] != parent_id:
+            comparison = 'conflicting_primary_parent'
+        elif child is None or structure(parent_row['smi']) is None:
+            comparison = 'unavailable_structure'
+        parent = structure(parent_row['smi']) if comparison == 'complete' else None
+        comparable_scaffold = parent is not None and None not in (row['scaffold'], parent_row['scaffold'])
+        prior_count = bisect_left(generations, row['iteration'])
+        references = eligible[max(0, prior_count - NOVELTY_REFERENCE_LIMIT):prior_count]
+        fingerprints = [reference[1] for r in references if (reference := structure(r['smi'])) is not None]
+        similarity = (max(DataStructs.BulkTanimotoSimilarity(child[1], fingerprints))
+                      if child is not None and fingerprints else None)
+        value = 1 - similarity if similarity is not None else None
+        secondary = (sorted(set(json.loads(row['source_mol_ids_json'])) - {parent_id})
+                     if row['action_id'] is not None else None)
+        details.append({'mol_id': row['id'], 'iteration': row['iteration'],
+            'primary_parent_id': parent_id, 'comparison_status': comparison,
+            'recorded_secondary_source_ids': secondary[:5] if secondary is not None else None,
+            'secondary_source_count': len(secondary) if secondary is not None else None,
+            'primary_parent_tanimoto': DataStructs.TanimotoSimilarity(child[1], parent[1]) if parent else None,
+            'heavy_atom_count_change': child[0] - parent[0] if parent else None,
+            'scaffold_changed': row['scaffold'] != parent_row['scaffold'] if comparable_scaffold else None,
+            'changed_atom_count': None,
+            'novelty': {'value': value, 'eligible_references': prior_count,
+                        'selected_references': len(references), 'compared_references': len(fingerprints),
+                        'upper_bound': len(fingerprints) < prior_count if value is not None else None}})
+    return details
 
 
 def search_diagnostics(path, window_evaluations=30, limit=5):
@@ -17,7 +75,11 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
             raise ConfigurationError(f'{name} must be an integer from 1 to {maximum}')
     with connect(path, readonly=True) as conn:
         conn.execute('BEGIN')
-        direction = conn.execute('SELECT docking_score_direction FROM run_metadata WHERE id=1').fetchone()[0]
+        metadata = conn.execute('SELECT docking_score_direction,config_json FROM run_metadata WHERE id=1').fetchone()
+        direction = metadata['docking_score_direction']
+        strategy = normalize_search_strategy(json.loads(metadata['config_json']).get('search_strategy'))
+        tracked = strategy['mode'] != 'original'
+        phases = dict(conn.execute('SELECT iteration_id,phase FROM agent_iteration_phase_decisions')) if tracked else {}
         timestamp = utcnow()
         iterations = {r['iteration_id']: dict(r) for r in conn.execute(
             'SELECT iteration_id,status,best_score_before FROM agent_iterations ORDER BY iteration_id')}
@@ -223,6 +285,43 @@ def search_diagnostics(path, window_evaluations=30, limit=5):
     def encode_size():
         return len(json.dumps(result, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode())
     sections = [result['primary_root_lineages'], result['repeated_direction_outcomes']]
+    if tracked:
+        first_scaffold_group = {}
+        phase_rows = defaultdict(list)
+        for row in generated:
+            phase_rows[phases.get(row['iteration'])].append(row)
+            if scored(row) and row['scaffold']:
+                first_scaffold_group.setdefault(row['scaffold'], row['iteration'])
+
+        def phase_summary(phase):
+            items = phase_rows[phase]
+            evaluated = [r for r in items if scored(r)]
+            gains = [evidence[r['id']]['gain_over_best_before_iteration'] for r in evaluated]
+            comparable = [g for g in gains if g is not None]
+            known_roots = Counter(root for r in evaluated if (root := root_of(r['id'])[0]) is not None)
+            largest_root = max(known_roots.values(), default=0)
+            distinct = {r['scaffold'] for r in evaluated if r['scaffold']}
+            return {'outcomes': outcomes(items), 'incumbent_comparable': len(comparable),
+                    'beating_frozen_incumbent': sum(g > SCORE_TOLERANCE for g in comparable),
+                    'mean_gain_over_frozen_incumbent': sum(comparable) / len(comparable) if comparable else None,
+                    'distinct_scaffolds': len(distinct),
+                    'scaffolds_first_seen_in_phase': sum(phases.get(first_scaffold_group[s]) == phase for s in distinct),
+                    'distinct_primary_roots': len(known_roots),
+                    'largest_known_primary_root_share_of_evaluations': largest_root / len(evaluated) if known_roots else None,
+                    'unresolved_primary_roots': len(evaluated) - sum(known_roots.values())}
+
+        structural = {'total': len(recent_scored), 'groups': _structural_details(recent_scored, successful, by_id, limit)}
+        result['chemical_space'] = {
+            'phase_scope': 'all recorded outcomes by producing iteration; successful scientific metrics require finite scores',
+            'phases': {phase: phase_summary(phase) for phase in PHASES},
+            'missing_phase_outcomes': outcomes(phase_rows[None]),
+            'fingerprint': {'type': 'Morgan bits', **FINGERPRINT_PARAMETERS},
+            'structural_scope': 'recent scored endpoints against recorded primary parent (including multistep/link); changed atoms unavailable',
+            'novelty_scope': 'snapshot 1-max(Tanimoto) against finite scored seeds and earlier generation groups; newest iteration/ID slice',
+            'novelty_reference_limit': NOVELTY_REFERENCE_LIMIT,
+            'structural_comparisons': structural,
+        }
+        sections.append(structural)
     def counts():
         for section in sections:
             section['returned'] = len(section['groups'])
