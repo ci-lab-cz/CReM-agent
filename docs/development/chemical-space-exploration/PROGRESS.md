@@ -154,3 +154,64 @@ restriction was relaxed.
 M3 stopped for final review. No HPC job or full campaign ran. The local host's
 isolation prerequisite remains for a live end-to-end validation. Scientific
 efficacy remains unestablished.
+
+## M3.1 final code hardening
+
+Acceptance requires strict JSONL for both event types, rejection of invalid
+starts before worker execution, and an explicit operational failure with
+no scientific count when worker shutdown fails. Confirm existing authorization,
+journal limits and immutable database protections through focused regressions,
+the full local suite and independent review. Document process, host and storage
+durability separately. This milestone is limited to local code and tests.
+
+Implementation commit: `7c98707`.
+
+- Confirmed that `recv_message` accepted `1e309` as infinity and the previous
+  journal serializer emitted `Infinity`. The regression also failed against
+  `a62d90b`. `potential_telemetry.py` now uses strict deterministic UTF-8 JSON
+  locally. Invalid starts return `InvalidArguments` before an append or worker
+  launch. Invalid finishes return `StateError` with the query ID and leave an
+  unmatched start. The global codec, record and capacity limits, lock, mode and
+  partial-tail handling are unchanged.
+- Confirmed in code that `_run_potential_worker` discarded the result of
+  `_stop_query_worker`. `crem_adapter.py` now reports
+  `worker_cleanup_failed` with a null count if shutdown cannot be confirmed.
+  Further potential workers in the same process are blocked until retained
+  workers exit and can be reaped. Cleanup interrupts propagate and retain the
+  handle. Normal success, zero counts, truncation, timeout, memory failure and
+  unexpected worker failure keep their meanings.
+- `test_rpc_boundary.py` exercises an overflowing wire exponent, nested
+  nonfinite or unsupported data, invalid finishes, preserved bytes, strict
+  parsing and subsequent valid queries. `test_transformation_potential.py`
+  exercises bounded terminate/kill, stuck and interrupted cleanup, the
+  cross-adapter guard and recovery, and the finished failure journal with
+  unchanged authoritative DB bytes. The actual OS stuck-worker condition was
+  not reproduced. Normal worker completion and timeout use real local processes.
+- Independent review verified authorization and scientific-state invariance
+  through the existing call path and identified a cleanup-stage interrupt gap.
+  The final fix retains the handle in that path. The independent rerun passed
+  10 selected tests with 13 deselected. No other concrete in-scope issue remained.
+- The [experiment guide](../../chemical-space-exploration.md) records process
+  interruption and rollover behavior, torn-line handling, and the lack of a
+  persistence guarantee through host or storage loss. No per-query sync was added.
+
+Exact local validation commands from the repository root, with Unix socket
+binding enabled and an ignored `v2.db` symlink to the canonical fixture:
+
+```bash
+PYTHONPATH=src /home/sany/Workspace/Projects/articles/crem-agent/.venv-umap/bin/python \
+  -m pytest -o addopts= -q -rs tests/test_rpc_boundary.py tests/test_transformation_potential.py \
+  tests/test_chemical_space_workflow.py tests/test_session_rpc.py tests/test_search_strategy.py \
+  tests/test_session_rollover.py tests/test_mid_iteration_rollover.py tests/test_crem_immutable.py
+
+PYTHONPATH=src /home/sany/Workspace/Projects/articles/crem-agent/.venv-umap/bin/python \
+  -m pytest -o addopts= -q -rs tests
+git diff --check
+```
+
+Targeted: **197 passed** in 16.79 seconds. Full: **1,079 passed, 19 skipped,
+0 failed** in 36.62 seconds. The same M3 skips remained: 16 privileged OS
+integration cases, two opt-in Bubblewrap cases and one opt-in subscription case.
+The fixture symlink was removed after testing. Diff check passed. Abrupt host
+and storage failures were not exercised. No provider, deployment or HPC work
+was performed. M3.1 stops here for review.
