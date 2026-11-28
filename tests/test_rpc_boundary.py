@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from crem_agent.config import RunConfig
 from crem_agent.errors import (AgentSessionAuthenticationError, ConfigurationError,
                                DockingBackendError, InvalidArgumentsError,
                                QueryTooBroadError, SessionRolloverRequiredError)
-from crem_agent.rpc import call
+from crem_agent.rpc import call, recv_message
 from crem_agent.repository import RunRepository
 from crem_agent.schema import connect
 from crem_agent.server import AgentRPCServer
@@ -939,3 +940,77 @@ def test_potential_rpc_records_correlated_operator_events_without_state_changes(
     monkeypatch.setattr(potential_telemetry, "MAX_JOURNAL_BYTES", 1)
     assert "capacity reached" in server.request_response(request)["message"]
     assert len(launched) == 2
+
+
+def test_potential_rpc_journal_requires_strict_json(tmp_path, run_db, monkeypatch):
+    from crem_agent.crem_adapter import CReMDatabase
+
+    store = _store_with_run(tmp_path, run_db)
+    db = store.db_path("test-run")
+    with connect(db) as conn:
+        conn.execute("UPDATE run_metadata SET config_json=?", (json.dumps({
+            "search_strategy": {"mode": "original", "transformation_potential": True},
+        }),))
+    server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+    launched = []
+    outcome = {"status": "complete", "complete": True, "occurrence_count": 0,
+               "truncated": False, "elapsed_seconds": 0.125}
+
+    def count(self, operation, smiles, radius, *, parameters, **kwargs):
+        launched.append(parameters)
+        return outcome
+
+    def reject_constant(value):
+        pytest.fail(f"nonfinite JSON constant in journal: {value}")
+
+    monkeypatch.setattr(CReMDatabase, "transformation_potential", count)
+    request = {"run_id": "test-run", "tool": "get_transformation_potential",
+               "params": {"operation": "grow", "smiles": "CCO", "radius": 3,
+                          "parameters": {"mw": {"range": [1.25, 20.5]}}}}
+    journal = db.with_name(db.name + ".transformation-potential.jsonl")
+    before_db = db.read_bytes()
+    initial = server.dispatch(request)
+    assert initial["occurrence_count"] == 0 and initial["complete"]
+    intact = journal.read_bytes()
+
+    # The RPC parser rejects explicit Infinity/NaN, but a JSON exponent can
+    # overflow when converted to a Python float.
+    wire = io.BytesIO(json.dumps(request).replace("20.5", "1e309").encode() + b"\n")
+    invalid_requests = [recv_message(SimpleNamespace(recv=wire.read))]
+    for invalid in (float("inf"), float("-inf"), float("nan"), object()):
+        invalid_requests.append({**request, "params": {**request["params"], "parameters": {
+            "mw": {"range": [1.25, invalid]},
+        }}})
+    for invalid in invalid_requests:
+        response = server.request_response(invalid)
+        assert response["ok"] is False and response["error"] == "InvalidArguments"
+        assert journal.read_bytes() == intact
+    assert launched == [request["params"]["parameters"]]
+
+    invalid_outcomes = [
+        {**outcome, "elapsed_seconds": value}
+        for value in (float("inf"), float("-inf"), float("nan"), object())
+    ]
+    for outcome in [*invalid_outcomes, None]:
+        before_finish = journal.read_bytes()
+        response = server.request_response(request)
+        assert response["ok"] is False and response["error"] == "StateError"
+        assert "serialize the finished record" in response["message"]
+        lines = journal.read_bytes().removeprefix(before_finish).splitlines()
+        assert len(lines) == 1
+        start = json.loads(lines[0], parse_constant=reject_constant)
+        assert start["event"] == "started" and start["query_id"] in response["message"]
+
+    outcome = {"status": "truncated", "complete": False, "occurrence_count": 50_000,
+               "truncated": True, "elapsed_seconds": 0.25}
+    capped = server.dispatch(request)
+    assert capped["occurrence_count"] == 50_000 and capped["truncated"]
+    outcome.update(status="timeout", complete=False, occurrence_count=None, truncated=False)
+    unavailable = server.dispatch(request)
+    assert unavailable["status"] == "timeout" and unavailable["occurrence_count"] is None
+    records = [json.loads(line, parse_constant=reject_constant) for line in journal.read_bytes().splitlines()]
+    finished = {record["query_id"]: record["occurrence_count"]
+                for record in records if record["event"] == "finished"}
+    assert finished == {initial["query_id"]: 0, capped["query_id"]: 50_000,
+                        unavailable["query_id"]: None}
+    assert db.read_bytes() == before_db

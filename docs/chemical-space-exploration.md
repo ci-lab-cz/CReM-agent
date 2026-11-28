@@ -73,7 +73,10 @@ replacement row may occur in multiple contexts. Counts do not measure unique
 sites, products or scaffolds. Compare effective constraints, scope, and limits
 before interpreting differences. Capped counts are observed lower bounds and
 equal capped counts do not establish equality. Timeout, memory-limit and worker
-errors have null counts. See the returned effective limits for each query.
+errors have null counts. A `worker_cleanup_failed` status is an operational
+failure with a null count, even if the worker produced a result. The service
+blocks new potential workers in that process until the retained worker exits
+and can be reaped. See the returned effective limits for each query.
 
 Use `inspect_run_state` for the current phase and allocation and
 `get_search_diagnostics` for bounded phase outcomes and recent primary-parent
@@ -121,3 +124,21 @@ A partial trailing line blocks further queries. Preserve the journal, recover
 only complete newline-delimited records in an operator-controlled copy after
 stopping writers, and record the gap before restoring a usable journal. A full
 or unavailable journal returns an explicit error before launching a worker.
+
+### Journal durability
+
+The journal accepts only strict JSON. An invalid start is rejected before a
+worker runs. If a finished record cannot be serialized, the query fails
+explicitly and its valid start remains unmatched. Treat that query as missing
+an observation.
+
+Session rollover and process restart reuse the same run-specific journal.
+During ordinary process interruption, a fully written start can remain without
+a finish. Interruption during an append can leave a partial line, which blocks
+further queries until the operator recovers the journal as described above.
+
+Appends are unbuffered at the Python level and use the operating system's write
+path. A completed write does not guarantee persistence through abrupt host or
+storage failure. Those failures can lose recent records or leave partial data.
+The journal does not call `fsync()` per query and cannot guarantee detection of
+records lost entirely.

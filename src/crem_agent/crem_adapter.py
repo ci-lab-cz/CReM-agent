@@ -5,6 +5,7 @@ import logging
 import multiprocessing
 import os
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -22,6 +23,8 @@ _QUERY_MEMORY_EXIT = 86
 _POTENTIAL_MAX_OCCURRENCES = 50_000
 _POTENTIAL_MAX_SECONDS = 15.0
 _POTENTIAL_MAX_MEMORY_MB = 4096
+_POTENTIAL_WORKER_LOCK = threading.Lock()
+_UNREAPED_POTENTIAL_WORKERS: list[multiprocessing.Process] = []
 _POTENTIAL_COUNT_SEMANTICS = (
     "One unsampled CReM iterator yield per compatible replacement row in an enumerated "
     "source context, excluding equal source and replacement cores. Repeated contexts may "
@@ -121,36 +124,63 @@ def _stop_query_worker(process) -> bool:
 
 
 def _run_potential_worker(request: dict, *, deadline: float) -> dict:
-    """Wait for a single bounded result; always reap the disposable worker."""
+    """Accept a worker result only after bounded cleanup succeeds."""
+    cleanup_failure = {"kind": "limited", "termination_reason": "worker_cleanup_failed"}
     context = multiprocessing.get_context("spawn")
     receive, send = context.Pipe(duplex=False)
     process = context.Process(target=_compatible_query_worker, args=(send, request),
                               name="crem-transformation-potential", daemon=True)
     started = False
+    stopped = True
     try:
-        process.start()
-        started = True
+        with _POTENTIAL_WORKER_LOCK:
+            # All adapters in this service process share the guard, including
+            # adapters created after a local RPC reopens a run.
+            for previous in tuple(_UNREAPED_POTENTIAL_WORKERS):
+                try:
+                    alive = previous.is_alive()
+                except ValueError:
+                    # Cleanup may have closed the handle just before an interrupt.
+                    _UNREAPED_POTENTIAL_WORKERS.remove(previous)
+                    continue
+                if not alive:
+                    previous.join(0)
+                    previous.close()
+                    _UNREAPED_POTENTIAL_WORKERS.remove(previous)
+            if _UNREAPED_POTENTIAL_WORKERS:
+                return cleanup_failure
+            process.start()
+            started = True
         send.close()
+        message = {"kind": "limited", "termination_reason": "timeout"}
         if receive.poll(max(0, deadline - time.monotonic())):
             try:
                 message = receive.recv()
             except EOFError:
                 process.join(0.1)
                 reason = "resource_limit" if process.exitcode == _QUERY_MEMORY_EXIT else "worker_error"
-                return {"kind": "limited", "termination_reason": reason}
+                message = {"kind": "limited", "termination_reason": reason}
             if message.get("termination_reason") == "memory_limit":
                 message["termination_reason"] = "resource_limit"
                 message["memory_limit_enforced"] = True
-            return message
-        return {"kind": "limited", "termination_reason": "timeout"}
     finally:
         receive.close()
         send.close()
         if started:
-            process.join(0.05)
-            _stop_query_worker(process)
+            stopped = False
+            try:
+                process.join(0.05)
+                stopped = _stop_query_worker(process)
+            except OSError:
+                pass
+            finally:
+                if not stopped:
+                    with _POTENTIAL_WORKER_LOCK:
+                        _UNREAPED_POTENTIAL_WORKERS.append(process)
+                    LOGGER.error("transformation potential worker cleanup failed; new workers blocked until it exits")
         else:
             process.close()
+    return message if stopped else cleanup_failure
 
 
 def _query_log(**values) -> None:

@@ -2,22 +2,33 @@
 
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 import stat
 
 from .errors import InvalidArgumentsError, StateError
-from .util import canonical_json, utcnow
+from .util import utcnow
 
 
 MAX_RECORD_BYTES = 16 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 
 
-def _append(stream, record):
+def _append(stream, event, query_id, fields):
     try:
-        payload = (canonical_json({**record, "timestamp": utcnow()}) + "\n").encode("utf-8")
-    except (UnicodeError, ValueError, RecursionError) as exc:
-        raise InvalidArgumentsError("transformation potential telemetry requires bounded UTF-8 JSON") from exc
+        text = json.dumps(
+            {**fields, "event": event, "query_id": query_id, "timestamp": utcnow()},
+            sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        )
+        payload = (text + "\n").encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        if event == "started":
+            raise InvalidArgumentsError("transformation potential telemetry requires finite UTF-8 JSON") from exc
+        raise StateError(
+            "transformation potential telemetry could not serialize the finished record "
+            f"(query_id={query_id})"
+        ) from exc
     if len(payload) > MAX_RECORD_BYTES:
         raise StateError("transformation potential telemetry record exceeds its bound")
     if stream.write(payload) != len(payload):
@@ -33,7 +44,7 @@ def potential_query_journal(db_path, context):
 
     def append(event, fields):
         try:
-            _append(stream, {"event": event, "query_id": query_id, **fields})
+            _append(stream, event, query_id, fields)
         except OSError as exc:
             raise StateError(unavailable) from exc
 
