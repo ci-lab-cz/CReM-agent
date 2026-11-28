@@ -1019,7 +1019,13 @@ class AutonomousRunner:
         if mode != "original":
             rule = (
                 "Supply phase as EXPLORATION or EXPLOITATION. Generally begin with exploration. "
-                "You can switch in either direction as the evidence warrants."
+                "Weigh the opportunity cost of the remaining docking budget against coverage of promising families, "
+                "recent score gains, productivity of local modifications and any available transformation potential. "
+                "Keep exploring if credible regions remain underinvestigated. Exploit when targeted changes in a "
+                "productive family look more worthwhile. If local changes keep producing similar structures and scores "
+                "without progress, consider revisiting neglected families when budget permits. As the budget runs low, "
+                "consider whether targeted local optimization offers a better next evaluation. "
+                "You choose the phase and may switch in either direction."
                 if mode == "auto" else
                 "The service derives the phase from successful generated dockings. "
                 "Keep crossing batches in their producing iteration."

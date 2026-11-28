@@ -907,6 +907,35 @@ def test_potential_rpc_records_correlated_operator_events_without_state_changes(
     assert records[0]["iteration_id"] is records[0]["phase"] is records[0]["session_id"] is None
     assert records[1]["occurrence_count"] == 10
     assert db.read_bytes() == before
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CReMDatabase, "transformation_potential", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            server.dispatch(request)
+    server = AgentRPCServer(tmp_path / "agent.sock", store, service_factory=AgentService)
+    resumed = server.dispatch(request)
+    records = [json.loads(row) for row in journal.read_text().splitlines()]
+    assert [r["event"] for r in records] == ["started", "finished", "started", "started", "finished"]
+    assert records[2]["query_id"] not in {result["query_id"], resumed["query_id"]}
+    assert records[-1]["query_id"] == resumed["query_id"]
+
+    intact = journal.read_bytes()
+    journal.write_bytes(intact + b'{"event":')
+    assert "partial trailing record" in server.request_response(request)["message"]
+    assert journal.read_bytes() == intact + b'{"event":'
+    journal.write_bytes(intact)
+    journal.chmod(0o644)
+    assert "private regular journal" in server.request_response(request)["message"]
+    journal.chmod(0o600)
+    def worker_io_failure(*args, **kwargs):
+        raise OSError("worker failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(CReMDatabase, "transformation_potential", worker_io_failure)
+        response = server.request_response(request)
+        assert response["error"] == "InternalServiceError"
+        assert json.loads(journal.read_text().splitlines()[-1])["status"] == "OSError"
     monkeypatch.setattr(potential_telemetry, "MAX_JOURNAL_BYTES", 1)
     assert "capacity reached" in server.request_response(request)["message"]
-    assert len(launched) == 1
+    assert len(launched) == 2

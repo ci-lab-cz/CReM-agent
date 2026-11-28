@@ -20,8 +20,8 @@ def _append(stream, record):
         raise InvalidArgumentsError("transformation potential telemetry requires bounded UTF-8 JSON") from exc
     if len(payload) > MAX_RECORD_BYTES:
         raise StateError("transformation potential telemetry record exceeds its bound")
-    stream.write(payload)
-    stream.flush()
+    if stream.write(payload) != len(payload):
+        raise OSError("short journal write")
 
 
 @contextmanager
@@ -29,19 +29,31 @@ def potential_query_journal(db_path, context):
     """Reserve room for start and outcome before executing an observed query."""
     path = db_path.with_name(db_path.name + ".transformation-potential.jsonl")
     query_id = context["query_id"]
+    unavailable = f"transformation potential telemetry unavailable (query_id={query_id})"
+
+    def append(event, fields):
+        try:
+            _append(stream, {"event": event, "query_id": query_id, **fields})
+        except OSError as exc:
+            raise StateError(unavailable) from exc
+
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        with os.fdopen(fd, "ab") as stream:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise StateError(unavailable) from exc
+    with os.fdopen(fd, "ab", buffering=0) as stream:
+        try:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or info.st_mode & 0o077 or info.st_nlink != 1):
                 raise StateError("transformation potential telemetry requires a private regular journal")
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if os.fstat(stream.fileno()).st_size + 2 * MAX_RECORD_BYTES > MAX_JOURNAL_BYTES:
+            size = os.fstat(stream.fileno()).st_size
+            if size and os.pread(stream.fileno(), 1, size - 1) != b"\n":
+                raise StateError("transformation potential telemetry has a partial trailing record; query was not executed")
+            if size + 2 * MAX_RECORD_BYTES > MAX_JOURNAL_BYTES:
                 raise StateError("transformation potential telemetry capacity reached; query was not executed")
-            _append(stream, {"event": "started", **context})
-            yield lambda outcome: _append(
-                stream, {"event": "finished", "query_id": query_id, **outcome}
-            )
-    except OSError as exc:
-        raise StateError(f"transformation potential telemetry unavailable (query_id={query_id})") from exc
+        except OSError as exc:
+            raise StateError(unavailable) from exc
+        append("started", context)
+        yield lambda outcome: append("finished", outcome)

@@ -221,7 +221,10 @@ class AgentRPCServer:
         with lock:
             if run_id in self._database_failures:
                 raise self._database_failures[run_id]
-            if (self.management_token is not None and mutates
+            # Potential does not mutate scientific state, but it spends worker
+            # resources and journal capacity on behalf of the active session.
+            needs_session = mutates or tool == "get_transformation_potential"
+            if (self.management_token is not None and needs_session
                     and tool not in RUNNER_MANAGED_TOOLS):
                 service.authorize_agent_session(
                     supplied_session_token,
